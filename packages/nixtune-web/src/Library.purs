@@ -35,7 +35,7 @@ import Browse
   , sliceFor
   , tagOf
   , trackFilter
-  , trackHeight
+  , trackPitch
   , trackScope
   )
 import Data.Array (elem, length, null, take, (:))
@@ -433,12 +433,13 @@ tagColumn st axis =
 -- | One track in the tag browser's list, where a row is a thing to pick
 -- | as well as a thing to queue.
 -- |
--- | What the row shows, left to right: the track number; the title over
--- | the artist; the album over its year and genre; what the file is,
--- | with its depth and rate when it is lossless; the length; the plus.
--- | On a phone the album column folds into the line under the title.
--- | Every one of those comes from the file's tags and is left blank when
--- | the tag is missing.
+-- | Where the list is wide enough it is a table: one line a track, and
+-- | a column each for the number, title, artist, album, year, what the
+-- | file is, and its length, under a row of headings. A track is one
+-- | thing on one line, read across. Where it is not wide enough the row
+-- | is two lines: the title, and under it the artist and album.
+-- | Every cell comes from the file's tags and is blank when the tag is
+-- | missing.
 -- |
 -- | The body of the row selects: plain picks it alone, the platform's
 -- | modifier adds or removes it, shift takes the run from the last row
@@ -449,22 +450,24 @@ trackRow :: forall m. State -> Tracks -> Int -> Song -> H.ComponentHTML Action (
 trackRow st t row s =
   HH.li [ classes ([ "song" ] <> (if on then [ "picked" ] else [])) ]
     [ HH.span [ cls "num" ] [ HH.text (maybe "" show s.track) ]
+    -- One button holds every text cell, so the whole width of the row
+    -- selects. Where the list is a table its cells sit side by side
+    -- under the headings (trackHead); where it is not, the title stands
+    -- over one line that carries the artist and album, and the cells
+    -- that repeat them are not drawn. index.html does both from the
+    -- same markup.
     , HH.button
-        [ cls "grow"
+        [ cls "grow cells"
         , HP.title "Click to select, ctrl or cmd click to add to the selection, shift click for a run"
         , HE.onClick (ChooseTrack row)
         ]
-        [ HH.div [ cls "title" ] [ HH.text (Mpd.songTitle s) ]
-        , HH.div [ cls "line" ]
-            [ HH.span [ cls "l-artist" ] [ HH.text (fromMaybe "" s.artist) ]
-            , HH.span [ cls "l-album" ] [ HH.text (maybe "" (\a -> (if isJust s.artist then " · " else "") <> a) s.album) ]
-            ]
+        [ HH.span [ cls "c-title" ] [ HH.text (Mpd.songTitle s) ]
+        , HH.span [ cls "c-artist" ] [ HH.text (fromMaybe "" s.artist) ]
+        , HH.span [ cls "c-album" ] [ HH.text (fromMaybe "" s.album) ]
+        , HH.span [ cls "c-year" ] [ HH.text (maybe "" (String.take 4) s.date) ]
+        , HH.span [ cls "c-line" ] [ HH.text (Mpd.songLine s) ]
         ]
-    , HH.div [ cls "trkalbum" ]
-        [ HH.div [ cls "title" ] [ HH.text (fromMaybe "" s.album) ]
-        , HH.div [ cls "line" ] [ HH.text (joinWith " · " (Array.catMaybes [ map (String.take 4) s.date, s.genre ])) ]
-        ]
-    , gradeBadge s
+    , HH.span [ cls "c-fmt" ] [ gradeBadge s ]
     , HH.span [ cls "time" ] [ HH.text (if s.duration > 0.0 then Mpd.clock s.duration else "") ]
     , HH.button
         [ cls "ghost icon-btn"
@@ -475,6 +478,22 @@ trackRow st t row s =
     ]
   where
   on = isPicked t s
+
+-- | The headings over the table. Same cells, same widths, as a row.
+trackHead :: forall w i. HH.HTML w i
+trackHead =
+  HH.div [ cls "trackcols" ]
+    [ HH.span [ cls "num" ] [ HH.text "#" ]
+    , HH.div [ cls "grow cells" ]
+        [ HH.span [ cls "c-title" ] [ HH.text "Title" ]
+        , HH.span [ cls "c-artist" ] [ HH.text "Artist" ]
+        , HH.span [ cls "c-album" ] [ HH.text "Album" ]
+        , HH.span [ cls "c-year" ] [ HH.text "Year" ]
+        ]
+    , HH.span [ cls "c-fmt" ] [ HH.text "File" ]
+    , HH.span [ cls "time" ] [ HH.text "Time" ]
+    , HH.span [ cls "icon-btn" ] []
+    ]
 
 -- | Where adds are going, in words.
 destWords :: State -> String
@@ -509,11 +528,12 @@ trackList st =
       )
   ]
     <> maybe [] (\n -> [ HH.p [ cls "note libnote" ] [ HH.text n ] ]) st.libNote
+    <> (if br.wide then [ trackHead ] else [])
     <>
       [ HH.ul
-          [ cls "list tracks"
+          [ classes ([ "list", "tracks" ] <> (if br.wide then [ "table" ] else []))
           , HP.ref tracksRef
-          , HP.style (rowVar trackHeight <> ";flex-grow:" <> show ((1.0 - br.split) * 100.0))
+          , HP.style (rowVar pitch <> ";flex-grow:" <> show ((1.0 - br.split) * 100.0))
           , HE.handler (EventType "scroll") ScrolledTracks
           ]
           body
@@ -522,6 +542,7 @@ trackList st =
   br = st.browser
   t = br.tracks
   total = t.total
+  pitch = trackPitch br
   toQueue = case st.dest of
     ToPlaylist _ | st.role == Host -> false
     _ -> true
@@ -571,13 +592,13 @@ trackList st =
   -- down to the run actually held. Anything outside it is spacing, so
   -- a scrollbar dragged ahead of the fetch shows empty space of the
   -- right size rather than the wrong rows.
-  slice = sliceFor t.vp trackHeight total
+  slice = sliceFor t.vp pitch total
   from = max t.from slice.first
   to = min (heldTo t) (slice.first + slice.count)
   shown = if to <= from then [] else Array.slice (from - t.from) (to - t.from) t.rows
   drawnFrom = if Array.null shown then 0 else from
   spacer n =
-    HH.li [ cls "spacer", HP.style ("height:" <> show (toNumber (max 0 n) * trackHeight) <> "px") ] []
+    HH.li [ cls "spacer", HP.style ("height:" <> show (toNumber (max 0 n) * pitch) <> "px") ] []
 
   body
     | total == 0 && t.pending =

@@ -22,9 +22,11 @@ import Control.Monad.Except (runExcept)
 import Data.Array (snoc)
 import Data.Array as Array
 import Data.Either (hush)
+import Data.Foldable (for_)
 import Data.Maybe (Maybe(..), fromMaybe, maybe)
 import Data.String (Pattern(..), split, stripSuffix)
 import Effect (Effect)
+import Effect.Aff (Milliseconds(..), delay)
 import Effect.Aff.Class (class MonadAff)
 import Effect.Class (liftEffect)
 import Effect.Ref as Ref
@@ -32,7 +34,7 @@ import Foreign (readString)
 import Halogen as H
 import Halogen.Query.Event as HQE
 import Mpd as Mpd
-import Types (Action(..), Conn(..), Link, M, Req(..), State)
+import Types (Action(..), Conn(..), Link, M, Req(..), SoftPhase(..), State, softAckMs, softHoldMs, softRiseMs)
 import Web.HTML (window)
 import Web.HTML.Location as Location
 import Web.HTML.Window (location)
@@ -104,9 +106,11 @@ busy conn st = case linkOf conn st of
   Just k -> not (Array.null k.asked) || not (Array.null k.queued)
   Nothing -> false
 
--- | The volume socket. It carries one line per change and its replies are
--- | not read: the level the page shows always comes from MPD, which
--- | reports the mixer whoever moved it.
+-- | The volume socket. It carries one line per change of level, and the
+-- | requests that ease the level around a change of what is playing
+-- | (softly, below). The level the page SHOWS still comes from MPD, which
+-- | reports the mixer whoever moved it; what is read off this socket is
+-- | only the helper saying an ease has finished.
 connectVolume :: forall o m. MonadAff m => String -> M o m Unit
 connectVolume path = do
   url <- liftEffect (socketUrl path)
@@ -115,7 +119,107 @@ connectVolume path = do
     target = WS.toEventTarget socket
   void $ H.subscribe $ HQE.eventListener WSE.onOpen target (const (Just VolOpened))
   void $ H.subscribe $ HQE.eventListener WSE.onClose target (const (Just VolClosed))
+  void $ H.subscribe $ HQE.eventListener WSE.onMessage target \ev -> do
+    me <- ME.fromEvent ev
+    s <- hush (runExcept (readString (ME.data_ me)))
+    pure (VolChunk s)
   H.modify_ _ { volLink = Just { socket, ready: false } }
+
+-- ---------------------------------------------------------------------
+-- Nothing starts or stops at full level
+--
+-- MPD cuts. A skip, a pause, a seek and a new queue each end the sound
+-- mid-waveform and begin the next at full level, and it has no fade for
+-- any of them. So a command that changes what is audible is not sent
+-- bare. The page asks the helper on the player to ease the level down
+-- (nix/module/volume.nix), sends the command into the silence, and asks
+-- for the level back when MPD reports the player has changed:
+--
+--   softly lines   phase Dipping   "dip", or "hush" when nothing is
+--                                  playing and the level can simply be
+--                                  put down
+--   the helper says "ok dip", or softAckMs passes
+--   softGo         phase Dipped    the lines, as one command list
+--   MPD reports `player`, or softRiseMs passes
+--   softRise       phase Level     "rise"
+--
+-- The eases themselves run on the player, so a phone that locks half way
+-- through one cannot leave the room silent: the helper brings the level
+-- back by itself when a page that dipped goes quiet or goes away.
+--
+-- More requests while one is under way join it. While dipping they wait
+-- with the first; while dipped they are sent at once, into the same
+-- silence, and the rise waits again. Three skips in a second are one dip
+-- and one rise.
+--
+-- A host with no helper (the null output) gets the commands as they are.
+
+-- | Send commands that change what is audible, eased.
+softly :: forall o m. MonadAff m => Array String -> M o m Unit
+softly lines = do
+  st <- H.get
+  case st.volLink of
+    Just k | k.ready -> do
+      let
+        token = st.soft.token + 1
+        level = case st.soft.level of
+          Just l -> Just l
+          Nothing -> st.status.volume
+      case st.soft.phase of
+        Dipped -> do
+          H.modify_ _ { soft = st.soft { token = token } }
+          -- Said again so the helper knows this page is still there: it
+          -- brings the level back by itself when a page that dipped has
+          -- been silent for a few seconds, and a long scrub is longer.
+          liftEffect (WS.sendString k.socket "dip")
+          sendList Cmd lines
+          softTimer softRiseMs token softRise
+        _ -> do
+          H.modify_ _ { soft = { phase: Dipping, waiting: Array.snoc st.soft.waiting lines, token, level } }
+          when (st.soft.phase == Level) $
+            liftEffect (WS.sendString k.socket (if st.status.state == Mpd.Playing then "dip" else "hush"))
+          softTimer softAckMs token softGo
+    _ -> sendList Cmd lines
+
+-- | The level is down, or has had long enough to be.
+softGo :: forall o m. MonadAff m => M o m Unit
+softGo = do
+  st <- H.get
+  when (st.soft.phase == Dipping) do
+    H.modify_ _ { soft = st.soft { phase = Dipped, waiting = [] } }
+    Array.foldM (\_ ls -> sendList Cmd ls) unit st.soft.waiting
+    softTimer softRiseMs st.soft.token softRise
+
+-- | MPD has reported the player changed, or has had long enough to. The
+-- | level comes back. The bar keeps showing the level it is coming back
+-- | to until the ease is over (softDone).
+softRise :: forall o m. MonadAff m => M o m Unit
+softRise = do
+  st <- H.get
+  when (st.soft.phase == Dipped) do
+    H.modify_ _ { soft = st.soft { phase = Level } }
+    for_ st.volLink \k -> when k.ready (liftEffect (WS.sendString k.socket "rise"))
+    softTimer softHoldMs st.soft.token softDone
+
+softDone :: forall o m. MonadAff m => M o m Unit
+softDone = H.modify_ \st ->
+  if st.soft.phase == Level then st { soft = st.soft { level = Nothing } } else st
+
+-- | The helper's socket went away mid-ease. The helper brings the level
+-- | back on its own; the page sends what was waiting and stops holding.
+softAbandon :: forall o m. MonadAff m => M o m Unit
+softAbandon = do
+  st <- H.get
+  H.modify_ _ { soft = { phase: Level, waiting: [], token: st.soft.token + 1, level: Nothing } }
+  Array.foldM (\_ ls -> sendList Cmd ls) unit st.soft.waiting
+
+-- | Run a step after a while, unless a newer request has taken over in
+-- | the meantime.
+softTimer :: forall o m. MonadAff m => Number -> Int -> M o m Unit -> M o m Unit
+softTimer ms token step = void $ H.fork do
+  H.liftAff (delay (Milliseconds ms))
+  now <- H.gets _.soft.token
+  when (now == token) step
 
 -- | The YouTube helper's socket. Unlike the volume socket its replies
 -- | are read: the helper says when a fetch starts, when the track is in

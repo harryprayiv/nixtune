@@ -621,6 +621,63 @@
 --      path, not build breakage; building it would compile nixos-hardware's
 --      uncached kernel on every bump.
 --
+-- Decisions taken 2026-11-26, from listening:
+--
+--  39. SEAMLESS IS THE DEFAULT; BIT-PERFECT IS THE OPTION. AMENDS
+--      decision 30's "a DAC: bit-perfect, MPD converts nothing".
+--      services.nixtune.seamless.enable, on by default, makes MPD
+--      convert every track to seamless.format ("96000:24:2" on a DAC,
+--      "48000:16:2" on an output MPD already converts for) with soxr at
+--      "very high", through MPD's audio_output_format. The reason is
+--      the listener: handing each file to the DAC as it is means the
+--      ALSA device is closed and reopened whenever the next track's rate
+--      or depth differs, the DAC relocks its clock, and that is a click
+--      at most boundaries of a mixed library. It also means MPD's
+--      crossfade, which needs both tracks in one format, does nothing
+--      across those same boundaries. With one format the device opens
+--      once and any two tracks crossfade. seamless.crossfade (6 s) and
+--      mpd.consume are set at each MPD start by nixtune-mpd-defaults;
+--      seamless.replayGain ("auto") is MPD's replaygain mode and acts
+--      only on tagged files. seamless.enable = false restores the
+--      bit-perfect path, the clicks and crossfade's limits.
+--        This is at odds with nixtune-multiroom.allium's "a room alone
+--      keeps the bit-perfect direct path". With seamless on, a room
+--      alone keeps the DIRECT path (MPD to the card, no stream) and it
+--      is no longer bit-perfect. That spec's wording is to be read so.
+--
+--  40. NOTHING STARTS OR STOPS AT FULL LEVEL. MPD has no fade for a
+--      skip, a pause, a seek or a replaced queue: each is a cut. The
+--      volume helper (volume.nix) gains three requests beside `set N`:
+--      `dip` eases the level to zero over transitions.fadeOutMs (320),
+--      `hush` puts it to zero at once for when nothing is playing, and
+--      `rise` eases it back over transitions.fadeInMs (900) to the level
+--      held before the dip. The curve is x*x*(3-2x). The page sends a
+--      command that changes what is audible between a dip and a rise
+--      (nixtune-page.allium P43).
+--        The eases run on the player, never in a browser. The level to
+--      return to is in a file under /run/nixtune-volume before the level
+--      moves; a connection that dips and is silent for four seconds gets
+--      its rise; a connection that closes while dipped gets its rise on
+--      the way out. A new request overtakes an ease in progress through
+--      a generation counter checked at every 20 ms step. While dipped,
+--      `set N` changes the level to return to.
+--        The helper now runs for every ALSA output, as a fixed system
+--      user (the instances share the files under /run). On an output
+--      with no control of its own it works through MPD's software mixer
+--      with mpc. UNTESTED ON HARDWARE as of this writing: the script was
+--      exercised against a mock mixer only.
+--
+--  41. NOT YET: A CROSSFADE AT WILL, AND DSP. MPD overlaps two tracks
+--      only at the natural end of one. Blending from the middle of one
+--      track into another on request needs two decoders running at once
+--      and a mixer after them, which is a second deck. The intended
+--      shape is two MPD instances into CamillaDSP (a fader per deck with
+--      its own ramp, the main volume ramped the same way, and the
+--      equaliser Harry wants in the same stage) and a small coordinator
+--      on the player that owns which deck is live. Not built. Until it
+--      is, a skip is decision 40's dip and rise: about a second of ease
+--      with a moment of quiet in it, and no cut.
+--
 -- Earlier decisions still in force: AirPlay on, UPnP off until upmpdcli
 -- builds, hardware facts from the datasheet and the kernel source. "SD
 -- card on oracle's boot path" holds for the fleet's row until it moves to

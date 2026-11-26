@@ -31,6 +31,7 @@
 -- notes after living with the page: decisions P30 to P42 below, which
 -- amend P2, P6, P20, P25 and P27 where they say so. The second
 -- IMPLEMENTATION STATUS block, after P42, is the current one.
+-- Revised again the same day, from listening: P43 to P47, after it.
 --
 -- FACTS THIS SPEC IS WRITTEN AGAINST, checked 2026-10-31:
 --   - nixpkgs 6510408d builds mpd 0.24.15 with features = null, which
@@ -570,6 +571,73 @@
 --              Everything the block below lists as not built, except
 --              P13's add_to_playlist.
 --
+-- Decisions taken 2026-11-26 (second round), from listening. All built.
+--
+--   P43. THE PAGE NEVER CUTS. A command that changes what is audible is
+--       sent between a dip and a rise of the level, which the helper on
+--       the player performs (nixtune.allium decision 40). Those commands
+--       are: play, pause and resume; next and previous; play this row;
+--       a seek, and every step of a scrub; replace the queue and play
+--       (from the track list, a folder, a station or a playlist); clear;
+--       and removing the row that is playing. Everything else is sent
+--       bare: adds to the end, switches, moves, removals of rows that
+--       are not playing.
+--         The sequence is rule SoftChange: "dip" (or "hush" when nothing
+--       is playing), then the commands as one command list once the
+--       helper says "ok dip" or config.soft_ack has passed, then "rise"
+--       once MPD reports `player` or config.soft_rise has passed. More
+--       soft commands while one is under way join it: while dipping they
+--       wait with the first, while dipped they are sent at once and the
+--       rise waits again. A scrub (P32) is done in silence: its first
+--       step dips, the release seeks to where it stopped, and the rise
+--       follows that. While dipped the bar shows the level from before
+--       the dip, and a new level asked for then is the one the rise
+--       returns to.
+--         On a host with no helper (the null output) the commands go as
+--       they are.
+--
+--   P44. NO CHANGE OF LEVEL IS A JUMP. AMENDS invariant Glides. A new
+--       target is reached along x*x*(3-2x) in n steps of
+--       config.volume_ease_interval, n = clamp(volume_ease_min,
+--       volume_ease_max, distance * 2/3): a tap at the far end of the
+--       slider, a typed number, mute and unmute all travel. A drag is a
+--       stream of near targets, each a short ease from wherever the
+--       level is.
+--
+--   P45. CROSSFADE IS ON THE BAR. A sixth switch steps MPD's `crossfade`
+--       round config.crossfade_choices and shows the seconds. It is
+--       MPD's state (`xfade` in status), so every page shows it. It is
+--       the overlap between one track's natural end and the next; a
+--       crossfade at will is nixtune.allium decision 41 and not built.
+--
+--   P46. THE TRACK LIST IS A TABLE WHERE IT IS WIDE. Builds P10's rows
+--       without P10's sort. When the list measures at least
+--       config.table_width pixels a track is one line of
+--       config.table_row_height with a column each for number, title,
+--       artist, album, year, file and time, under a row of headings;
+--       narrower, it is the two-line row. The row height the slices are
+--       counted in follows the measured width. This replaces the
+--       two-block row of P38 (title over artist beside album over year).
+--
+--   P47. THE LOOK IS A HI-FI RACK IN A DARK ROOM. Revised the same day:
+--       the first version (ink, paper, brass, a wood bar) was rejected as
+--       ugly. Pitch black; brushed steel where a hand goes (the strips
+--       under the header and over the bar, the play key, the slider
+--       thumbs, the key that commits); and displays of black glass with
+--       lettering lit blue from behind (what is playing, the clocks, the
+--       typed level, the file badges), as on the night face of
+--       open-spro's machine. A saved playlist keeps the warm colour so
+--       it still reads apart from the queue. There is ONE scheme: the
+--       page no longer follows the system's light setting. Labels are
+--       small tracked monospace capitals, corners are nearly square, and
+--       no face is fetched from the network.
+--         What is playing is drawn as its cover, square, as a sleeve,
+--       with the record standing out of the sleeve's right side. While
+--       something plays the record slides further out on the page's one
+--       ease curve and its label turns once every 1.8 seconds; while
+--       nothing does it slides back and the label stops where it was.
+--       With no cover the sleeve is plain black.
+--
 -- IMPLEMENTATION STATUS on the youtube branch, 2026-10-31:
 --
 --   BUILT      P2, P5, P6, P7 (with the regex probe), P8, P9, P17, P18,
@@ -777,11 +845,19 @@ contract VolumeWriter {
         -- `status` reports as volume.
 
     @invariant Glides
-        -- A target is approached in steps of volume_glide_step every
-        -- volume_glide_interval; the last value is always sent.
+        -- P44. A target is approached along x*x*(3-2x) in steps of
+        -- volume_ease_interval; the last value is always sent.
+
+    @invariant EasesRunOnThePlayer
+        -- P43. dip, hush and rise are carried out by the helper, which
+        -- brings the level back by itself when the page that dipped
+        -- goes quiet or goes away.
 
     @guidance
-        -- One line per request, "set N", over the /volume websocket.
+        -- One line per request over the /volume websocket: "set N",
+        -- "dip", "hush", "rise". The helper answers "ok N", "ok dip",
+        -- "ok rise" or "err ...". Only "ok dip" and an error are acted
+        -- on, by SoftChange.
 }
 
 contract ArtCache {
@@ -950,6 +1026,9 @@ enum Role { host | guest }
 -- caps.multiroom is set (P42).
 enum View { now_playing | queue | library | radio | rooms | qr }
 
+-- Where an eased change of what is playing has got to (P43).
+enum SoftPhase { level | dipping | dipped }
+
 -- Where an add from the track list goes (P40).
 enum DestKind { to_queue | to_playlist }
 
@@ -1014,6 +1093,10 @@ entity Page {
     -- P34: at most one read of each kind in flight.
     queue_read: Coalesced
     playlist_read: Coalesced
+    -- P43: an eased change of what is playing.
+    soft: SoftPhase = level
+    soft_waiting: List<List<String>>
+    soft_level: Integer?
     -- P39, P40.
     album_mode: Boolean = false
     album_pending: Boolean = false
@@ -1282,8 +1365,15 @@ config {
     volume_floor: Integer = 1
     volume_step: Integer = 5
     unmute_floor: Integer = 20
-    volume_glide_step: Integer = 4
-    volume_glide_interval: Duration = 40.milliseconds
+    volume_ease_interval: Duration = 30.milliseconds  -- P44
+    volume_ease_min: Integer = 4
+    volume_ease_max: Integer = 32
+    soft_ack: Duration = 900.milliseconds             -- P43
+    soft_rise: Duration = 1500.milliseconds
+    soft_hold: Duration = 1400.milliseconds
+    crossfade_choices: List<Integer> = [0, 3, 6, 9, 12]  -- P45, seconds
+    table_width: Number = 700.0                       -- P46
+    table_row_height: Number = 40.0
     phone_breakpoint: String = "40rem"
     bar_extras_breakpoint: String = "76rem"
     cache_version: String = "v2"
@@ -2404,12 +2494,72 @@ rule KeyPressed {
         if key = "m": MuteToggled()
 }
 
+-- P43.
+rule SoftChange {
+    when: SoftCommands(lines)
+    requires: page.role = host
+    ensures:
+        if caps.volume_path = null or not VolumeWriter.reachable:
+            SentAsList(cmd, lines)
+        else if page.soft = dipped:
+            VolumeWriter.dip()
+            SentAsList(cmd, lines)
+            after config.soft_rise: SoftRisen()
+        else:
+            page.soft_waiting = page.soft_waiting + [lines]
+            if page.soft = level:
+                page.soft_level = page.status.volume
+                if page.status.state = playing: VolumeWriter.dip()
+                else: VolumeWriter.hush()
+            page.soft = dipping
+            after config.soft_ack: SoftDipped()
+}
+
+rule SoftGoes {
+    when: SoftDipped()
+    requires: page.soft = dipping
+    ensures:
+        for lines in page.soft_waiting:
+            SentAsList(cmd, lines)
+        page.soft_waiting = []
+        page.soft = dipped
+        after config.soft_rise: SoftRisen()
+
+    @guidance
+        -- SoftDipped() is also the helper's "ok dip", and its "err",
+        -- which means the level could not be read and was not moved.
+}
+
+rule SoftRises {
+    when: SoftRisen()
+    requires: page.soft = dipped
+    requires: page.hold = null or not page.hold.scrubbing
+    ensures:
+        VolumeWriter.rise()
+        page.soft = level
+        after config.soft_hold: page.soft_level = null
+
+    @guidance
+        -- SoftRisen() is also every `player` idle event. Each timer is
+        -- numbered, and one from an earlier request does nothing.
+}
+
+-- P45.
+rule CrossfadeStepped {
+    when: CycleCrossfade()
+    requires: page.role = host
+    let next = config.crossfade_choices.first(c => c > page.status.crossfade) ?? 0
+    ensures: Sent(cmd, "crossfade " + next)
+}
+
 rule VolumeSet {
     when: VolumeTarget(level)
     requires: page.role = host
     requires: level >= 0 and level <= caps.max_volume
     ensures:
         Draft{kind: volume, value: level}
+        if page.soft_level != null:
+            page.soft_level = level
         if caps.volume_path != null:
             VolumeWriter.set(level)
         else:
@@ -2589,6 +2739,7 @@ surface HostPage {
         SkipPressed(direction)
         SkipLetGo(direction)
         ToggleAlbumMode()
+        CycleCrossfade()
         SetBarTab(tab)
         VolumeTarget(level)
         KeyDown(key, focus)

@@ -50,7 +50,7 @@ import Effect.Aff.Class (class MonadAff)
 import Effect.Class (liftEffect)
 import Halogen as H
 import Mpd as Mpd
-import Net (send)
+import Net (send, softly)
 import Types
   ( Conn(..)
   , M
@@ -184,9 +184,7 @@ saveQueue ev = do
 -- | Replace the queue with a playlist and start it.
 play :: forall o m. MonadAff m => String -> M o m Unit
 play name = do
-  send Cmd RFire "clear"
-  send Cmd RFire ("load " <> Mpd.quote name)
-  send Cmd RFire "play"
+  softly [ "clear", "load " <> Mpd.quote name, "play" ]
   H.modify_ _ { pane = PaneQueue, plArmed = Nothing, plNote = Just ("Playing " <> name <> ".") }
 
 -- | A playlist onto the end of the queue.

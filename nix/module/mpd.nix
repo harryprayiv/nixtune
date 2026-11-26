@@ -1,6 +1,30 @@
-# MPD on the card hardware.nix chose. On a DAC: hardware volume and nothing
-# between the decoder and the card. On the Pi's headphone jack or HDMI: MPD
-# converts to what the output takes, and on HDMI sets the level itself.
+# MPD on the card hardware.nix chose.
+#
+# ============================================================================
+# ONE FORMAT, ONE OPEN DEVICE (services.nixtune.seamless)
+# ============================================================================
+#
+# This file used to hand a DAC each file as it was: nothing between the
+# decoder and the card. That is bit-perfect, and it is also where the clicks
+# between tracks came from. ALSA cannot change the rate or depth of an open
+# device, so MPD closes it and opens it again at the new format, and the DAC
+# relocks its clock, audibly. It happened at every boundary between a
+# 44.1 kHz file and a 48 or 96 kHz one, which in a mixed library is most
+# boundaries between a rip, a download and a high-resolution album.
+#
+# With seamless on (the default) MPD converts everything to one format
+# before the output, so the device is opened once and stays open from the
+# first track to the last. Two more things follow from the tracks sharing a
+# format: MPD's crossfade works between any two of them, where it silently
+# does nothing across a format change, and gapless playback holds across
+# codecs.
+#
+# The resampler is soxr at "very high", which a Pi 4 or 5 runs with room to
+# spare. A track already at the fixed rate is not resampled.
+#
+# What this does not cover, because it is not MPD's doing: the cut when a
+# person skips, pauses, seeks or replaces the queue. volume.nix eases the
+# level down and up around those.
 {
   config,
   lib,
@@ -18,6 +42,21 @@ let
   musicDirectory = if cfg.library.export != null then "/srv/music" else "/var/lib/mpd/music";
 
   yesNo = b: if b then "yes" else "no";
+
+  sm = cfg.seamless;
+
+  seamless = lib.optionalAttrs sm.enable {
+    audio_output_format = sm.format;
+    resampler = {
+      plugin = "soxr";
+      quality = "very high";
+    };
+  };
+
+  # The modes this host sets at every MPD start, as mpc arguments.
+  defaults =
+    lib.optional (cfg.mpd.consume != null) "consume ${if cfg.mpd.consume then "on" else "off"}"
+    ++ lib.optional (sm.enable && sm.crossfade != null) "crossfade ${toString sm.crossfade}";
 
   # With a control on the card, the card sets the level. Without one, MPD
   # scales the samples, which is the only volume HDMI has.
@@ -89,9 +128,10 @@ in
           # The mixer level the card was left at is read back at start; the
           # page clamps changes to maxVolume. Software volume only on an
           # output with no control of its own.
-          replaygain = "off";
+          replaygain = if sm.enable then sm.replayGain else "off";
           audio_output = [ (if out.kind == "alsa" then alsaOutput else nullOutput) ];
-        };
+        }
+        // seamless;
       };
 
       # alsactl stores and restores the mixer levels, so the hardware volume
@@ -100,10 +140,10 @@ in
 
       # The playback modes MPD remembers are set back to the host's
       # defaults at every start, for the ones the host states an opinion
-      # about. Only consume today. MPD has no config setting for it: the
-      # modes live in its state file, so the only way to express a default
-      # is to set it once MPD is listening.
-      systemd.services.nixtune-mpd-defaults = lib.mkIf (cfg.mpd.consume != null) {
+      # about: consume, and the crossfade length. MPD has no config
+      # setting for either: they live in its state file, so the only way
+      # to express a default is to set it once MPD is listening.
+      systemd.services.nixtune-mpd-defaults = lib.mkIf (defaults != [ ]) {
         description = "nixtune: MPD playback modes this host defaults to";
         wantedBy = [ "mpd.service" ];
         after = [ "mpd.service" ];
@@ -118,12 +158,15 @@ in
           # five seconds, then stop and say so in the journal rather than
           # failing the unit and with it the boot.
           for _ in 1 2 3 4 5; do
-            if mpc --host 127.0.0.1 --port ${toString cfg.mpd.port} consume ${if cfg.mpd.consume then "on" else "off"}; then
+            if mpc --host 127.0.0.1 --port ${toString cfg.mpd.port} status >/dev/null; then
+              ${lib.concatMapStringsSep "\n              " (
+                d: "mpc --host 127.0.0.1 --port ${toString cfg.mpd.port} ${d} >/dev/null"
+              ) defaults}
               exit 0
             fi
             sleep 1
           done
-          echo "nixtune: could not set consume mode; MPD did not answer"
+          echo "nixtune: could not set the playback defaults; MPD did not answer"
         '';
       };
     })

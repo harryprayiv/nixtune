@@ -63,6 +63,7 @@ import Data.Int (fromString, toNumber)
 import Data.Maybe (Maybe(..), fromMaybe, isJust, isNothing, maybe)
 import Data.Number as Number
 import Data.String (joinWith, trim)
+import Data.String as String
 import Data.String.CodeUnits (toCharArray)
 import Data.Tuple (Tuple(..))
 import Effect (Effect)
@@ -78,7 +79,7 @@ import Halogen.VDom.Driver (runUI)
 import Mpd (PlayState(..))
 import Mpd as Mpd
 import Layout as Layout
-import Net (askQueue, queueTouched, browse, connect, connectVolume, connectYoutube, linkOf, liveLink, modifyLink, pushLine, refreshAll, send, setLink, takeBlock, takeLines)
+import Net (askQueue, queueTouched, softAbandon, softGo, softRise, softly, browse, connect, connectVolume, connectYoutube, linkOf, liveLink, modifyLink, pushLine, refreshAll, send, setLink, takeBlock, takeLines)
 import Nick (nicknameFor, roleFromPath)
 import Page (render)
 import Reorder (dragTarget, edgePull, rowMiddles)
@@ -98,6 +99,7 @@ import Types
   , arrived
   , browserRef
   , clearConfirmMs
+  , crossfadeChoices
   , columnsRef
   , holdDelayMs
   , holdEveryMs
@@ -288,6 +290,21 @@ handle = case _ of
       when (st.role == Host) Playlists.refresh
   Measure -> Tags.measure
   Command c -> send Cmd RFire c
+  -- Play, pause and anything else that changes what is audible: eased
+  -- down, sent, eased back up (Net.softly).
+  Transport c -> softly [ c ]
+  CycleCrossfade -> do
+    now <- H.gets _.status.xfade
+    let
+      next = fromMaybe 0 (Array.find (_ > now) crossfadeChoices)
+    send Cmd RFire ("crossfade " <> show next)
+  -- The helper said something. "ok dip" is what an ease is waiting for;
+  -- an error from a dip means the level could not be read and was not
+  -- moved, and the commands go ahead as they are.
+  VolChunk raw -> do
+    let
+      said = map trim (String.split (String.Pattern "\n") raw)
+    when (Array.elem "ok dip" said || Array.any (\l -> String.take 3 l == "err") said) softGo
   SetVolume raw -> for_ (fromString raw) \v -> do
     top <- H.gets maxVolumeOf
     H.modify_ _ { volBeforeMute = Nothing }
@@ -409,6 +426,7 @@ handle = case _ of
   VolOpened -> H.modify_ \st -> st { volLink = map (_ { ready = true }) st.volLink }
   VolClosed -> do
     H.modify_ _ { volLink = Nothing }
+    softAbandon
     H.liftAff (delay (Milliseconds 2000.0))
     path <- H.gets (\st -> st.caps >>= _.volumePath)
     for_ path connectVolume
@@ -417,7 +435,8 @@ handle = case _ of
     H.modify_ _ { seekDraft = Just t }
   CommitSeek raw -> for_ (Number.fromString raw) \t -> do
     H.modify_ \st -> st { seekDraft = Nothing, status = st.status { elapsed = t } }
-    send Cmd RFire ("seekcur " <> show t)
+    -- A seek is a cut from one place in the waveform to another.
+    softly [ "seekcur " <> show t ]
   Browse p -> do
     H.modify_ _ { mode = Folders }
     browse p
@@ -529,10 +548,7 @@ handle = case _ of
   ClearQuery -> do
     H.modify_ \s -> s { query = "", queryTick = s.queryTick + 1 }
     Tags.commitQuery Nothing
-  PlayStation s -> do
-    send Cmd RFire "clear"
-    send Cmd RFire ("add " <> Mpd.quote s.url)
-    send Cmd RFire "play"
+  PlayStation s -> softly [ "clear", "add " <> Mpd.quote s.url, "play" ]
   AddPath p -> do
     st <- H.get
     case st.dest of
@@ -548,12 +564,9 @@ handle = case _ of
       H.modify_ \s -> s { addedBy = (Tuple p st.nickname) : s.addedBy }
       -- The one transport command a guest can cause: a silent player
       -- starts when a guest adds something to it.
-      when (st.status.state == Stopped) (send Cmd RFire "play")
-  PlayPath p -> do
-    send Cmd RFire "clear"
-    send Cmd RFire ("add " <> Mpd.quote p)
-    send Cmd RFire "play"
-  PlayPos n -> send Cmd RFire ("play " <> show n)
+      when (st.status.state == Stopped) (softly [ "play" ])
+  PlayPath p -> softly [ "clear", "add " <> Mpd.quote p, "play" ]
+  PlayPos n -> softly [ "play " <> show n ]
   -- By the row's index on the page. The row leaves the page at once and
   -- MPD is told to delete that song by its id, which names the same
   -- queue entry whatever has moved since the page last read the queue.
@@ -567,15 +580,20 @@ handle = case _ of
         , status = s.status { queueLength = max 0 (s.status.queueLength - 1) }
         }
       queueTouched
-      case song.id of
-        Just id -> send Cmd RFire ("deleteid " <> show id)
-        Nothing -> send Cmd RFire ("delete " <> show (fromMaybe i song.pos))
+      let
+        line = case song.id of
+          Just id -> "deleteid " <> show id
+          Nothing -> "delete " <> show (fromMaybe i song.pos)
+      -- Removing the track that is playing cuts it off, so that one
+      -- removal is eased. The rest change nothing anyone can hear.
+      if song.pos == st.status.song && st.status.state == Playing then softly [ line ]
+      else send Cmd RFire line
   ClearQueue -> do
     st <- H.get
     case st.clearArmed of
       Just _ -> do
         H.modify_ _ { clearArmed = Nothing }
-        send Cmd RFire "clear"
+        softly [ "clear" ]
       Nothing -> do
         let
           press = st.clearTick + 1
@@ -618,13 +636,18 @@ handle = case _ of
       scrub press
   -- Released, or the pointer left the button. The release of a press
   -- that scrubbed is followed by a click, which must not also skip.
-  HoldEnd -> H.modify_ \s -> case s.hold of
-    Just h -> s { hold = Nothing, swallow = h.seeking }
-    Nothing -> s
+  HoldEnd -> do
+    st <- H.get
+    H.modify_ \s -> case s.hold of
+      Just h -> s { hold = Nothing, swallow = h.seeking }
+      Nothing -> s
+    -- The scrub was silent (scrub, below). Land where it stopped, and
+    -- let the level come back once MPD is playing from there.
+    for_ st.hold \h -> when h.seeking (softly [ "seekcur " <> show st.status.elapsed ])
   SkipClick dir -> do
     st <- H.get
     if st.swallow then H.modify_ _ { swallow = false }
-    else send Cmd RFire (if dir < 0 then "previous" else "next")
+    else softly [ if dir < 0 then "previous" else "next" ]
   SetBarTab t -> H.modify_ _ { barTab = t }
   ToggleAlbumMode -> do
     st <- H.modify \s -> s { albumMode = not s.albumMode }
@@ -693,7 +716,12 @@ scrub press = do
         { hold = Just (h { seeking = true, steps = h.steps + 1 })
         , status = s.status { elapsed = to }
         }
-      send Cmd RFire ("seekcur " <> show to)
+      -- A scrub is a run of cuts, several a second. It is done in
+      -- silence: the first step eases the level down with its seek, the
+      -- later ones join that same ease (Net.softly), and the release
+      -- brings the level back. What the person follows meanwhile is the
+      -- position on the bar.
+      softly [ "seekcur " <> show to ]
     H.liftAff (delay (Milliseconds holdEveryMs))
     scrub press
 
@@ -781,6 +809,12 @@ changed :: forall o m. MonadAff m => Array String -> M o m Unit
 changed block = do
   send Cmd RStatus "status"
   send Cmd RCurrent "currentsong"
+  -- The player has done what an eased change asked of it, so the level
+  -- can come back (Net.softly). Not while previous or next is still held
+  -- down: every step of a scrub reports here, and the level stays down
+  -- until the release.
+  held <- H.gets (\s -> maybe false _.seeking s.hold)
+  when (elem "changed: player" block && not held) softRise
   st <- H.get
   when (elem "changed: playlist" block && st.view == Queue) askQueue
   when (elem "changed: sticker" block && st.view == Queue) do

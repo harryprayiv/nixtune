@@ -62,6 +62,36 @@ derive instance eqBarTab :: Eq BarTab
 -- |   steps    how many steps it has taken, which is what speeds it up
 type Hold = { dir :: Int, press :: Int, seeking :: Boolean, steps :: Int }
 
+-- | Where an eased change of what is playing has got to (Net.softly).
+-- |
+-- |   Level    nothing under way; the level is where it was set
+-- |   Dipping  the helper has been asked to ease the level down, and the
+-- |            commands wait for it to say it has
+-- |   Dipped   the commands have been sent into the silence, and the rise
+-- |            waits for MPD to say the player has changed
+data SoftPhase = Level | Dipping | Dipped
+
+derive instance eqSoftPhase :: Eq SoftPhase
+
+-- | An eased change of what is playing.
+-- |
+-- |   waiting  the command lists to send once the level is down
+-- |   token    numbers each request, so a timer from an earlier one
+-- |            does nothing
+-- |   level    the level before the dip. The bar shows this while the
+-- |            real one is down and coming back, so the slider does not
+-- |            dive and climb with every skip.
+type Soft =
+  { phase :: SoftPhase
+  , waiting :: Array (Array String)
+  , token :: Int
+  , level :: Maybe Int
+  }
+
+-- | A change of level in progress: from where, to where, and how many of
+-- | its steps have been taken (Volume.sendVolume).
+type VolPlan = { from :: Int, to :: Int, i :: Int, n :: Int }
+
 -- | A divider in the library: between two columns that sit side by
 -- | side, or under the columns, above the track list.
 data Divider = BetweenColumns Axis Axis | UnderColumns
@@ -366,6 +396,9 @@ type State =
   -- "bring it here" waiting for this room to join before the other one
   -- is silenced, and a Silence waiting for its second press.
   , rooms :: Array RoomLink
+  -- An eased change of what is playing, and a change of level under way.
+  , soft :: Soft
+  , volPlan :: Maybe VolPlan
   , roomBring :: Maybe { origin :: String, source :: String }
   , roomArmed :: Maybe { room :: String, press :: Int }
   , roomTick :: Int
@@ -432,6 +465,8 @@ initial =
   , libNote: Nothing
   , resize: Nothing
   , rooms: []
+  , soft: { phase: Level, waiting: [], token: 0, level: Nothing }
+  , volPlan: Nothing
   , roomBring: Nothing
   , roomArmed: Nothing
   , roomTick: 0
@@ -539,6 +574,13 @@ data Action
   | HoldEnd
   | SkipClick Int
   | SetBarTab BarTab
+  -- A transport command: one that changes what is audible, and so is
+  -- sent through the ease. Command is for the ones that do not.
+  | Transport String
+  -- The crossfade length, stepped round its choices.
+  | CycleCrossfade
+  -- A line from the volume helper.
+  | VolChunk String
   | ToggleAlbumMode
   -- The "Add to" select: "" for the queue, a playlist's name otherwise.
   | SetDest String
@@ -634,24 +676,48 @@ volumeStep = 5
 unmuteFloor :: Int
 unmuteFloor = 20
 
--- | How far one step of the glide moves, and how long a step lasts. A
--- | press or a drag sets the target; the level walks to it rather than
--- | jumping, which is gentler on speakers and reads as deliberate rather
--- | than abrupt. A full-scale move takes about half a second.
-volumeGlideStep :: Int
-volumeGlideStep = 4
+-- | A press or a drag sets a target and the level is eased to it, never
+-- | jumped. This is how often an ease takes a step, and the fewest and
+-- | most steps one takes. A small move is over in a little more than a
+-- | tenth of a second; the largest takes about a second.
+volumeEaseMs :: Number
+volumeEaseMs = 30.0
 
-volumeGlideMs :: Number
-volumeGlideMs = 40.0
+volumeEaseMin :: Int
+volumeEaseMin = 4
+
+volumeEaseMax :: Int
+volumeEaseMax = 32
+
+-- | The crossfade lengths the bar's control steps round, in seconds.
+crossfadeChoices :: Array Int
+crossfadeChoices = [ 0, 3, 6, 9, 12 ]
+
+-- | How long the page waits for the helper to say the level is down
+-- | before sending the commands anyway, how long it waits for MPD to
+-- | report the player changed before asking for the rise anyway, and how
+-- | long after the rise is asked for the bar goes back to showing the
+-- | level MPD reports.
+softAckMs :: Number
+softAckMs = 900.0
+
+softRiseMs :: Number
+softRiseMs = 1500.0
+
+softHoldMs :: Number
+softHoldMs = 1400.0
 
 maxVolumeOf :: State -> Int
 maxVolumeOf st = maybe 100 _.maxVolume st.caps
 
 -- | The level to show: the press just made, else what MPD last reported.
 shownVolume :: State -> Maybe Int
-shownVolume st = case st.volDraft of
-  Just v -> Just v
-  Nothing -> st.status.volume
+shownVolume st = case st.volDraft, st.soft.level of
+  Just v, _ -> Just v
+  -- During an ease the real level is on its way down or back up. The
+  -- bar shows where it was, which is where it is going.
+  Nothing, Just held -> Just held
+  Nothing, Nothing -> st.status.volume
 
 -- | Has MPD reported the level the page asked for, give or take a step.
 arrived :: Maybe Int -> Maybe Int -> Boolean

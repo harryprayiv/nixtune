@@ -18,46 +18,61 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="nixtune">
 <style>
-/* Dark by default, light when the system asks. Written for a phone held in
-   one hand first, then widened. */
+/* THE LOOK: a hi-fi rack in a dark room. Pitch black, brushed steel
+   where a hand goes, and displays lit blue from behind, as on the night
+   face of open-spro's machine. The blue is that machine's cool end
+   (Sim.Tint.cool) taken a step further towards blue; its warm end is
+   kept for the one thing that has to stand apart, a saved playlist.
+
+   There is one scheme. The page does not follow the system's light
+   setting: a player in a bar is read in the dark, and a white page at
+   a counter is a lamp in somebody's face.
+
+   Three faces: a serif for the player's name, a plain sans for
+   everything read in a list, and a monospace for labels (small tracked
+   capitals) and for everything a display shows. No face is fetched: the
+   player may be on a network with no way out, so each stack names faces
+   a device may have and ends in one every device has.
+
+   To change the look, change this block. --glow is the backlight;
+   --steel-* are the metal. */
 :root {
   color-scheme: dark;
-  --bg: #0f1115;
-  --panel: #161a21;
-  --raised: #1d222b;
-  --line: #2a303b;
-  --fg: #e6e8eb;
-  --muted: #8b93a1;
-  --accent: #7aa2f7;
-  --accent-fg: #0f1115;
-  --ok: #9ece6a;
-  --error: #f7768e;
+  --bg: #000000;
+  --panel: #08090a;
+  --raised: #121416;
+  --line: rgba(196, 204, 212, .17);
+  --fg: #e8ecef;
+  --muted: #8a9199;
+  /* The backlight, and the same for lettering that sits on it. */
+  --glow: #63c8ff;
+  --accent: #63c8ff;
+  --accent-fg: #00131f;
+  --ok: #86c9c3;
+  --error: #ff7b70;
   /* One colour per kind of list, so which one is on screen is never in
-     doubt: the queue is the accent, a saved playlist is amber, the
-     rooms are teal. --hires marks a file beyond CD resolution. */
-  --pl: #e0af68;
-  --room: #73daca;
-  --hires: #bb9af7;
-  --mono: ui-monospace, "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
-  --sans: system-ui, -apple-system, "Segoe UI", Inter, sans-serif;
-}
-@media (prefers-color-scheme: light) {
-  :root {
-    color-scheme: light;
-    --bg: #f6f7f9;
-    --panel: #ffffff;
-    --raised: #eef0f4;
-    --line: #d8dce3;
-    --fg: #1c2027;
-    --muted: #5d6573;
-    --accent: #2f5bd3;
-    --accent-fg: #ffffff;
-    --ok: #3d7a1a;
-    --error: #b3261e;
-    --pl: #8f5e15;
-    --room: #0f766e;
-    --hires: #6b3fb5;
-  }
+     doubt: the queue is the backlight blue, a saved playlist is warm,
+     the rooms are the cool green. --hires marks a file beyond CD
+     resolution. */
+  --pl: #e88a22;
+  --room: #86c9c3;
+  --hires: #ffc56b;
+  /* Brushed steel: light from above, a band of shine across the
+     middle, and a fine grain along the brushing. --steel is the whole
+     surface as one background; --steel-edge is its shadowed side. */
+  --steel-hi: #e3e7ea;
+  --steel-mid: #9aa1a8;
+  --steel-lo: #5d646b;
+  --steel-edge: #6f757b;
+  --steel: repeating-linear-gradient(90deg, rgba(255, 255, 255, .10) 0 1px, rgba(0, 0, 0, .06) 1px 2px, transparent 2px 4px), linear-gradient(180deg, var(--steel-hi) 0%, var(--steel-mid) 38%, #cfd4d8 52%, var(--steel-mid) 64%, var(--steel-lo) 100%);
+  --mono: "IBM Plex Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
+  --sans: "Zen Kaku Gothic New", "Noto Sans JP", "Helvetica Neue", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --serif: "Shippori Mincho", "Noto Serif JP", "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  /* Every movement on the page uses one of these two. --ease leaves
+     slowly and arrives slowly; --settle overshoots a little and comes
+     back, for a thing that has been let go. */
+  --ease: cubic-bezier(.45, 0, .2, 1);
+  --settle: cubic-bezier(.2, 1.35, .4, 1);
 }
 
 * { box-sizing: border-box; }
@@ -204,7 +219,10 @@ button:disabled { opacity: .45; cursor: default; }
    Wide: what is playing, the transport and both folding groups in one
    row, the position under them. */
 .playerbar {
-  flex: none; z-index: 2; background: var(--panel); border-top: 1px solid var(--line);
+  flex: none; z-index: 2; position: relative;
+  /* The faceplate: black, under a strip of brushed steel. */
+  background: linear-gradient(180deg, #0b0c0d, #000);
+  border-top: 5px solid transparent;
   padding: .4rem max(.75rem, env(safe-area-inset-right)) calc(.45rem + env(safe-area-inset-bottom)) max(.75rem, env(safe-area-inset-left));
   display: grid; align-items: center; column-gap: .5rem; row-gap: .1rem;
   grid-template-columns: auto minmax(0, 1fr) auto;
@@ -213,10 +231,30 @@ button:disabled { opacity: .45; cursor: default; }
 .playerbar .progress { grid-area: seek; margin-top: 0; }
 
 .pb-now { grid-area: now; display: flex; align-items: center; gap: .6rem; min-width: 0; }
-.pb-art { width: 2.75rem; height: 2.75rem; flex: none; border-radius: 7px; object-fit: cover; background: var(--raised); box-shadow: 0 1px 6px rgba(0, 0, 0, .35); }
-.pb-art.blank { display: flex; align-items: center; justify-content: center; color: var(--muted); box-shadow: none; }
+/* THE RECORD. The cover is the sleeve, square, as it is on a shelf, and
+   the record stands a little way out of its right-hand side. When
+   something plays the record slides further out, on --ease, and its
+   label turns; when nothing does it slides most of the way back and the
+   label stops where it had got to. Only the label turns: the light on a
+   real record stays where the lamp is while the grooves go round under
+   it, so the sheen is fixed. One turn takes 1.8 seconds, which is
+   33 1/3 a minute. The right margin is the room the record slides
+   into, so the title beside it never moves. */
+.jacket { position: relative; flex: none; width: 3.2rem; height: 3.2rem; margin-right: 1.75rem; }
+.jacket .disc { position: absolute; left: 0; top: 4%; width: 92%; height: 92%; border-radius: 50%; background: repeating-radial-gradient(circle at 50% 50%, #050505 0 1px, #1a1c1e 1px 2.2px); box-shadow: 0 1px 6px rgba(0, 0, 0, .7), inset 0 0 0 1px #000; transform: translateX(24%); transition: transform 800ms var(--ease); }
+.jacket.turning .disc { transform: translateX(58%); }
+.jacket .disc::after { content: ""; position: absolute; inset: 0; border-radius: 50%; pointer-events: none; background: conic-gradient(from 25deg, transparent 0 35deg, rgba(255, 255, 255, .16) 52deg, transparent 72deg 205deg, rgba(255, 255, 255, .10) 228deg, transparent 250deg); }
+.jacket .label { position: absolute; left: 29%; top: 29%; width: 42%; height: 42%; border-radius: 50%; object-fit: cover; background: var(--steel-mid); box-shadow: 0 0 0 1px rgba(0, 0, 0, .7); animation: turn 1.8s linear infinite; animation-play-state: paused; }
+.jacket .label.blank { background: radial-gradient(circle at 50% 50%, var(--steel-hi) 0 30%, var(--steel-mid) 31% 100%); }
+.jacket.turning .label { animation-play-state: running; }
+.jacket .spindle { position: absolute; left: 50%; top: 50%; width: .22rem; height: .22rem; transform: translate(-50%, -50%); border-radius: 50%; background: #000; box-shadow: 0 0 0 1px rgba(255, 255, 255, .35); }
+.jacket .sleeve { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; border-radius: 1px; background: #0c0d0e; box-shadow: 3px 0 8px rgba(0, 0, 0, .75), inset 0 0 0 1px rgba(255, 255, 255, .10); }
+/* A record with no cover: a plain black sleeve with a steel edge. */
+.jacket .sleeve.blank { display: flex; align-items: center; justify-content: center; color: var(--steel-edge); background: linear-gradient(135deg, #17191b, #060607); }
+@keyframes turn { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .jacket .label { animation: none; } .jacket .disc { transition: none; } }
 .pb-text { flex: 1; min-width: 0; }
-.pb-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pb-title { font: 600 1rem/1.35 var(--mono); letter-spacing: .01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pb-line { color: var(--muted); font-size: .85rem; min-height: 1.3em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pb-now .fmts { flex: none; margin: 0; flex-wrap: nowrap; }
 /* On the narrowest screens the file's badge stays and the decoder's
@@ -239,6 +277,8 @@ button:disabled { opacity: .45; cursor: default; }
 .pb-switches { flex: 1; display: flex; justify-content: space-around; gap: .2rem; }
 .sw { width: 2.6rem; height: 2.4rem; padding: 0; border-radius: 9px; display: flex; align-items: center; justify-content: center; color: var(--muted); background: transparent; border-color: transparent; }
 .sw:hover { border-color: var(--line); background: var(--raised); }
+.sw.blend { position: relative; }
+.sw.blend .secs { position: absolute; right: .22rem; bottom: .08rem; font: 600 .56rem var(--mono); }
 .sw.on { color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); border-color: color-mix(in srgb, var(--accent) 55%, transparent); }
 .pb-level { flex: 1; min-width: 0; display: flex; align-items: center; gap: .4rem; }
 .pb-level.none { display: none; }
@@ -339,6 +379,7 @@ button:disabled { opacity: .45; cursor: default; }
 .i-saved { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7 4h10v16l-5-3.6L7 20z'/%3E%3C/svg%3E"); }
 .i-toqueue { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 12h9M8.5 8l4 4-4 4M16 6h5M16 12h5M16 18h5'/%3E%3C/svg%3E"); }
 .i-fromqueue { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 6h5M3 12h5M3 18h5M11.5 12h9M16.5 8l4 4-4 4'/%3E%3C/svg%3E"); }
+.i-blend { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M3 17.5c7 0 11-11 18-11M3 6.5c7 0 11 11 18 11'/%3E%3C/svg%3E"); }
 .i-list { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M4 7h16M4 12h16M4 17h10'/%3E%3C/svg%3E"); }
 
 /* Lists: the queue, the library, the stations. */
@@ -497,7 +538,7 @@ button:disabled { opacity: .45; cursor: default; }
 .trackhead { flex: none; margin-bottom: .5rem; }
 .libnote { flex: none; margin: 0 0 .5rem; }
 .tracks { gap: 0; flex: 1 1 0; min-height: 6rem; overflow-y: auto; overflow-anchor: none; overscroll-behavior: contain; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
-.tracks li.song { height: var(--row); border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; transition: none; }
+.tracks li.song { flex: none; height: var(--row); border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; transition: none; }
 .tracks li.song:last-child { border-bottom: 0; }
 .tracks li.song .grow { min-width: 0; padding-top: .25rem; padding-bottom: .25rem; }
 .tracks .title, .tracks .line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -508,15 +549,33 @@ button:disabled { opacity: .45; cursor: default; }
 .tracks li.song.picked { background: color-mix(in srgb, var(--accent) 18%, transparent); box-shadow: inset 2px 0 0 var(--accent); }
 .tracks li.song.picked .title { font-weight: 600; }
 .tracks li.song .grow { cursor: default; }
-/* A track row, left to right: number, title over artist, album over
-   year and genre, what the file is, length, plus. The album block is
-   its own column where there is width for one and folds into the line
-   under the title where there is not. */
+/* A track row. Narrow: the number, the title over one line of artist
+   and album, what the file is, the length, the plus. Wide (.table, set
+   by the page from the list's measured width): one line, a column per
+   fact, under a row of headings. Both are the same markup; .cells is a
+   block in one and a grid in the other. */
 .tracks li.song .num { flex: none; width: 1.5rem; text-align: right; font: .8rem var(--mono); color: var(--muted); }
 .tracks li.song .grow { flex: 1 1 0; }
-.trkalbum { display: none; flex: .8 1 0; min-width: 0; padding: 0 .4rem; }
-.trkalbum .title { font-size: .92rem; }
-.trkalbum .line { color: var(--muted); font-size: .82rem; }
+.tracks .cells { display: block; text-align: left; background: transparent; border-color: transparent; border-radius: 0; }
+.c-title, .c-line, .c-artist, .c-album, .c-year { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.c-title, .c-line { display: block; }
+.c-line { color: var(--muted); font-size: .85rem; }
+.c-artist, .c-album, .c-year { display: none; }
+.c-fmt { flex: none; }
+.trackcols { flex: none; display: flex; align-items: center; gap: .4rem; padding: .3rem .25rem .3rem .5rem; font: .66rem var(--mono); letter-spacing: .16em; text-transform: uppercase; color: var(--muted); border: 1px solid var(--line); border-bottom: 0; background: var(--raised); }
+.trackcols .num { flex: none; width: 1.5rem; text-align: right; }
+.trackcols .cells { flex: 1 1 0; min-width: 0; padding: 0 .8rem; }
+.trackcols .icon-btn { flex: none; width: 2.1rem; }
+.tracks.table .cells, .trackcols .cells { display: grid; grid-template-columns: minmax(0, 2.2fr) minmax(0, 1.5fr) minmax(0, 1.9fr) 3rem; column-gap: 1rem; align-items: center; }
+.tracks.table .c-artist, .tracks.table .c-album, .tracks.table .c-year, .trackcols .c-artist, .trackcols .c-album, .trackcols .c-year { display: block; }
+.tracks.table .c-artist, .tracks.table .c-album { color: var(--muted); }
+.tracks.table .c-year { font: .78rem var(--mono); color: var(--muted); }
+.tracks.table .c-line { display: none; }
+.tracks.table .c-fmt, .trackcols .c-fmt { width: 6.9rem; text-align: right; }
+.tracks.table .time, .trackcols .time { flex: none; width: 3rem; text-align: right; }
+.tracks.table li.song .grow { padding-top: 0; padding-bottom: 0; }
+.tracks.table li.song .icon-btn { padding: .3rem .5rem; }
+.tracks.table { border-top-left-radius: 0; border-top-right-radius: 0; }
 .tracks.list { user-select: none; -webkit-user-select: none; }
 .row-actions .count { font: .72rem var(--mono); color: var(--muted); }
 
@@ -543,8 +602,6 @@ button:disabled { opacity: .45; cursor: default; }
   .col:not(.cur) { display: flex; }
   .tagcrumbs { display: none; }
   .val .grow { padding: 0 .75rem; }
-  .trkalbum { display: block; }
-  .tracks .l-album { display: none; }
   .fmt .figs { display: inline; }
 }
 
@@ -631,6 +688,77 @@ button:disabled { opacity: .45; cursor: default; }
   .page { padding: 1.5rem; }
   .now { padding: 1.75rem 1.5rem; }
 }
+
+/* ============================================================
+   STEEL, GLASS AND LIGHT
+   ============================================================
+   The shapes and the lettering of the look described at the top. Kept
+   together and last, so the look can be read and changed in one place
+   without hunting through the layout rules above.
+
+   Three materials. BLACK is the panel everything is mounted on. STEEL
+   is what a hand touches: the edge of the bar, the thumb of each
+   slider, the key that plays. A DISPLAY is black glass with lettering
+   lit blue from behind: what is playing, the clocks, the figures. */
+button, input, select { border-radius: 2px; }
+button { transition: border-color 160ms var(--ease), background 160ms var(--ease), color 160ms var(--ease), box-shadow 160ms var(--ease); }
+/* The two steel strips, under the header and over the bar, are drawn as
+   elements of their own so the brushing runs along them at its real
+   size. A border filled with the same gradient is squeezed into a few
+   pixels and comes out as a flat white line. */
+.top { background: #000; position: relative; border-bottom: 4px solid transparent; }
+.top::after, .playerbar::before { content: ""; position: absolute; left: 0; right: 0; height: 4px; background: var(--steel); box-shadow: 0 1px 0 rgba(0, 0, 0, .9), 0 0 10px rgba(0, 0, 0, .8); }
+.top::after { bottom: -4px; }
+.playerbar::before { top: -5px; height: 5px; }
+.brand { font: 700 1.3rem/1.2 var(--serif); letter-spacing: .02em; }
+.brand .host { font: .66rem var(--mono); letter-spacing: .18em; text-transform: uppercase; color: var(--muted); }
+.badge { border-radius: 0; font: .64rem var(--mono); letter-spacing: .14em; text-transform: uppercase; padding: .15rem .55rem; }
+.tab { font: .72rem var(--mono); letter-spacing: .16em; text-transform: uppercase; border-radius: 0; border-width: 0 0 2px 0; padding: .55rem .8rem; }
+.tab.current { background: transparent; border-color: var(--glow); color: var(--fg); text-shadow: 0 0 10px color-mix(in srgb, var(--glow) 60%, transparent); }
+.seg { border-radius: 2px; }
+.segbtn { border-radius: 1px; }
+.col, .tracks, .list li, .pane, .now { border-radius: 2px; }
+.colname, .panetitle { letter-spacing: .16em; }
+.panetitle { font: 600 .74rem var(--mono); }
+.savedchip, .tag { border-radius: 0; letter-spacing: .1em; text-transform: uppercase; }
+.val.on, .tracks li.song.picked { background: color-mix(in srgb, var(--glow) 14%, transparent); }
+
+/* Steel. The key that commits is a steel key with black lettering. */
+button.primary { background: var(--steel); color: #050607; border-color: var(--steel-edge); font-weight: 700; text-shadow: 0 1px 0 rgba(255, 255, 255, .35); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .5), 0 1px 3px rgba(0, 0, 0, .6); }
+button.primary:hover:not(:disabled) { border-color: var(--steel-hi); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .6), 0 0 12px color-mix(in srgb, var(--glow) 35%, transparent); }
+.colhead, .trackcols { background: linear-gradient(180deg, #17191b, #0c0d0e); border-bottom: 1px solid var(--steel-edge); }
+.divider::after { background: var(--steel-edge); }
+.divider:hover::after, .divider.held::after { background: var(--steel-hi); }
+.playerbar .tr.play { background: var(--steel); color: #050607; border-color: var(--steel-edge); border-radius: 50%; width: 2.9rem; height: 2.9rem; margin: 0 .25rem; box-shadow: inset 0 1px 0 rgba(255, 255, 255, .55), 0 1px 4px rgba(0, 0, 0, .7); }
+.playerbar .tr.play:hover { background: var(--steel); border-color: var(--steel-hi); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .6), 0 0 14px color-mix(in srgb, var(--glow) 40%, transparent); }
+/* Both sliders have steel thumbs. They still differ in everything
+   else: the position is a thin lit line with a round knob, the level a
+   wedge with a tall fader cap. */
+.pb-level .slot input[type=range]::-webkit-slider-thumb { background: var(--steel); border: 1px solid #000; border-radius: 2px; width: .7rem; }
+.pb-level .slot input[type=range]::-moz-range-thumb { background: var(--steel-mid); border: 1px solid #000; border-radius: 2px; width: .55rem; }
+.progress input[type=range]::-webkit-slider-thumb { background: var(--steel); border: 1px solid #000; }
+.progress input[type=range]::-moz-range-thumb { background: var(--steel-mid); border: 1px solid #000; }
+.pb-level .wedge { background: linear-gradient(to right, var(--steel-mid) var(--pct), #1c1f22 var(--pct)); }
+
+/* Displays. Black glass, a hairline of steel round it, lettering lit
+   from behind. */
+.pb-text { background: #020406; border: 1px solid #1d2226; border-radius: 2px; padding: .2rem .6rem; box-shadow: inset 0 0 14px rgba(99, 200, 255, .07), inset 0 1px 3px rgba(0, 0, 0, .9); }
+.pb-title, .playerbar .clock, .pb-level .typed, .sw.blend .secs { color: var(--glow); text-shadow: 0 0 8px color-mix(in srgb, var(--glow) 65%, transparent), 0 0 1px var(--glow); }
+.pb-line { color: color-mix(in srgb, var(--glow) 62%, #000); font-family: var(--mono); font-size: .78rem; }
+.playerbar .clock { font-family: var(--mono); }
+.pb-level .typed { background: #020406; border-color: #1d2226; }
+.fmt { border-radius: 1px; background: #020406; border: 1px solid #1d2226; color: var(--muted); }
+.fmt.lossless { color: var(--glow); border-color: color-mix(in srgb, var(--glow) 40%, #000); background: #020406; text-shadow: 0 0 6px color-mix(in srgb, var(--glow) 50%, transparent); }
+.fmt.hires { color: var(--hires); border-color: color-mix(in srgb, var(--hires) 45%, #000); background: #020406; text-shadow: 0 0 6px color-mix(in srgb, var(--hires) 50%, transparent); }
+.fmt.rate { color: var(--glow); border-color: #1d2226; }
+.sw.on { color: var(--glow); background: #020406; border-color: color-mix(in srgb, var(--glow) 45%, #000); box-shadow: 0 0 10px color-mix(in srgb, var(--glow) 22%, transparent); }
+.dot.on { background: var(--glow); box-shadow: 0 0 8px var(--glow); }
+
+.list li { transition: transform 220ms var(--settle), box-shadow 160ms var(--ease), border-color 160ms var(--ease); }
+/* A row that has just appeared eases in; nothing on the page pops. */
+@keyframes arrive { from { opacity: 0; transform: translateY(4px); } }
+.pane .list li.song, .error, .libnote { animation: arrive 260ms var(--ease) backwards; }
+@media (prefers-reduced-motion: reduce) { .pane .list li.song, .error, .libnote { animation: none; } }
 </style>
 <script defer src="index.js"></script>
 </head>

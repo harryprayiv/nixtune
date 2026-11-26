@@ -6,14 +6,17 @@
 -- |
 -- | THE FIVE GROUPS, and what happens to each as the bar narrows.
 -- |
--- |   now        the cover, the title, the artist and album, and what the
--- |              DAC is being fed. Always drawn, at every width, with
--- |              "Nothing queued" when that is the case, so the bar keeps
--- |              one shape.
+-- |   now        the record, the title, the artist and album, and what the
+-- |              DAC is being fed. The record is the cover as a square
+-- |              sleeve with the disc standing out of its side. While
+-- |              something plays the disc slides further out and its
+-- |              label turns; while nothing does it slides back and
+-- |              stops where it was.
 -- |   seek       elapsed, the position, the length. Always drawn.
 -- |   transport  previous, play or pause, next. Always drawn. Previous
 -- |              and next skip on a press and scrub while held.
--- |   switches   shuffle, repeat, single, consume, album mode.
+-- |   switches   shuffle, repeat, single, consume, album mode, and the
+-- |              crossfade length.
 -- |   level      mute and the slider; the typed field and the steppers
 -- |              join them where there is room.
 -- |
@@ -34,6 +37,13 @@
 -- | that thickens to the right, in the text colour, with a tall bar for a
 -- | thumb. Both are range inputs, so a drag, a tap and the arrow keys
 -- | work on each with no geometry arithmetic and no FFI.
+-- |
+-- | NOTHING HERE CUTS. Play, pause, previous, next and a seek are sent as
+-- | Transport, SkipClick and CommitSeek, which Main passes through
+-- | Net.softly: the level is eased down on the player, the command lands
+-- | in the silence, and the level is eased back. The switches are sent as
+-- | Command, bare, because none of them changes what is audible at the
+-- | moment it is pressed.
 -- |
 -- | The level's minimum is volumeFloor and not zero. Zero belongs to the
 -- | mute button alone: the left edge of a range input is its minimum, and
@@ -82,15 +92,24 @@ playerBar st =
     , HH.div [ cls "pb-aux" ] [ switches st, level st ]
     ]
 
--- | What is playing: the cover when the library has one and a plain
--- | disc when it does not, so the text beside it never shifts; the
--- | title; the artist and album; and what the DAC is being fed.
+-- | What is playing: the sleeve and its record, a plain black sleeve
+-- | when the library has no cover, so the text beside it never shifts;
+-- | the title; the artist and album; and what the DAC is being fed.
 nowBlock :: forall m. State -> H.ComponentHTML Action () m
 nowBlock st =
   HH.div [ cls "pb-now" ]
-    [ case artUrl st of
-        Just url -> HH.img [ cls "pb-art", HP.src url, HP.alt "", HE.onError \_ -> ArtMissing ]
-        Nothing -> HH.div [ cls "pb-art blank" ] [ icon "disc" ]
+    [ HH.div [ classes ([ "jacket" ] <> (if st.status.state == Playing then [ "turning" ] else [])) ]
+        -- The record first, so the sleeve is drawn over it.
+        [ HH.div [ cls "disc" ]
+            [ case cover of
+                Just url -> HH.img [ cls "label", HP.src url, HP.alt "" ]
+                Nothing -> HH.div [ cls "label blank" ] []
+            , HH.div [ cls "spindle" ] []
+            ]
+        , case cover of
+            Just url -> HH.img [ cls "sleeve", HP.src url, HP.alt "", HE.onError \_ -> ArtMissing ]
+            Nothing -> HH.div [ cls "sleeve blank" ] [ icon "disc" ]
+        ]
     , HH.div [ cls "pb-text" ]
         [ HH.div [ cls "pb-title", HP.title title ] [ HH.text title ]
         , HH.div [ cls "pb-line", HP.title line ] [ HH.text line ]
@@ -100,6 +119,7 @@ nowBlock st =
         bs -> HH.div [ cls "fmts" ] bs
     ]
   where
+  cover = artUrl st
   title = maybe "Nothing queued" Mpd.songTitle st.current
   line = case st.current of
     Just s -> Mpd.songLine s
@@ -156,7 +176,7 @@ transport st =
     , HH.button
         [ cls "tr play"
         , HP.title playTitle
-        , HE.onClick \_ -> Command playPause
+        , HE.onClick \_ -> Transport playPause
         ]
         [ iconSized "lg" playGlyph ]
     , skip 1 "next" "Next. Hold to fast forward."
@@ -202,6 +222,19 @@ switches st =
         , HE.onClick \_ -> ToggleAlbumMode
         ]
         [ icon "album" ]
+    -- The crossfade length. One press steps to the next choice and
+    -- round to off. It is MPD's own setting, so every page shows it.
+    , HH.button
+        [ classes ([ "sw", "blend" ] <> (if st.status.xfade > 0 then [ "on" ] else []))
+        , HP.title
+            ( if st.status.xfade > 0 then "Crossfade: each track fades into the next over " <> show st.status.xfade <> " seconds. Press to change."
+              else "Crossfade is off: tracks follow one another with no overlap. Press to turn it on."
+            )
+        , HE.onClick \_ -> CycleCrossfade
+        ]
+        [ icon "blend"
+        , HH.span [ cls "secs" ] [ HH.text (if st.status.xfade > 0 then show st.status.xfade else "") ]
+        ]
     ]
   where
   mpd glyph title command on =

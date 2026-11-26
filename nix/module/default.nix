@@ -170,6 +170,81 @@ in
       };
     };
 
+    seamless = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          Keep the output device open at one format and convert every
+          track to it, instead of handing each file to the DAC as it is.
+
+          Handing files over as they are means the device is closed and
+          reopened whenever the next track's sample rate or depth is
+          different, and a DAC makes a noise when its clock relocks.
+          That is the click between a 44.1 kHz album and a 96 kHz one,
+          and between an MP3 and a FLAC. MPD can also only crossfade two
+          tracks that share a format. With one fixed format neither
+          happens: the device never reopens between tracks, and any two
+          tracks can be crossfaded.
+
+          The cost is that playback is no longer bit-perfect: a track
+          whose rate is not the fixed one is resampled, by soxr at its
+          highest quality. Set this to false to get the bit-perfect path
+          back, and the clicks with it.
+        '';
+      };
+      format = mkOption {
+        type = types.str;
+        default = if config.services.nixtune.output.convert then "48000:16:2" else "96000:24:2";
+        defaultText = lib.literalExpression ''"96000:24:2" on a DAC, "48000:16:2" on an output MPD has to convert for'';
+        example = "88200:24:2";
+        description = ''
+          The one format everything is converted to, as MPD writes it:
+          rate:bits:channels. It has to be one the output takes.
+        '';
+      };
+      crossfade = mkOption {
+        type = types.nullOr (types.ints.between 0 30);
+        default = 6;
+        description = ''
+          Seconds of crossfade between one track and the next, set at
+          every MPD start, or null to leave whatever the page last chose.
+          The page's control changes it until the next start.
+        '';
+      };
+      replayGain = mkOption {
+        type = types.enum [
+          "off"
+          "album"
+          "track"
+          "auto"
+        ];
+        default = "auto";
+        description = ''
+          MPD's replaygain mode while seamless is on. It only acts on
+          files that carry ReplayGain tags; "auto" uses the album's gain
+          while an album plays in order and the track's otherwise, so a
+          quiet record after a loud one does not need a hand on the knob.
+        '';
+      };
+    };
+
+    transitions = {
+      fadeOutMs = mkOption {
+        type = types.ints.between 60 5000;
+        default = 320;
+        description = ''
+          How long the level takes to ease down before the page changes
+          what is playing: a skip, a pause, a seek, a new queue.
+        '';
+      };
+      fadeInMs = mkOption {
+        type = types.ints.between 60 10000;
+        default = 900;
+        description = "How long the level takes to ease back up afterwards.";
+      };
+    };
+
     radio.stations = mkOption {
       type = types.listOf station;
       default = [ ];

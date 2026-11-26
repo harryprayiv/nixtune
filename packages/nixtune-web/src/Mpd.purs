@@ -83,6 +83,8 @@ type Status =
   , repeat :: Boolean
   , single :: Boolean
   , consume :: Boolean
+  -- Seconds of crossfade between one track and the next; 0 is none.
+  , xfade :: Int
   , updating :: Boolean
   -- What the decoder is actually producing, as MPD's "audio" line:
   -- samplerate:bits:channels, with "f" or "dsd64" in the bits field for
@@ -104,6 +106,7 @@ emptyStatus =
   , repeat: false
   , single: false
   , consume: false
+  , xfade: 0
   , updating: false
   , audio: Nothing
   , bitrate: Nothing
@@ -180,6 +183,7 @@ parseStatus ls =
   , repeat: lookup "repeat" ps == Just "1"
   , single: lookup "single" ps == Just "1"
   , consume: lookup "consume" ps == Just "1"
+  , xfade: fromMaybe 0 (lookup "xfade" ps >>= fromString)
   , updating: lookup "updating_db" ps /= Nothing
   , audio: lookup "audio" ps
   , bitrate: lookup "bitrate" ps >>= fromString

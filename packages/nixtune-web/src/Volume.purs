@@ -1,8 +1,8 @@
 -- | The level: how a change is applied. The bar that asks for one is in
 -- | Player.
 -- |
--- | A press or a drag sets a target and the level walks to it a few units
--- | at a time rather than jumping. Where each write goes depends on the
+-- | A press or a drag sets a target and the level is eased to it, never
+-- | jumped. Where each write goes depends on the
 -- | host: a socket to the amixer helper when capabilities.json names one,
 -- | MPD's own setvol otherwise. The level the page SHOWS always comes
 -- | back from MPD, which reports the mixer whoever moved it, so AirPlay
@@ -11,47 +11,70 @@ module Volume where
 
 import Prelude
 
+import Data.Int (round, toNumber)
 import Data.Maybe (Maybe(..), fromMaybe)
 import Effect.Aff (Milliseconds(..), delay)
 import Effect.Aff.Class (class MonadAff)
 import Effect.Class (liftEffect)
 import Halogen as H
 import Net (send)
-import Types (Conn(..), M, Req(..), volumeGlideMs, volumeGlideStep)
+import Types (Conn(..), M, Req(..), volumeEaseMax, volumeEaseMin, volumeEaseMs)
 import Web.Socket.WebSocket as WS
 
 -- | Ask for a level. The bar reports every pixel of a drag, so the value
 -- | is held in the state and the sender below decides what is written.
+-- | During an eased change of what is playing the level being held for
+-- | the rise moves with it, so the bar shows what was just asked for.
 setVolume :: forall o m. MonadAff m => Int -> M o m Unit
 setVolume v = do
-  H.modify_ _ { volDraft = Just v }
+  H.modify_ \st -> st
+    { volDraft = Just v
+    , soft = st.soft { level = map (const v) st.soft.level }
+    }
   busy <- H.gets _.volSending
   unless busy do
     H.modify_ _ { volSending = true }
     void (H.fork sendVolume)
 
--- | Walk the level toward the target one step at a time until it arrives.
--- | The step is proportional to what is left, so the move starts quickly
--- | and settles softly, with a floor of one so it always finishes. The
--- | draft is not cleared here: it stands until MPD reports the level
+-- | Ease the level to the target. No change of level is a jump: a tap at
+-- | the far end of the slider, a typed number, mute and unmute all travel
+-- | there along x*x*(3-2x), which leaves slowly and arrives slowly. The
+-- | number of steps grows with the distance, so a nudge is quick and a
+-- | move across the whole range takes about a second.
+-- |
+-- | A drag is a stream of targets a unit or two apart. Each one starts a
+-- | new ease from wherever the level is, a few steps long, so the level
+-- | follows the finger closely and still never steps.
+-- |
+-- | The draft is not cleared here: it stands until MPD reports the level
 -- | back (see reply RStatus), so the thumb never falls back for a frame.
 sendVolume :: forall o m. MonadAff m => M o m Unit
 sendVolume = do
   st <- H.get
   case st.volDraft of
-    Nothing -> H.modify_ _ { volSending = false }
+    Nothing -> H.modify_ _ { volSending = false, volPlan = Nothing }
     Just target -> do
       let
-        now = fromMaybe (fromMaybe target st.status.volume) st.volSent
-      if now == target then H.modify_ _ { volSending = false }
+        known = case st.soft.level of
+          Just l -> Just l
+          Nothing -> st.status.volume
+        now = fromMaybe (fromMaybe target known) st.volSent
+      if now == target then H.modify_ _ { volSending = false, volPlan = Nothing }
       else do
         let
-          gap = target - now
-          step = clamp 1 volumeGlideStep ((if gap < 0 then negate gap else gap) / 3)
-          next = if gap > 0 then min target (now + step) else max target (now - step)
-        writeVolume next
-        H.modify_ _ { volSent = Just next }
-        H.liftAff (delay (Milliseconds volumeGlideMs))
+          gap = if target > now then target - now else now - target
+          plan = case st.volPlan of
+            Just p | p.to == target -> p
+            _ -> { from: now, to: target, i: 0, n: clamp volumeEaseMin volumeEaseMax (gap * 2 / 3) }
+          i = plan.i + 1
+          x = toNumber i / toNumber plan.n
+          eased = x * x * (3.0 - 2.0 * x)
+          next =
+            if i >= plan.n then target
+            else plan.from + round (toNumber (plan.to - plan.from) * eased)
+        when (next /= now) (writeVolume next)
+        H.modify_ _ { volSent = Just next, volPlan = Just (plan { i = i }) }
+        H.liftAff (delay (Milliseconds volumeEaseMs))
         sendVolume
 
 -- | One level, to whichever thing on this host can actually apply it.

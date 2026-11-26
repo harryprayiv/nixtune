@@ -113,6 +113,10 @@ type Tracks =
 -- |   lossless     whether everything is narrowed to the files that keep
 -- |                every sample. It is one more term of every filter, so
 -- |                the columns narrow with the list.
+-- |   wide         whether the track list is wide enough to be a table,
+-- |                one line a track with a column per fact. Measured,
+-- |                because the row height the slices are counted in
+-- |                depends on it (trackPitch).
 -- |   widths       each column's share of the row, as flex weights, and
 -- |   split        the columns' share of the height against the track
 -- |                list's. Both are what dragging a divider changes.
@@ -125,6 +129,7 @@ type Tracks =
 type Browser =
   { hidden :: Array Axis
   , lossless :: Boolean
+  , wide :: Boolean
   , widths :: Widths
   , split :: Number
   , genre :: Column
@@ -166,6 +171,7 @@ emptyBrowser :: Number -> Browser
 emptyBrowser height =
   { hidden: [ AxGenre ]
   , lossless: false
+  , wide: false
   , widths: evenWidths
   , split: defaultSplit
   , genre: emptyColumn height
@@ -507,6 +513,19 @@ rowHeight = 40.0
 -- | A track row is two lines.
 trackHeight :: Number
 trackHeight = 58.0
+
+-- | A track row's height as a table row, where the list is wide enough
+-- | for one line to hold everything the two lines held.
+tableHeight :: Number
+tableHeight = 40.0
+
+-- | The least width, in pixels, at which the track list is a table.
+tableWidth :: Number
+tableWidth = 700.0
+
+-- | The row height the track list is drawn and counted in right now.
+trackPitch :: Browser -> Number
+trackPitch br = if br.wide then tableHeight else trackHeight
 
 -- | Rows drawn above and below the viewport, so a fast scroll does not
 -- | show a gap before the next frame lands.

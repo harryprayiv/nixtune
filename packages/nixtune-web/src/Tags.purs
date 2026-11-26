@@ -39,7 +39,8 @@ import Browse
   , topRow
   , topValue
   , trackFilter
-  , trackHeight
+  , trackPitch
+  , tableWidth
   , trackPage
   , yearOrdered
   )
@@ -53,7 +54,7 @@ import Effect.Aff.Class (class MonadAff)
 import Effect.Class (liftEffect)
 import Halogen as H
 import Mpd as Mpd
-import Net (busy, reopen, send, sendList)
+import Net (busy, reopen, send, sendList, softly)
 import Types (BrowseMode(..), Conn(..), Dest(..), M, Req(..), albumFetchLimit, colRef, tracksRef)
 import Web.DOM.Element as Element
 import Web.Event.Event (Event, target)
@@ -386,7 +387,8 @@ scrolledTracks ev = for_ (target ev >>= Element.fromEventTarget) \el -> do
   top <- liftEffect (Element.scrollTop el)
   height <- liftEffect (Element.clientHeight el)
   t <- getTracks
-  when (topRow { top, height } trackHeight /= topRow t.vp trackHeight || height /= t.vp.height) do
+  pitch <- map trackPitch getBrowser
+  when (topRow { top, height } pitch /= topRow t.vp pitch || height /= t.vp.height) do
     modifyTracks _ { vp = { top, height } }
     fetchAround
 
@@ -403,7 +405,13 @@ measure = do
   el <- H.getRef tracksRef
   for_ el \e -> do
     vp <- read e
-    when (vp /= br.tracks.vp) do
+    -- Table or two-line rows, by the width the list really has. The row
+    -- height follows, and with it what the slice has to cover.
+    width <- liftEffect (Element.clientWidth e)
+    let
+      wide = width >= tableWidth
+    when (wide /= br.wide) (modifyBrowser _ { wide = wide })
+    when (vp /= br.tracks.vp || wide /= br.wide) do
       modifyTracks _ { vp = vp }
       fetchAround
   where
@@ -472,9 +480,10 @@ setLibraryCount n = do
 fetchAround :: forall o m. MonadAff m => M o m Unit
 fetchAround = do
   t <- getTracks
+  pitch <- map trackPitch getBrowser
   let
-    want = clamp 0 (max 0 (t.total - 1)) (topRow t.vp trackHeight)
-    reach = Int.ceil ((t.vp.top + t.vp.height * 2.0) / trackHeight)
+    want = clamp 0 (max 0 (t.total - 1)) (topRow t.vp pitch)
+    reach = Int.ceil ((t.vp.top + t.vp.height * 2.0) / pitch)
     held = heldTo t
   unless (t.pending || t.total == 0) do
     if want < t.from || want >= held then do
@@ -592,7 +601,11 @@ filterCommand play = do
             send Lib (RAlbum { play, dest: st.dest, gen: t.gen }) ("find " <> Mpd.quote f <> " window 0:" <> show albumFetchLimit)
       | otherwise -> do
           case st.dest of
-            ToQueue -> sendList Cmd ((if play then [ "clear" ] else []) <> [ "findadd " <> Mpd.quote f ] <> (if play then [ "play" ] else []))
+            -- Replacing what is playing goes through the ease (Net.softly);
+            -- adding to the end changes nothing anyone can hear.
+            ToQueue ->
+              if play then softly [ "clear", "findadd " <> Mpd.quote f, "play" ]
+              else send Cmd RFire ("findadd " <> Mpd.quote f)
             ToPlaylist n -> send Cmd RFire ("searchaddpl " <> Mpd.quote n <> " " <> Mpd.quote f)
           note (said st.dest play (show t.total <> (if t.total == 1 then " track" else " tracks")))
     songs, _
@@ -632,7 +645,9 @@ deliverAlbums dest play songs = do
 -- | reports as one change.
 deliver :: forall o m. MonadAff m => Dest -> Boolean -> Array String -> M o m Unit
 deliver dest play uris = unless (Array.null uris) $ case dest of
-  ToQueue -> sendList Cmd ((if play then [ "clear" ] else []) <> map (\u -> "add " <> Mpd.quote u) uris <> (if play then [ "play" ] else []))
+  ToQueue ->
+    if play then softly ([ "clear" ] <> map (\u -> "add " <> Mpd.quote u) uris <> [ "play" ])
+    else sendList Cmd (map (\u -> "add " <> Mpd.quote u) uris)
   ToPlaylist n -> sendList Cmd (map (\u -> "playlistadd " <> Mpd.quote n <> " " <> Mpd.quote u) uris)
 
 tally :: Int -> String
