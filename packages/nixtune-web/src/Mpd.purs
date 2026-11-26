@@ -31,6 +31,11 @@ module Mpd
   , songLine
   , fileFormat
   , streamFormat
+  , Audio
+  , parseAudio
+  , Grade
+  , songGrade
+  , losslessExtensions
   , basename
   , extension
   , clock
@@ -114,6 +119,17 @@ type Song =
   , pos :: Maybe Int
   , id :: Maybe Int
   , duration :: Number
+  -- What a listing carries beyond the three names, all of it optional
+  -- because all of it is whatever the file's tags hold. `format` is the
+  -- audio format MPD read when it scanned the file, in the same
+  -- samplerate:bits:channels form as the status line's `audio`.
+  , albumArtist :: Maybe String
+  , track :: Maybe Int
+  , disc :: Maybe Int
+  , date :: Maybe String
+  , originalDate :: Maybe String
+  , genre :: Maybe String
+  , format :: Maybe String
   }
 
 -- | One line of an lsinfo listing.
@@ -197,7 +213,21 @@ newSong file =
   , pos: Nothing
   , id: Nothing
   , duration: 0.0
+  , albumArtist: Nothing
+  , track: Nothing
+  , disc: Nothing
+  , date: Nothing
+  , originalDate: Nothing
+  , genre: Nothing
+  , format: Nothing
   }
+
+-- | The number at the head of a Track or Disc tag. Taggers write "3",
+-- | "03" and "3/12" for the same thing.
+leadingInt :: String -> Maybe Int
+leadingInt v = fromString (String.takeWhile isDigit v)
+  where
+  isDigit c = c >= String.codePointFromChar '0' && c <= String.codePointFromChar '9'
 
 field :: String -> String -> Song -> Song
 field k v s = case k of
@@ -208,6 +238,13 @@ field k v s = case k of
   "Pos" -> s { pos = fromString v }
   "Id" -> s { id = fromString v }
   "duration" -> s { duration = fromMaybe 0.0 (Number.fromString v) }
+  "AlbumArtist" -> s { albumArtist = Just v }
+  "Track" -> s { track = leadingInt v }
+  "Disc" -> s { disc = leadingInt v }
+  "Date" -> s { date = Just v }
+  "OriginalDate" -> s { originalDate = Just v }
+  "Genre" -> s { genre = Just v }
+  "Format" -> s { format = Just v }
   _ -> s
 
 -- | An lsinfo listing: directories, playlists and files, in MPD's order.
@@ -368,6 +405,82 @@ fileFormat f
   where
   lossless label = Just { label, quality: Lossless }
   lossy label = Just { label, quality: Lossy }
+
+-- | The extensions fileFormat calls lossless, for the one place that has
+-- | to say the same thing to MPD as a filter (Browse.losslessTerm).
+losslessExtensions :: Array String
+losslessExtensions = [ "flac", "wav", "aiff", "aif", "alac", "ape", "wv", "dsf", "dff" ]
+
+-- | An audio format line taken apart. MPD writes samplerate:bits:channels
+-- | for PCM, with "f" for float where the bits would be, and dsdN:channels
+-- | for DSD.
+type Audio = { rate :: Int, bits :: Maybe Int, dsd :: Boolean }
+
+parseAudio :: String -> Maybe Audio
+parseAudio a = case String.split (Pattern ":") a of
+  [ rate, bits, _ ] -> case fromString rate of
+    Just r -> Just { rate: r, bits: fromString bits, dsd: String.take 3 bits == "dsd" }
+    Nothing -> dsdOf rate
+  [ rate, _ ] -> dsdOf rate
+  _ -> Nothing
+  where
+  dsdOf w =
+    if String.take 3 w == "dsd" then map (\n -> { rate: n * 44100, bits: Nothing, dsd: true }) (fromString (String.drop 3 w))
+    else Nothing
+
+-- | How good a file is, as far as a listing can say: its container, and
+-- | the depth and rate MPD read from it at scan time.
+-- |
+-- |   label   the container, as the badge names it: "FLAC"
+-- |   figures the depth and rate of a lossless file, "24/96", when the
+-- |           database has a format for it. A lossy file has none worth
+-- |           printing: its depth and rate say nothing about what was
+-- |           thrown away.
+-- |   hires   lossless and beyond CD: more than 16 bits, more than
+-- |           48 kHz, or DSD
+-- |   score   one number to compare two copies of the same track by.
+-- |           Any lossless file outranks any lossy one; among lossless
+-- |           files depth counts before rate; among lossy ones the codec
+-- |           decides, because a listing carries no bit rate.
+type Grade = { label :: String, figures :: Maybe String, quality :: Quality, hires :: Boolean, score :: Int }
+
+songGrade :: Song -> Maybe Grade
+songGrade s = case fileFormat s.file of
+  Nothing -> Nothing
+  Just f ->
+    let
+      audio = s.format >>= parseAudio
+      figures = s.format >>= streamFormat
+      lossless = f.quality == Lossless
+      hires = lossless && case audio of
+        Just a -> a.dsd || fromMaybe 16 a.bits > 16 || a.rate > 48000
+        Nothing -> false
+      depth = case audio of
+        Just a | a.dsd -> 32
+        Just a -> fromMaybe 16 a.bits
+        Nothing -> 16
+      rate = case audio of
+        Just a -> min 999 (a.rate / 1000)
+        Nothing -> 44
+      score =
+        if lossless then 100000 + depth * 1000 + rate
+        else lossyRank f.label * 1000 + rate
+    in
+      Just
+        { label: f.label
+        , figures: if lossless then figures else Nothing
+        , quality: f.quality
+        , hires
+        , score
+        }
+  where
+  lossyRank = case _ of
+    "Opus" -> 60
+    "M4A" -> 50
+    "AAC" -> 50
+    "Vorbis" -> 45
+    "MP3" -> 40
+    _ -> 20
 
 -- | MPD's audio line, samplerate:bits:channels, as something short:
 -- | "16/44.1", "24/96", "DSD/2822.4". Nothing when it is not that shape.

@@ -2,7 +2,10 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- viewport-fit=cover is what makes env(safe-area-inset-*) report
+     anything. Without it every inset is zero, and as a home-screen app
+     the bottom of the player bar sat under the system's home indicator. -->
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#0f1115">
 <title>nixtune</title>
@@ -29,6 +32,12 @@
   --accent-fg: #0f1115;
   --ok: #9ece6a;
   --error: #f7768e;
+  /* One colour per kind of list, so which one is on screen is never in
+     doubt: the queue is the accent, a saved playlist is amber, the
+     rooms are teal. --hires marks a file beyond CD resolution. */
+  --pl: #e0af68;
+  --room: #73daca;
+  --hires: #bb9af7;
   --mono: ui-monospace, "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
   --sans: system-ui, -apple-system, "Segoe UI", Inter, sans-serif;
 }
@@ -45,6 +54,9 @@
     --accent-fg: #ffffff;
     --ok: #3d7a1a;
     --error: #b3261e;
+    --pl: #8f5e15;
+    --room: #0f766e;
+    --hires: #6b3fb5;
   }
 }
 
@@ -62,7 +74,7 @@ main { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
    a title and an artist name stretched across a wide display is not
    easier to read; the library does not, because three columns and a
    track list can use every pixel there is. */
-.page > .now, .page > .modes, .page > .list, .page > .crumbs, .page > .row-actions, .page > .scan, .page > .empty, .page > .note, .page > .qr {
+.page > .now, .page > .modes, .page > .pane, .page > .list, .page > .crumbs, .page > .row-actions, .page > .scan, .page > .empty, .page > .note, .page > .qr {
   width: 100%; max-width: 60rem; margin-left: auto; margin-right: auto;
 }
 
@@ -78,11 +90,14 @@ button.ghost { background: transparent; color: var(--muted); border-color: trans
 button:disabled { opacity: .45; cursor: default; }
 
 /* Top bar: name, connection, which renderers exist. */
-.top { flex: none; background: var(--panel); border-bottom: 1px solid var(--line); padding: .5rem 1rem; display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; }
+.top { flex: none; background: var(--panel); border-bottom: 1px solid var(--line); padding: calc(.5rem + env(safe-area-inset-top)) 1rem .5rem; display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; }
 .brand { display: flex; align-items: center; gap: .5rem; font: 600 1.05rem var(--mono); margin-right: auto; }
 .brand .host { color: var(--muted); font-weight: 400; font-size: .85rem; }
 .dot { width: .6rem; height: .6rem; border-radius: 50%; background: var(--error); display: inline-block; }
 .dot.on { background: var(--ok); }
+/* Reconnecting, and not yet long enough to be worth a sentence. */
+.dot.wait { background: var(--pl); animation: pulse 1s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .35; } }
 .badges { display: flex; gap: .4rem; flex-wrap: wrap; }
 .badge { font: .72rem var(--mono); color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: .1rem .55rem; }
 
@@ -116,7 +131,13 @@ button:disabled { opacity: .45; cursor: default; }
    sample, outlined for anything that threw some away. The rate badge is
    what the decoder is producing right now, not what the file claims. */
 .fmts { display: flex; gap: .4rem; flex-wrap: wrap; margin-top: .15rem; }
-.fmt { font: 600 .68rem/1.5 var(--mono); letter-spacing: .02em; border-radius: 5px; padding: .05rem .4rem; flex: none; white-space: nowrap; }
+.fmt { font: 600 .72rem/1.5 var(--mono); letter-spacing: .02em; border-radius: 5px; padding: .1rem .45rem; flex: none; white-space: nowrap; }
+/* The depth and rate after the container's name. Where the row is
+   narrow they are kept only for a file beyond CD resolution, which is
+   the case where they say something the name does not. */
+.fmt .figs { display: none; margin-left: .35em; font-weight: 400; }
+.fmt.hires .figs { display: inline; }
+.fmt.hires { background: color-mix(in srgb, var(--hires) 24%, transparent); color: var(--hires); border: 1px solid color-mix(in srgb, var(--hires) 55%, transparent); }
 .fmt.lossless { background: color-mix(in srgb, var(--ok) 22%, transparent); color: var(--ok); border: 1px solid color-mix(in srgb, var(--ok) 45%, transparent); }
 .fmt.lossy { color: var(--muted); border: 1px solid var(--line); }
 .fmt.rate { color: var(--muted); border: 1px solid var(--line); font-weight: 400; }
@@ -162,63 +183,115 @@ button:disabled { opacity: .45; cursor: default; }
 /* Clear, waiting for the press that confirms it. */
 .mode.clear.armed { color: var(--error); border-color: var(--error); background: color-mix(in srgb, var(--error) 12%, transparent); }
 
-/* The player: the track's position on top, transport and level under
-   it, in one frame pinned to the bottom of every view, so a track can be
-   skipped or scrubbed without leaving a browse. The crowding budget is
-   in the media query at the end of this block: under 30rem the typed
-   field and the steppers are not rendered, and everything else stays. */
-.playerbar { flex: none; z-index: 2; background: var(--panel); border-top: 1px solid var(--line); padding: .3rem .75rem calc(.5rem + env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 0; }
-.playerbar .barrow { display: flex; align-items: center; gap: .5rem; }
-.playerbar .progress { margin-top: 0; }
-.playerbar .transport { flex: none; display: flex; align-items: center; gap: .25rem; }
-.playerbar .tr { width: 2.6rem; height: 2.9rem; padding: 0; border-radius: 10px; background: transparent; border-color: transparent; display: flex; align-items: center; justify-content: center; }
+/* ============================================================
+   THE PLAYER BAR
+   ============================================================
+   Pinned under every host view, and the only place the player is: what
+   is playing, the position, the transport, the playback switches and
+   the level (Player.purs says what each group is).
+
+   It is a grid, and the two layouts are two sets of areas.
+
+   Narrow, top to bottom:
+     tabs + (level OR switches)   whichever the tab chooses
+     the position
+     what is playing + transport
+   The level is in the TOP row on purpose. As a home-screen app the
+   bottom edge belongs to the system's own gestures, and a slider there
+   lost drags to them. The bottom row is the title and three large
+   buttons, which need a tap and not a drag.
+
+   Wide: what is playing, the transport and both folding groups in one
+   row, the position under them. */
+.playerbar {
+  flex: none; z-index: 2; background: var(--panel); border-top: 1px solid var(--line);
+  padding: .4rem max(.75rem, env(safe-area-inset-right)) calc(.45rem + env(safe-area-inset-bottom)) max(.75rem, env(safe-area-inset-left));
+  display: grid; align-items: center; column-gap: .5rem; row-gap: .1rem;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas: "tabs aux aux" "seek seek seek" "now now transport";
+}
+.playerbar .progress { grid-area: seek; margin-top: 0; }
+
+.pb-now { grid-area: now; display: flex; align-items: center; gap: .6rem; min-width: 0; }
+.pb-art { width: 2.75rem; height: 2.75rem; flex: none; border-radius: 7px; object-fit: cover; background: var(--raised); box-shadow: 0 1px 6px rgba(0, 0, 0, .35); }
+.pb-art.blank { display: flex; align-items: center; justify-content: center; color: var(--muted); box-shadow: none; }
+.pb-text { flex: 1; min-width: 0; }
+.pb-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pb-line { color: var(--muted); font-size: .85rem; min-height: 1.3em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pb-now .fmts { flex: none; margin: 0; flex-wrap: nowrap; }
+/* On the narrowest screens the file's badge stays and the decoder's
+   figures give way to the title. */
+.pb-now .fmt.rate { display: none; }
+
+.pb-tabs { grid-area: tabs; display: flex; gap: .2rem; }
+.pb-tab { width: 2.4rem; height: 2.4rem; padding: 0; border-radius: 8px; display: flex; align-items: center; justify-content: center; color: var(--muted); background: transparent; border-color: transparent; }
+.pb-tab.on { color: var(--fg); background: var(--raised); border-color: var(--line); }
+
+.pb-transport { grid-area: transport; display: flex; align-items: center; gap: .15rem; }
+.playerbar .tr { width: 2.6rem; height: 2.9rem; padding: 0; border-radius: 10px; background: transparent; border-color: transparent; display: flex; align-items: center; justify-content: center; touch-action: manipulation; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 .playerbar .tr:hover:not(:disabled) { background: var(--raised); border-color: var(--line); }
 .playerbar .tr.play { width: 3.1rem; color: var(--accent); }
 .playerbar .tr.play:hover { background: color-mix(in srgb, var(--accent) 16%, transparent); border-color: var(--accent); }
-.playerbar .mute { flex: none; width: 2.9rem; height: 2.9rem; padding: 0; border-radius: 50%; display: flex; align-items: center; justify-content: center; margin-left: .25rem; }
-.playerbar .mute.on { border-color: var(--error); color: var(--error); }
+/* Held long enough to scrub. */
+.playerbar .tr.scrub { color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); border-color: var(--accent); }
+
+.pb-aux { grid-area: aux; min-width: 0; display: flex; align-items: center; gap: .75rem; }
+.pb-switches { flex: 1; display: flex; justify-content: space-around; gap: .2rem; }
+.sw { width: 2.6rem; height: 2.4rem; padding: 0; border-radius: 9px; display: flex; align-items: center; justify-content: center; color: var(--muted); background: transparent; border-color: transparent; }
+.sw:hover { border-color: var(--line); background: var(--raised); }
+.sw.on { color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); border-color: color-mix(in srgb, var(--accent) 55%, transparent); }
+.pb-level { flex: 1; min-width: 0; display: flex; align-items: center; gap: .4rem; }
+.pb-level.none { display: none; }
+.playerbar.tab-volume .pb-switches { display: none; }
+.playerbar.tab-modes .pb-level { display: none; }
+.pb-level .mute { flex: none; width: 2.4rem; height: 2.4rem; padding: 0; border-radius: 50%; display: flex; align-items: center; justify-content: center; }
+.pb-level .mute.on { border-color: var(--error); color: var(--error); }
 /* Type a level. A number input, so a phone offers digits and the browser
    enforces the range. It commits on Enter and on leaving the field, never
    per keystroke, so typing "45" does not pass through 4. */
-.playerbar .level { display: none; flex: none; width: 3.4rem; padding: .35rem .3rem; font: 1rem var(--mono); text-align: center; -moz-appearance: textfield; }
-.playerbar .level::-webkit-outer-spin-button, .playerbar .level::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
-.playerbar .steps { display: none; flex: none; flex-direction: column; gap: .25rem; }
-.playerbar .steps button { width: 2.4rem; height: 1.5rem; padding: 0; border-radius: 6px; display: flex; align-items: center; justify-content: center; }
+.pb-level .typed { display: none; flex: none; width: 3.4rem; padding: .35rem .3rem; font: 1rem var(--mono); text-align: center; -moz-appearance: textfield; }
+.pb-level .typed::-webkit-outer-spin-button, .pb-level .typed::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.pb-level .steps { display: none; flex: none; flex-direction: column; gap: .2rem; }
+.pb-level .steps button { width: 2.2rem; height: 1.15rem; padding: 0; border-radius: 6px; display: flex; align-items: center; justify-content: center; }
 
-/* The bar. A range input, styled: the track is .5rem of colour and the
-   whole control is 2.75rem tall, so the hit area is a thumb's worth while
-   the drawing stays thin. --pct comes from the page and is read by the
-   track pseudo-elements, which inline style cannot reach directly.
-   touch-action pan-y: a sideways drag moves the level, a vertical swipe
-   still scrolls the page under it. */
-.playerbar .track { flex: 1; min-width: 0; display: flex; align-items: center; padding: 0 .4rem; }
-.playerbar input[type=range] {
-  -webkit-appearance: none; appearance: none;
-  width: 100%; height: 2.75rem; margin: 0; padding: 0;
-  background: transparent; border: 0; touch-action: pan-y;
+/* THE LEVEL IS A WEDGE. It thickens to the right the way loudness does,
+   in the text colour, with a tall bar for a thumb; the position above it
+   is a thin line in the accent colour with a round thumb. The two are
+   never mistaken for each other, in colour or in shape.
+   The wedge is a plain element behind the input, clipped to a wedge and
+   filled up to --pct, which the page sets on .slot so the wedge and the
+   input read one figure. The input's own track is transparent. Its
+   height is 2.75rem, so the hit area is a thumb's worth however thin
+   the drawing. touch-action pan-y: a sideways drag moves the level, a
+   vertical swipe still scrolls the page under it. */
+.pb-level .slot { position: relative; flex: 1; min-width: 4rem; height: 2.75rem; display: flex; align-items: center; }
+.pb-level .wedge { position: absolute; left: 0; right: 0; top: 50%; height: 1.15rem; transform: translateY(-50%); clip-path: polygon(0 72%, 100% 0, 100% 100%, 0 100%); background: linear-gradient(to right, var(--fg) var(--pct), var(--line) var(--pct)); border-radius: 3px; pointer-events: none; }
+.pb-level .slot input[type=range] { -webkit-appearance: none; appearance: none; position: relative; width: 100%; height: 2.75rem; margin: 0; padding: 0; background: transparent; border: 0; touch-action: pan-y; }
+.pb-level .slot input[type=range]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+.pb-level .slot input[type=range]::-webkit-slider-runnable-track { height: 1.15rem; background: transparent; border: 0; }
+.pb-level .slot input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: .55rem; height: 1.9rem; border-radius: 3px; background: var(--fg); border: 2px solid var(--panel); box-shadow: 0 1px 4px rgba(0, 0, 0, .45); margin-top: -.375rem; }
+.pb-level .slot input[type=range]::-moz-range-track { height: 1.15rem; background: transparent; border: 0; }
+.pb-level .slot input[type=range]::-moz-range-thumb { width: .3rem; height: 1.6rem; border-radius: 3px; background: var(--fg); border: 2px solid var(--panel); box-shadow: 0 1px 4px rgba(0, 0, 0, .45); }
+
+@media (min-width: 26rem) {
+  .pb-now .fmt.rate { display: inline-block; }
 }
-.playerbar input[type=range]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 999px; }
-.playerbar input[type=range]::-webkit-slider-runnable-track {
-  height: .5rem; border-radius: 999px;
-  background: linear-gradient(to right, var(--accent) var(--pct), var(--raised) var(--pct));
-  border: 1px solid var(--line);
+/* Wide enough for everything at once: no tabs, both groups drawn. */
+@media (min-width: 56rem) {
+  .playerbar { grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); grid-template-areas: "now transport aux" "seek seek seek"; column-gap: 1rem; padding-left: 1rem; padding-right: 1rem; }
+  .pb-tabs { display: none; }
+  .pb-aux { justify-content: flex-end; }
+  .playerbar.tab-volume .pb-switches, .pb-switches { display: flex; flex: none; }
+  .playerbar.tab-modes .pb-level, .pb-level { display: flex; flex: 0 1 15rem; }
+  .pb-level.none { display: none; }
 }
-.playerbar input[type=range]::-webkit-slider-thumb {
-  -webkit-appearance: none; appearance: none;
-  width: 1.5rem; height: 1.5rem; border-radius: 50%;
-  background: var(--fg); border: 2px solid var(--panel);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, .45);
-  margin-top: -.55rem;
-}
-.playerbar input[type=range]::-moz-range-track {
-  height: .5rem; border-radius: 999px;
-  background: linear-gradient(to right, var(--accent) var(--pct), var(--raised) var(--pct));
-  border: 1px solid var(--line);
-}
-.playerbar input[type=range]::-moz-range-thumb {
-  width: 1.5rem; height: 1.5rem; border-radius: 50%;
-  background: var(--fg); border: 2px solid var(--panel);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, .45);
+/* The two controls that fold away longest are the two with equivalents:
+   the typed level duplicates the slider, and the steppers duplicate the
+   arrow keys and a small drag. */
+@media (min-width: 76rem) {
+  .pb-level, .playerbar.tab-modes .pb-level { flex-basis: 22rem; }
+  .pb-level .typed { display: block; }
+  .pb-level .steps { display: flex; }
 }
 
 /* ============================================================
@@ -247,6 +320,25 @@ button:disabled { opacity: .45; cursor: default; }
 .i-down { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9.5l6 6 6-6'/%3E%3C/svg%3E"); }
 .i-grip { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23000'%3E%3Ccircle cx='9' cy='6' r='1.7'/%3E%3Ccircle cx='15' cy='6' r='1.7'/%3E%3Ccircle cx='9' cy='12' r='1.7'/%3E%3Ccircle cx='15' cy='12' r='1.7'/%3E%3Ccircle cx='9' cy='18' r='1.7'/%3E%3Ccircle cx='15' cy='18' r='1.7'/%3E%3C/svg%3E"); }
 .i-folder { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linejoin='round'%3E%3Cpath d='M3 6.5h6l2 2.5h10v9.5H3z'/%3E%3C/svg%3E"); }
+.i-disc { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Ccircle cx='12' cy='12' r='1.6' fill='%23000'/%3E%3C/svg%3E"); }
+.i-album { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Ccircle cx='12' cy='12' r='2.8'/%3E%3Cpath d='M12 6.2a5.8 5.8 0 0 1 5.8 5.8'/%3E%3C/svg%3E"); }
+.i-shuffle { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 7h3c4 0 5 10 9 10h5.5M17.5 14l3 3-3 3'/%3E%3Cpath d='M3 17h3c1.3 0 2.3-1 3.1-2.3M12.2 9.3C13 8 14 7 15 7h5.5M17.5 4l3 3-3 3'/%3E%3C/svg%3E"); }
+.i-repeat { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 11.5V10a4 4 0 0 1 4-4h11.5M16.5 3l3 3-3 3'/%3E%3Cpath d='M20 12.5V14a4 4 0 0 1-4 4H4.5M7.5 21l-3-3 3-3'/%3E%3C/svg%3E"); }
+.i-single { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 11.5V10a4 4 0 0 1 4-4h11.5M16.5 3l3 3-3 3'/%3E%3Cpath d='M20 12.5V14a4 4 0 0 1-4 4H4.5M7.5 21l-3-3 3-3'/%3E%3Cpath d='M11 10.6l1.6-1v5.2'/%3E%3C/svg%3E"); }
+.i-pacman { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23000'%3E%3Cpath d='M11.5 12l6.4-6.6a9.2 9.2 0 1 0 0 13.2z'/%3E%3Ccircle cx='20.3' cy='12' r='1.7'/%3E%3C/svg%3E"); }
+.i-level { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round'%3E%3Cpath d='M5 18v-2.5M10 18v-5.5M15 18V9.5M20 18V6'/%3E%3C/svg%3E"); }
+.i-rew { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23000'%3E%3Cpath d='M11.5 6l-8.5 6 8.5 6zM21.5 6L13 12l8.5 6z'/%3E%3C/svg%3E"); }
+.i-ff { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23000'%3E%3Cpath d='M12.5 6l8.5 6-8.5 6zM2.5 6L11 12l-8.5 6z'/%3E%3C/svg%3E"); }
+.i-sliders { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 7h8M16 7h4M4 17h2M10 17h10'/%3E%3Ccircle cx='14' cy='7' r='2'/%3E%3Ccircle cx='8' cy='17' r='2'/%3E%3C/svg%3E"); }
+.i-reset { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12a7 7 0 1 0 2.2-5.1'/%3E%3Cpath d='M4.5 4.5v4.6h4.6'/%3E%3C/svg%3E"); }
+.i-genre { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 12.2V4.5h7.7l9.3 9.3-7.7 7.7z'/%3E%3Ccircle cx='8' cy='9' r='1.2' fill='%23000'/%3E%3C/svg%3E"); }
+.i-artist { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='8' r='3.6'/%3E%3Cpath d='M4.5 20c.8-4 3.8-6 7.5-6s6.7 2 7.5 6'/%3E%3C/svg%3E"); }
+.i-lossless { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 12h2l2-5 3 11 3-14 3 14 2.5-6h3.5'/%3E%3C/svg%3E"); }
+.i-rooms { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3.5' y='4' width='7' height='16' rx='1.5'/%3E%3Ccircle cx='7' cy='14.5' r='1.8'/%3E%3Crect x='13.5' y='4' width='7' height='16' rx='1.5'/%3E%3Ccircle cx='17' cy='14.5' r='1.8'/%3E%3C/svg%3E"); }
+.i-check { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12.5l4.5 4.5L19 7.5'/%3E%3C/svg%3E"); }
+.i-saved { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7 4h10v16l-5-3.6L7 20z'/%3E%3C/svg%3E"); }
+.i-toqueue { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 12h9M8.5 8l4 4-4 4M16 6h5M16 12h5M16 18h5'/%3E%3C/svg%3E"); }
+.i-fromqueue { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 6h5M3 12h5M3 18h5M11.5 12h9M16.5 8l4 4-4 4'/%3E%3C/svg%3E"); }
 .i-list { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M4 7h16M4 12h16M4 17h10'/%3E%3C/svg%3E"); }
 
 /* Lists: the queue, the library, the stations. */
@@ -272,16 +364,18 @@ button:disabled { opacity: .45; cursor: default; }
    finger or a mouse, or give it focus and press the arrow keys.
    touch-action none is what stops a drag on a phone being read as a
    scroll of the page underneath. */
-.grip { flex: none; width: 2rem; height: 2.6rem; padding: 0; border-radius: 6px; display: flex; align-items: center; justify-content: center; color: var(--muted); background: transparent; border-color: transparent; cursor: grab; touch-action: none; }
+.grip { flex: none; width: 2.6rem; height: 2.9rem; padding: 0; border-radius: 6px; display: flex; align-items: center; justify-content: center; color: var(--muted); background: transparent; border-color: transparent; cursor: grab; touch-action: none; }
 .grip:hover { background: var(--raised); border-color: var(--line); color: var(--fg); }
 .list li.held .grip { cursor: grabbing; }
 
 /* While a row is held the others slide out of its way. The held row
    itself gets no transition: it has to track the finger exactly, and a
    transition on it would lag by exactly its own duration. */
-.list li { transition: transform 130ms cubic-bezier(.2, .7, .3, 1); }
+/* The curve overshoots a little and settles, so a row that steps aside
+   reads as pushed and not as teleported. */
+.list li { transition: transform 200ms cubic-bezier(.2, 1.35, .4, 1), box-shadow 120ms ease; }
 .list.dragging li { user-select: none; -webkit-user-select: none; }
-.list li.held { transition: none; position: relative; z-index: 3; border-color: var(--accent); box-shadow: 0 6px 18px rgba(0, 0, 0, .45); }
+.list li.held { transition: box-shadow 120ms ease; position: relative; z-index: 3; border-color: var(--tone, var(--accent)); background: var(--raised); box-shadow: 0 12px 30px rgba(0, 0, 0, .5); }
 @media (prefers-reduced-motion: reduce) {
   .list li { transition: none; }
 }
@@ -305,6 +399,9 @@ button:disabled { opacity: .45; cursor: default; }
 .libtop { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1rem; }
 .libtop .search { flex: 1 1 18rem; max-width: 34rem; }
 .modeswitch { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; flex: 1 1 auto; }
+/* On the Queue view the switch is a row of the page, not a share of a
+   row, and must not take the page's spare height. */
+.page > .modeswitch { flex: none; width: 100%; max-width: 60rem; margin-left: auto; margin-right: auto; }
 .seg { display: flex; background: var(--raised); border: 1px solid var(--line); border-radius: 9px; padding: 2px; gap: 2px; }
 .segbtn { background: transparent; border-color: transparent; padding: .35rem .75rem; border-radius: 7px; color: var(--muted); }
 .segbtn.on { background: var(--panel); color: var(--fg); border-color: var(--line); }
@@ -317,12 +414,30 @@ button:disabled { opacity: .45; cursor: default; }
    vh. The columns take the larger share: they are where the choosing
    happens and they hold one line per row, where the list holds two. The
    floor keeps both usable on a short screen; below it the page scrolls. */
-.browser { display: flex; flex-direction: column; gap: .6rem; flex: 1 1 auto; min-height: 24rem; }
-.columns { display: flex; flex-direction: column; gap: .6rem; flex: 60 1 0; min-height: 11rem; }
+/* The two shares are flex weights the page sets inline from the state
+   (Browse.split), which is what the divider under the columns changes.
+   The dividers supply the spacing between the things they separate, so
+   the boxes themselves have no gap. */
+.browser { display: flex; flex-direction: column; gap: 0; flex: 1 1 auto; min-height: 24rem; }
+.columns { display: flex; flex-direction: column; gap: .6rem; flex: 1 1 0; min-height: 7rem; }
+.divider { flex: none; position: relative; touch-action: none; user-select: none; -webkit-user-select: none; }
+.divider::after { content: ""; position: absolute; border-radius: 2px; background: var(--line); transition: background 120ms ease; }
+.divider:hover::after, .divider.held::after { background: var(--accent); }
+.divider.across { height: .9rem; cursor: row-resize; }
+.divider.across::after { left: 50%; top: 50%; width: 2.5rem; height: 3px; transform: translate(-50%, -50%); }
+.divider.upright { display: none; width: .8rem; cursor: col-resize; }
+.divider.upright::after { top: 50%; left: 50%; width: 3px; height: 2.5rem; transform: translate(-50%, -50%); }
 .col { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; flex: 1 1 0; min-width: 0; min-height: 0; }
 .colhead { display: flex; align-items: center; gap: .5rem; padding: .4rem .5rem .4rem .75rem; border-bottom: 1px solid var(--line); background: var(--raised); }
 .colname { font: 600 .78rem var(--mono); letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
 .colhead .count { margin-left: auto; font: .72rem var(--mono); color: var(--muted); }
+/* The column's own clear, at the top of its scrollbar. Dim when there
+   is nothing for it to do, and still there, so it never moves. */
+.colclear { flex: none; padding: .2rem; border-radius: 6px; display: flex; background: transparent; border-color: transparent; color: var(--fg); }
+.colclear:hover { background: var(--panel); border-color: var(--line); }
+.colclear.idle { color: var(--muted); opacity: .4; }
+/* The name as tagged, beside the name an artist is filed under. */
+.val .alias { color: var(--muted); font-size: .85em; margin-left: .5rem; }
 /* How many rows of this column are picked. Beside the count rather than
    instead of it: the count is the length of the list everywhere else on
    the page and stays that here. */
@@ -340,7 +455,7 @@ button:disabled { opacity: .45; cursor: default; }
    is not a way to pick a record. The chips above carry the choices
    already made and go back to them. */
 .col:not(.cur) { display: none; }
-.tagcrumbs { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
+.tagcrumbs { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; margin-bottom: .5rem; }
 .tagcrumbs .crumb { background: var(--raised); border-color: var(--line); border-radius: 999px; padding: .3rem .7rem; }
 /* Only the rows in view are in the page; the rest of the column's
    height is padding of exactly their size, above and below, so the
@@ -379,8 +494,9 @@ button:disabled { opacity: .45; cursor: default; }
    top of the next (Browse.trackHeight, set on the list by the page),
    and the gap the other lists have would add to that and put every row
    a little further down than the page thinks it is. */
-.trackhead { flex: none; }
-.tracks { gap: 0; flex: 40 1 0; min-height: 8rem; overflow-y: auto; overflow-anchor: none; overscroll-behavior: contain; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+.trackhead { flex: none; margin-bottom: .5rem; }
+.libnote { flex: none; margin: 0 0 .5rem; }
+.tracks { gap: 0; flex: 1 1 0; min-height: 6rem; overflow-y: auto; overflow-anchor: none; overscroll-behavior: contain; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
 .tracks li.song { height: var(--row); border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; transition: none; }
 .tracks li.song:last-child { border-bottom: 0; }
 .tracks li.song .grow { min-width: 0; padding-top: .25rem; padding-bottom: .25rem; }
@@ -392,6 +508,15 @@ button:disabled { opacity: .45; cursor: default; }
 .tracks li.song.picked { background: color-mix(in srgb, var(--accent) 18%, transparent); box-shadow: inset 2px 0 0 var(--accent); }
 .tracks li.song.picked .title { font-weight: 600; }
 .tracks li.song .grow { cursor: default; }
+/* A track row, left to right: number, title over artist, album over
+   year and genre, what the file is, length, plus. The album block is
+   its own column where there is width for one and folds into the line
+   under the title where there is not. */
+.tracks li.song .num { flex: none; width: 1.5rem; text-align: right; font: .8rem var(--mono); color: var(--muted); }
+.tracks li.song .grow { flex: 1 1 0; }
+.trkalbum { display: none; flex: .8 1 0; min-width: 0; padding: 0 .4rem; }
+.trkalbum .title { font-size: .92rem; }
+.trkalbum .line { color: var(--muted); font-size: .82rem; }
 .tracks.list { user-select: none; -webkit-user-select: none; }
 .row-actions .count { font: .72rem var(--mono); color: var(--muted); }
 
@@ -413,11 +538,62 @@ button:disabled { opacity: .45; cursor: default; }
 /* Wide enough for the columns to sit side by side, so every one of
    them is drawn and the chips are redundant. */
 @media (min-width: 46rem) {
-  .columns { flex-direction: row; align-items: stretch; gap: .75rem; }
+  .columns { flex-direction: row; align-items: stretch; gap: 0; }
+  .divider.upright { display: block; }
   .col:not(.cur) { display: flex; }
   .tagcrumbs { display: none; }
   .val .grow { padding: 0 .75rem; }
+  .trkalbum { display: block; }
+  .tracks .l-album { display: none; }
+  .fmt .figs { display: inline; }
 }
+
+/* ============================================================
+   PANES: THE QUEUE, A SAVED PLAYLIST, THE ROOMS
+   ============================================================
+   Each is a frame in its own colour (--tone) with a heading that says
+   what it is and what a change made in it does. The queue and a saved
+   playlist hold the same rows with the same handles; the frame is what
+   tells them apart at a glance. */
+.pane { --tone: var(--accent); display: flex; flex-direction: column; gap: .6rem; padding: .75rem; border: 1px solid color-mix(in srgb, var(--tone) 35%, var(--line)); border-left: 4px solid var(--tone); border-radius: 12px; background: color-mix(in srgb, var(--tone) 5%, var(--bg)); }
+.pane-saved { --tone: var(--pl); }
+.pane-rooms { --tone: var(--room); }
+.panehead { display: flex; align-items: flex-start; gap: .6rem; color: var(--tone); }
+.panehead .i { margin-top: .15rem; }
+.panetitle { font: 600 .82rem var(--mono); letter-spacing: .05em; text-transform: uppercase; }
+.panesub { color: var(--muted); font-size: .85rem; }
+.pane .list li.current { border-color: var(--tone); }
+.pane .crumb { color: var(--tone); }
+.savedchip { display: inline-flex; align-items: center; gap: .25rem; font: .72rem var(--mono); color: var(--pl); border: 1px solid color-mix(in srgb, var(--pl) 45%, transparent); border-radius: 999px; padding: .1rem .55rem; white-space: nowrap; }
+.albumchip { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.withicon { display: inline-flex; align-items: center; gap: .4rem; }
+
+/* The library's switches. On a phone the two with a glyph and a word
+   keep the glyph, and the row of switches fits on one line, so the
+   columns get the height. */
+@media (max-width: 30rem) {
+  .withicon .lbl { display: none; }
+  .modeswitch .segbtn { padding: .35rem .55rem; }
+  .modeswitch { gap: .35rem; }
+}
+.reset { color: var(--muted); }
+.reset.live { color: var(--fg); border-color: var(--accent); }
+.seg.cols .segbtn { padding: .35rem .6rem; display: flex; align-items: center; }
+.seg.cols .segbtn.on { color: var(--accent); }
+.mode.lossless.on { color: var(--ok); border-color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+/* Where adds go. Amber when that is a playlist, the playlist colour. */
+.dest { display: inline-flex; align-items: center; gap: .4rem; font-size: .85rem; color: var(--muted); }
+.dest select { font: inherit; color: var(--fg); background: var(--raised); border: 1px solid var(--line); border-radius: 8px; padding: .45rem .5rem; max-width: 13rem; }
+.dest.pl select { color: var(--pl); border-color: var(--pl); }
+
+/* The rooms. */
+.list.rooms li { align-items: flex-start; padding: .6rem .6rem .6rem .75rem; flex-wrap: wrap; }
+.list.rooms .grow { padding: 0; flex: 1 1 14rem; }
+.roombtns { display: flex; flex-wrap: wrap; gap: .35rem; justify-content: flex-end; flex: 1 1 16rem; }
+.roombtns button { padding: .4rem .65rem; font-size: .9rem; }
+.tag { font: .68rem var(--mono); color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 0 .45rem; margin-left: .5rem; vertical-align: .1rem; }
+.tag.focus { color: var(--room); border-color: var(--room); }
+.line.warn { color: var(--error); }
 
 /* The veto button: the tally is the point, so it is on the button and
    not hidden behind it. A browser that has voted gets a filled, dead
@@ -430,8 +606,12 @@ button:disabled { opacity: .45; cursor: default; }
 /* Attribution, the guest footer, search, the QR tab, the scan badge. */
 .added { color: var(--accent); font-size: .85rem; }
 .me { color: var(--muted); font: .8rem var(--mono); text-align: center; padding: .6rem 1rem 1rem; }
-.search { display: flex; gap: .5rem; }
+/* min-width 0 on the form itself: a form's smallest width is otherwise
+   its text field's natural width plus its button, which is wider than a
+   phone once the button has a word on it, and the row ran off the edge. */
+.search { display: flex; gap: .5rem; min-width: 0; }
 .search input { flex: 1; min-width: 0; }
+.search button { flex: none; white-space: nowrap; }
 .crumb-static { color: var(--muted); padding: .25rem .4rem; }
 .plus { color: var(--muted); padding: 0 .6rem; font-size: 1.2rem; }
 .badge.scanning { color: var(--accent); border-color: var(--accent); }
@@ -447,19 +627,9 @@ button:disabled { opacity: .45; cursor: default; }
 
 .error { color: var(--error); background: color-mix(in srgb, var(--error) 10%, transparent); border-top: 1px solid color-mix(in srgb, var(--error) 40%, transparent); padding: .6rem 1rem; margin: 0; position: sticky; bottom: 0; }
 
-/* The two controls that fold away are the two with equivalents: the
-   typed level duplicates the slider, and the steppers duplicate the
-   arrow keys and a small drag. Nothing else is dropped at any width. */
-@media (min-width: 30rem) {
-  .playerbar .level { display: block; }
-  .playerbar .steps { display: flex; }
-}
-
 @media (min-width: 40rem) {
   .page { padding: 1.5rem; }
   .now { padding: 1.75rem 1.5rem; }
-  .playerbar { padding-left: 1rem; padding-right: 1rem; }
-  .playerbar .barrow { gap: .75rem; }
 }
 </style>
 <script defer src="index.js"></script>

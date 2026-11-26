@@ -1,5 +1,5 @@
--- | What every view needs: class attributes, glyphs, and the format badge
--- | that appears on every kind of track row.
+-- | What every view needs: class attributes, glyphs, and the quality
+-- | badge that appears on every kind of track row.
 module Ui where
 
 import Prelude
@@ -7,7 +7,7 @@ import Prelude
 import Data.Maybe (Maybe(..))
 import Halogen.HTML as HH
 import Halogen.HTML.Properties as HP
-import Mpd (Quality(..))
+import Mpd (Quality(..), Song)
 import Mpd as Mpd
 
 -- | One glyph from the set in index.html, painted with the colour of
@@ -26,15 +26,34 @@ cls = HP.class_ <<< HH.ClassName
 classes :: forall r i. Array String -> HP.IProp (class :: String | r) i
 classes = HP.classes <<< map HH.ClassName
 
--- | What a file is, in three or four letters, coloured by whether it
--- | keeps every sample. Nothing at all for a stream or an extension the
--- | page does not recognise: a blank says less than a wrong guess.
-formatBadge :: forall w i. String -> HH.HTML w i
-formatBadge file = case Mpd.fileFormat file of
+-- | What a track is: its container, and for a lossless file the depth
+-- | and rate MPD read from it, "FLAC 24/96". Three colours carry the
+-- | three answers the eye is looking for when choosing between copies:
+-- | beyond CD, lossless, lossy. Nothing at all for a stream or an
+-- | extension the page does not recognise: a blank says less than a
+-- | wrong guess.
+gradeBadge :: forall w i. Song -> HH.HTML w i
+gradeBadge song = case Mpd.songGrade song of
   Nothing -> HH.text ""
-  Just f ->
+  Just g ->
     HH.span
-      [ classes [ "fmt", if f.quality == Lossless then "lossless" else "lossy" ]
-      , HP.title (if f.quality == Lossless then f.label <> ", lossless" else f.label <> ", lossy")
+      [ classes [ "fmt", kind g ]
+      , HP.title (words g)
       ]
-      [ HH.text f.label ]
+      ( [ HH.text g.label ]
+          <> case g.figures of
+            Just f -> [ HH.span [ cls "figs" ] [ HH.text f ] ]
+            Nothing -> []
+      )
+  where
+  kind g
+    | g.hires = "hires"
+    | g.quality == Lossless = "lossless"
+    | otherwise = "lossy"
+  words g
+    | g.hires = full g <> ": lossless, beyond CD resolution"
+    | g.quality == Lossless = full g <> ": lossless"
+    | otherwise = g.label <> ": lossy"
+  full g = case g.figures of
+    Just f -> g.label <> " " <> f
+    Nothing -> g.label

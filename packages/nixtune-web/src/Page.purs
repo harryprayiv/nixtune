@@ -19,28 +19,33 @@ import Halogen.HTML.Properties as HP
 import Library (libraryView)
 import Mpd (PlayState(..))
 import Mpd as Mpd
-import Player (playerBar, seekRow)
+import Player (playerBar, qualityBadges, seekRow)
 import PlaylistView as PlaylistView
 import Reorder (rowRef, rowShift)
+import RoomsView (roomsView)
 import Types
   ( Action(..)
   , QueuePane(..)
   , Role(..)
   , State
   , View(..)
-  , isStream
+  , pageRef
   , partyOn
   , vetoLimit
   , votersAgainst
   )
-import Ui (classes, cls, formatBadge, iconSized)
+import Ui (classes, cls, gradeBadge, icon, iconSized)
 import Web.Event.Event (EventType(..))
 
 render :: forall m. State -> H.ComponentHTML Action () m
 render st = HH.main_
   [ HH.header [ cls "top" ]
       [ HH.div [ cls "brand" ]
-          [ HH.span [ classes [ "dot", if online then "on" else "off" ] ] []
+          [ HH.span
+              [ classes [ "dot", if online then "on" else if st.error == Nothing then "wait" else "off" ]
+              , HP.title (if online then "Connected to the player" else "Reconnecting to the player")
+              ]
+              []
           , HH.span_ [ HH.text "nixtune" ]
           , HH.span [ cls "host" ] [ HH.text (maybe "" _.hostname st.caps) ]
           ]
@@ -52,11 +57,12 @@ render st = HH.main_
           )
       ]
   , HH.nav [ cls "tabs" ] tabs
-  , HH.section [ cls "page" ] $ case st.view of
+  , HH.section [ cls "page", HP.ref pageRef ] $ case st.view of
       NowPlaying -> nowPlaying st
       Queue -> queueView st
       Library -> libraryView st
       Radio -> radioView stations
+      Rooms -> roomsView st
       Qr -> qrView st
   , errorView st.error
   , if st.role == Host then playerBar st else HH.footer [ cls "me" ] [ HH.text ("you are " <> st.nickname) ]
@@ -65,6 +71,7 @@ render st = HH.main_
   online = maybe false _.ready st.cmd
   renderers = Array.filter (_ /= "mpd") (maybe [] _.modules st.caps)
   hasLibrary = maybe false _.library st.caps
+  hasRooms = isJust (st.caps >>= _.multiroom)
   stations = maybe [] _.stations st.caps
   -- From `status`, not from the page's copy of the queue: the queue
   -- itself is only fetched while the Queue view is open.
@@ -76,10 +83,12 @@ render st = HH.main_
         -- vote against.
         <> (if partyOn st then [ tab Queue ("Queue" <> count) ] else [])
         <> (if hasLibrary then [ tab Library "Library" ] else [])
+    -- No Now playing tab: the bar under every view is that (Player).
     Host ->
-      [ tab NowPlaying "Now playing", tab Queue ("Queue" <> count) ]
+      [ tab Queue ("Queue" <> count) ]
         <> (if hasLibrary then [ tab Library "Library" ] else [])
         <> (if null stations then [] else [ tab Radio "Radio" ])
+        <> (if hasRooms then [ tab Rooms "Rooms" ] else [])
         <> [ tab Qr "QR" ]
   tab v label =
     HH.button
@@ -103,24 +112,8 @@ badgeName = case _ of
 whoAdded :: State -> String -> Maybe String
 whoAdded st uri = lookup uri st.addedBy
 
--- | What the DAC is being fed, while something plays: the file's format,
--- | then the depth and rate the decoder is producing, then the bit rate
--- | for a stream, which is the only figure a stream has.
-qualityBadges :: forall w i. State -> Array (HH.HTML w i)
-qualityBadges st = case st.current of
-  Nothing -> []
-  Just song ->
-    [ formatBadge song.file ]
-      <> maybe [] (\r -> [ HH.span [ cls "fmt rate" ] [ HH.text r ] ]) rate
-      <> maybe [] (\b -> [ HH.span [ cls "fmt rate" ] [ HH.text (show b <> " kbps") ] ]) kbps
-  where
-  rate = st.status.audio >>= Mpd.streamFormat
-  -- Printed for a stream, where there is no file to name and no fixed
-  -- depth; for a local file the depth and rate above say more.
-  kbps = case st.current of
-    Just s | isStream s.file -> st.status.bitrate
-    _ -> Nothing
-
+-- | The guest's Now playing card. The host has none: the bar under
+-- | every host view carries all of this (Player).
 nowPlaying :: forall m. State -> Array (H.ComponentHTML Action () m)
 nowPlaying st =
   [ HH.div [ classes ([ "now" ] <> (if isJust (artUrl st) then [ "withart" ] else [])) ]
@@ -149,36 +142,12 @@ nowPlaying st =
       , if st.role == Guest && st.status.duration > 0.0 then seekRow st else HH.text ""
       ]
   ]
-    <>
-      -- The transport and the position live in the bar at the bottom of
-      -- every view (Player.playerBar). Here are the four MPD playback
-      -- modes and Clear, which is the queue-wide action a host reaches
-      -- for from this view. There is no Stop: pause does what a person
-      -- means by it, and the bar has pause.
-      ( if st.role == Host then
-          [ HH.div [ cls "modes" ]
-              [ toggle "Random" st.status.random ("random " <> flag st.status.random)
-              , toggle "Repeat" st.status.repeat ("repeat " <> flag st.status.repeat)
-              , toggle "Single" st.status.single ("single " <> flag st.status.single)
-              , toggle "Consume" st.status.consume ("consume " <> flag st.status.consume)
-              , clearButton st
-              ]
-          ]
-        else
-          [ HH.p [ cls "note" ] [ HH.text stateLine ] ]
-      )
+    <> [ HH.p [ cls "note" ] [ HH.text stateLine ] ]
   where
-  flag b = if b then "0" else "1"
   stateLine = case st.status.state of
     Playing -> "Playing. Add something from the library and it joins the queue."
     Paused -> "Paused by the host."
     Stopped -> "Nothing playing. The first thing you add starts it."
-  toggle label on command =
-    HH.button
-      [ classes ([ "mode" ] <> (if on then [ "on" ] else []))
-      , HE.onClick \_ -> Command command
-      ]
-      [ HH.text label ]
 
 -- | Clear the queue, in two presses. MPD has no undo for `clear`, and a
 -- | queue a room spent an evening building is one stray tap from gone, so
@@ -200,15 +169,29 @@ clearButton st =
 -- | YouTube field and the save-as field above it, and the playlists saved
 -- | on the player, one of which can be open for editing (PlaylistView). A
 -- | guest's is the queue alone, and only in party mode.
+-- |
+-- | The two panes are two different kinds of thing and are drawn as two:
+-- | each sits in its own frame with its own colour and a heading that
+-- | says what it is and what happens to a change made in it. The queue is
+-- | what plays next and is gone when it is cleared. A playlist is a file
+-- | on the player, and every edit to it is written as it is made.
 queueView :: forall m. State -> Array (H.ComponentHTML Action () m)
 queueView st = case st.role, st.pane of
-  Host, PaneSaved -> [ PlaylistView.paneSwitch st [] ] <> PlaylistView.savedView st
-  Host, PaneEdit name -> [ PlaylistView.paneSwitch st [] ] <> PlaylistView.editView st name
+  Host, PaneSaved -> [ PlaylistView.paneSwitch st [], pane "saved" (PlaylistView.savedView st) ]
+  Host, PaneEdit name -> [ PlaylistView.paneSwitch st [], pane "saved" (PlaylistView.editView st name) ]
   Host, PaneQueue ->
-    [ PlaylistView.paneSwitch st [ clearButton st ] ]
-      <> youtubeForm st
-      <> PlaylistView.saveForm st
-      <> [ queueList ]
+    [ PlaylistView.paneSwitch st [ clearButton st ]
+    , pane "queue"
+        ( [ PlaylistView.paneHead "list" "Queue"
+              ( if st.status.queueLength == 0 then "What plays next. Empty."
+                else "What plays next, top to bottom. Drag the handle to reorder. It is not saved anywhere until you save it as a playlist."
+              )
+          ]
+            <> youtubeForm st
+            <> PlaylistView.saveForm st
+            <> [ queueList ]
+        )
+    ]
   Guest, _ ->
     [ if partyOn st then
         HH.p [ cls "note" ]
@@ -217,6 +200,7 @@ queueView st = case st.role, st.pane of
     , queueList
     ]
   where
+  pane kind = HH.div [ classes [ "pane", "pane-" <> kind ] ]
   queueList =
     if null st.queue then HH.p [ cls "empty" ] [ HH.text "The queue is empty. Add something from the library or pick a station." ]
     else HH.ul [ classes ([ "list" ] <> (if isJust st.drag then [ "dragging" ] else [])) ] (Array.mapWithIndex item st.queue)
@@ -241,7 +225,7 @@ queueView st = case st.role, st.pane of
           -- one attribute to compare per row and none worth having.
           <> ( case rowShift st.drag i of
                  0.0 -> []
-                 dy -> [ HP.style ("transform: translateY(" <> show dy <> "px)") ]
+                 dy -> [ HP.style (PlaylistView.shiftStyle (held == Just i) dy) ]
              )
       )
       ( ( if st.role == Host then
@@ -251,15 +235,15 @@ queueView st = case st.role, st.pane of
                 , HE.handler (EventType "pointerdown") (GrabRow i)
                 , HE.onKeyDown (GripKey pos)
                 ]
-                [ iconSized "sm" "grip" ]
+                [ icon "grip" ]
             ]
           else []
         )
-          <> [ rowBody, formatBadge s.file, HH.span [ cls "time" ] [ HH.text (if s.duration > 0.0 then Mpd.clock s.duration else "") ] ]
+          <> [ rowBody, gradeBadge s, HH.span [ cls "time" ] [ HH.text (if s.duration > 0.0 then Mpd.clock s.duration else "") ] ]
           <> (if partyOn st then [ vetoButton st s ] else [])
           <>
             ( if st.role == Host then
-                [ HH.button [ cls "ghost icon-btn", HP.title "Remove", HE.onClick \_ -> DeletePos pos ] [ iconSized "sm" "x" ] ]
+                [ HH.button [ cls "ghost icon-btn", HP.title "Remove from the queue", HE.onClick \_ -> DeletePos i ] [ iconSized "sm" "x" ] ]
               else []
             )
       )

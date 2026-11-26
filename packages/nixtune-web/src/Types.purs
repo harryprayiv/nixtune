@@ -7,7 +7,7 @@ module Types where
 
 import Prelude
 
-import Browse (Axis, Browser, emptyBrowser, tagOf)
+import Browse (Axis, Browser, Widths, emptyBrowser, tagOf)
 import Caps (Caps, Station)
 import Data.Array as Array
 import Data.Maybe (Maybe(..), isJust, maybe)
@@ -31,9 +31,91 @@ data Role = Host | Guest
 
 derive instance eqRole :: Eq Role
 
-data View = NowPlaying | Queue | Library | Radio | Qr
+-- | The views. The host has no Now playing view: everything it showed
+-- | is in the player bar under every view (Player). A guest has no bar,
+-- | so a guest keeps the card. Rooms is the host's, on a host built with
+-- | multiroom.
+data View = NowPlaying | Queue | Library | Radio | Rooms | Qr
 
 derive instance eqView :: Eq View
+
+-- | Where an add from the library goes: the queue, or straight onto the
+-- | end of a saved playlist, which is how a playlist is built without
+-- | passing its tracks through the queue first.
+data Dest = ToQueue | ToPlaylist String
+
+derive instance eqDest :: Eq Dest
+
+-- | Which of the bar's two folding groups a narrow screen shows: the
+-- | level, or the playback switches. A wide screen shows both.
+data BarTab = TabVolume | TabModes
+
+derive instance eqBarTab :: Eq BarTab
+
+-- | Previous or next being held down. A short press skips; a press that
+-- | outlasts holdDelayMs scrubs instead, a step every holdEveryMs for as
+-- | long as it is held, and the release then skips nothing.
+-- |
+-- |   dir      -1 for previous, 1 for next
+-- |   press    names this press, so a timer from an earlier one stops
+-- |   seeking  whether the hold has become a scrub
+-- |   steps    how many steps it has taken, which is what speeds it up
+type Hold = { dir :: Int, press :: Int, seeking :: Boolean, steps :: Int }
+
+-- | A divider in the library: between two columns that sit side by
+-- | side, or under the columns, above the track list.
+data Divider = BetweenColumns Axis Axis | UnderColumns
+
+-- | A divider being dragged.
+-- |
+-- |   start    where the pointer went down, along the divider's axis
+-- |   extent   the size of the box being divided, measured at the grab
+-- |   widths   the columns' weights and
+-- |   split    the columns' share of the height, both as they were at
+-- |            the grab, so the drag is reckoned from a fixed start
+type Resize =
+  { divider :: Divider
+  , start :: Number
+  , extent :: Number
+  , widths :: Widths
+  , split :: Number
+  , subs :: Array H.SubscriptionId
+  }
+
+-- | A read that is asked for again every time something changes, kept to
+-- | one request in flight. `out` says one is; `again` says a change
+-- | arrived while it was, so its reply is already stale and is not shown.
+-- | Ten rows deleted in a second then cost two reads of the list, not
+-- | ten, and the page never works through a backlog of replies that
+-- | describe states the list has already left.
+type Ask = { out :: Boolean, again :: Boolean }
+
+quietAsk :: Ask
+quietAsk = { out: false, again: false }
+
+-- | A room's status, as its coordinator pushes it (nixtune-room's
+-- | Wire.renderStatus).
+type RoomStatus =
+  { room :: String
+  , intent :: String
+  , source :: Maybe String
+  , audience :: Array String
+  , suspended :: Array String
+  , path :: String
+  , interruptedBy :: Maybe String
+  , focus :: Maybe String
+  }
+
+-- | One room's coordinator, as the Rooms view holds it: the socket, the
+-- | last status it pushed, and the last thing it said to a request.
+type RoomLink =
+  { name :: String
+  , socket :: WebSocket
+  , serial :: Int
+  , ready :: Boolean
+  , status :: Maybe RoomStatus
+  , note :: Maybe String
+  }
 
 -- | What the host's Queue view shows: the queue itself, the playlists
 -- | saved on the player, or one of them open for editing, by name.
@@ -102,6 +184,9 @@ data Req
   -- name, so a reply for a playlist that is no longer open is dropped.
   | RSaved
   | RPlaylistSongs String
+  -- Every track a filter matches, for album mode to put in order: what
+  -- to do with the result, and the selection it belongs to.
+  | RAlbum { play :: Boolean, dest :: Dest, gen :: Int }
   | RFire
 
 -- | One connection: its socket, whether MPD has greeted on it, and two
@@ -151,6 +236,9 @@ type Link =
 -- |   mids     the vertical middle of every row, at the moment of grabbing
 -- |   advance  how far a displaced row moves: one row plus the gap
 -- |   subs     the document listeners that run for the length of the drag
+-- |   scroll0  where the view was scrolled to at the grab, and where it is
+-- |   scroll   now: a drag held near an edge scrolls the view, and the
+-- |            row has then travelled by the scroll as well as the finger
 type Drag =
   { from :: Int
   , startY :: Number
@@ -158,6 +246,8 @@ type Drag =
   , mids :: Array Number
   , advance :: Number
   , subs :: Array H.SubscriptionId
+  , scroll0 :: Number
+  , scroll :: Number
   }
 
 type State =
@@ -251,6 +341,34 @@ type State =
   , mode :: BrowseMode
   -- The tag browser: its columns, their selections and the track list.
   , browser :: Browser
+  -- The reads that follow every change, one in flight each (Ask).
+  , queueAsk :: Ask
+  , plAsk :: Ask
+  -- Previous or next held down, the number of the last press, and
+  -- whether the click that follows a release is to be ignored because
+  -- the press was a scrub.
+  , hold :: Maybe Hold
+  , holdTick :: Int
+  , swallow :: Boolean
+  -- Which folding group of the bar a narrow screen shows.
+  , barTab :: BarTab
+  -- Album mode: adds from the library are put in album order, one copy
+  -- of each track, the best one (Album). And where adds go.
+  , albumMode :: Boolean
+  , albumBusy :: Boolean
+  , dest :: Dest
+  -- The last word about an add from the library, under the list's
+  -- heading.
+  , libNote :: Maybe String
+  -- A divider being dragged.
+  , resize :: Maybe Resize
+  -- The Rooms view: one socket per declared room while it is open, a
+  -- "bring it here" waiting for this room to join before the other one
+  -- is silenced, and a Silence waiting for its second press.
+  , rooms :: Array RoomLink
+  , roomBring :: Maybe { origin :: String, source :: String }
+  , roomArmed :: Maybe { room :: String, press :: Int }
+  , roomTick :: Int
   }
 
 initial :: State
@@ -302,6 +420,21 @@ initial =
   , plNote: Nothing
   , mode: Tags
   , browser: emptyBrowser 800.0
+  , queueAsk: quietAsk
+  , plAsk: quietAsk
+  , hold: Nothing
+  , holdTick: 0
+  , swallow: false
+  , barTab: TabVolume
+  , albumMode: false
+  , albumBusy: false
+  , dest: ToQueue
+  , libNote: Nothing
+  , resize: Nothing
+  , rooms: []
+  , roomBring: Nothing
+  , roomArmed: Nothing
+  , roomTick: 0
   }
 
 data Action
@@ -330,7 +463,15 @@ data Action
   | CommitSeek String
   | Browse String
   | SetMode BrowseMode
-  | ToggleGenreColumn
+  -- One column in or out of the chain, the lossless switch, and Reset:
+  -- the search emptied and every column back to All and to its top.
+  | ToggleColumn Axis
+  | ToggleLossless
+  | ResetLibrary
+  -- A divider between columns or under them: grabbed, dragged, let go.
+  | GrabDivider Divider Event
+  | DragDivider Event
+  | DropDivider
   -- A click on a value row: plain, shift or with the platform's
   -- modifier, which the handler reads off the event.
   | Choose Axis String MouseEvent
@@ -387,6 +528,30 @@ data Action
   | RenamePlaylist Event
   | PlRemove Int
   | UpdateLibrary
+  -- Twice a minute, a ping on each quiet connection (keepaliveMs says
+  -- why), and the check that follows a lost connection after
+  -- offlineNoticeMs.
+  | Keepalive
+  | LinkCheck Conn
+  -- Previous (-1) or next (1): pressed, released, and the click that
+  -- follows a release.
+  | HoldStart Int
+  | HoldEnd
+  | SkipClick Int
+  | SetBarTab BarTab
+  | ToggleAlbumMode
+  -- The "Add to" select: "" for the queue, a playlist's name otherwise.
+  | SetDest String
+  -- The Rooms view: a coordinator's socket opening and closing, a line
+  -- off it, a request to one room's coordinator, and the three things
+  -- that take more than one request.
+  | RoomOpened String Int
+  | RoomClosed String Int
+  | RoomChunk String Int String
+  | RoomAsk String String
+  | RoomBring String
+  | RoomSilence String
+  | RoomEverywhere
 
 -- | The monad every handler and helper runs in.
 type M o m = H.HalogenM State Action () o m
@@ -410,6 +575,46 @@ searchPauseMs = 250.0
 
 searchMinChars :: Int
 searchMinChars = 2
+
+-- | How long previous or next has to be held before it scrubs, how often
+-- | a scrub steps, and how far: holdStep seconds for the first few
+-- | steps, then holdStepFast, so a short hold nudges and a long one
+-- | crosses a side of a record.
+holdDelayMs :: Number
+holdDelayMs = 380.0
+
+holdEveryMs :: Number
+holdEveryMs = 220.0
+
+holdStep :: Number
+holdStep = 4.0
+
+holdStepFast :: Number
+holdStepFast = 12.0
+
+holdFastAfter :: Int
+holdFastAfter = 12
+
+-- | How often a quiet connection is pinged. MPD closes a connection that
+-- | has sent nothing for connection_timeout, sixty seconds unless
+-- | configured, and only a connection parked in `idle` is exempt. The
+-- | command and library connections are silent whenever nobody is
+-- | pressing anything, so without this they were dropped and reopened
+-- | once a minute each, for as long as the page was open.
+keepaliveMs :: Int
+keepaliveMs = 25000
+
+-- | How long a connection has to stay down before the page says so. A
+-- | reconnect that succeeds inside this is not worth a word: the dot in
+-- | the corner shows it and nothing the person was doing was lost.
+offlineNoticeMs :: Number
+offlineNoticeMs = 8000.0
+
+-- | The most tracks album mode will fetch to put in order. Past this the
+-- | add is refused with a reason, because a reply that size is not
+-- | bounded by anything the person chose.
+albumFetchLimit :: Int
+albumFetchLimit = 4000
 
 -- | How long the Clear button waits for the press that confirms it.
 clearConfirmMs :: Number
@@ -468,6 +673,15 @@ isQuiet = case _ of
   RPlaylistSongs _ -> true
   _ -> false
 
+-- | The browser's store keys for what the page remembers between visits
+-- | besides the library index: the layout of the library, and the bar's
+-- | switches that are the page's own.
+layoutKey :: String
+layoutKey = "nixtune.layout"
+
+albumModeKey :: String
+albumModeKey = "nixtune.albumMode"
+
 -- | Every attribution in the database, in one command.
 stickerFind :: String
 stickerFind = "sticker find song \"\" " <> stickerName
@@ -501,3 +715,14 @@ colRef axis = H.RefLabel ("col-" <> tagOf axis)
 
 tracksRef :: H.RefLabel
 tracksRef = H.RefLabel "tracks"
+
+-- | The scrolling view, the row of columns and the browser box, for the
+-- | things that measure them: a row drag near an edge, and the dividers.
+pageRef :: H.RefLabel
+pageRef = H.RefLabel "page"
+
+columnsRef :: H.RefLabel
+columnsRef = H.RefLabel "columns"
+
+browserRef :: H.RefLabel
+browserRef = H.RefLabel "browser"

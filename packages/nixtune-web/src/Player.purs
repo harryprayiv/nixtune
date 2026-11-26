@@ -1,37 +1,56 @@
--- | The host's player: the track's position, the transport and the
--- | level, in one frame pinned to the bottom of every view.
+-- | The host's player: what is playing, where in it, the transport, the
+-- | playback switches and the level, in one frame pinned to the bottom of
+-- | every view. There is no Now playing view on the host page. Everything
+-- | it held is here, so nothing about the player depends on which view is
+-- | open.
 -- |
--- | The position used to sit on the Now playing card and the transport in
--- | this bar, so the one thing a person reaches for while listening was
--- | split across the screen with empty space between the halves. All of
--- | it belongs to the player rather than to any one view, so all of it is
--- | here: a seek row on top, the transport and the level under it.
+-- | THE FIVE GROUPS, and what happens to each as the bar narrows.
 -- |
--- | Crowding is handled with a budget rather than a compromise. At phone
--- | width the bar carries the seek row, previous, play/pause, next, mute
--- | and the level slider. The typed level field and the steppers appear
--- | at 30rem and up (index.html). Nothing is dropped at any width: the
--- | two controls that fold away are the two with keyboard and gesture
--- | equivalents.
+-- |   now        the cover, the title, the artist and album, and what the
+-- |              DAC is being fed. Always drawn, at every width, with
+-- |              "Nothing queued" when that is the case, so the bar keeps
+-- |              one shape.
+-- |   seek       elapsed, the position, the length. Always drawn.
+-- |   transport  previous, play or pause, next. Always drawn. Previous
+-- |              and next skip on a press and scrub while held.
+-- |   switches   shuffle, repeat, single, consume, album mode.
+-- |   level      mute and the slider; the typed field and the steppers
+-- |              join them where there is room.
 -- |
--- | The level slider is a range input, so a drag, a tap and the arrow
--- | keys all work with no geometry arithmetic and no FFI. What broke the
--- | first version was its placement: the hit area began at the edge of
--- | the mute button, and the left edge of a range input is its minimum,
--- | so a thumb aimed at mute and landing a few pixels right silenced the
--- | room. Its minimum is volumeFloor rather than zero, zero belongs to
--- | the mute button alone, and the track is drawn from a CSS custom
--- | property set here so the fill always matches the thumb.
+-- | A wide screen shows all five. A narrow one shows the first three and
+-- | ONE of the last two, chosen by the two small tabs beside the
+-- | transport, because five switches and a slider do not fit across a
+-- | phone at a size a thumb can hit. index.html does the arranging; this
+-- | module draws every group every time and marks which tab is up.
+-- |
+-- | WHERE THE LEVEL SITS. On a phone the transport is the bottom row and
+-- | the level is two rows above it. As a home-screen app the bottom of
+-- | the page is where the system's own swipe-up gesture lives, and a
+-- | slider there was fighting it. Three large buttons survive that edge;
+-- | a drag does not.
+-- |
+-- | THE LEVEL AND THE POSITION DO NOT LOOK ALIKE. The position is a thin
+-- | line in the accent colour with a round thumb. The level is a wedge
+-- | that thickens to the right, in the text colour, with a tall bar for a
+-- | thumb. Both are range inputs, so a drag, a tap and the arrow keys
+-- | work on each with no geometry arithmetic and no FFI.
+-- |
+-- | The level's minimum is volumeFloor and not zero. Zero belongs to the
+-- | mute button alone: the left edge of a range input is its minimum, and
+-- | a thumb aimed at mute and landing a few pixels right once silenced
+-- | the room.
 module Player
   ( playerBar
   , seekRow
+  , qualityBadges
   ) where
 
 import Prelude
 
+import Art (artUrl)
 import Data.Int (toNumber)
 import Data.Int as Int
-import Data.Maybe (Maybe(..), fromMaybe)
+import Data.Maybe (Maybe(..), fromMaybe, maybe)
 import Halogen as H
 import Halogen.HTML as HH
 import Halogen.HTML.Events as HE
@@ -40,6 +59,7 @@ import Mpd (PlayState(..))
 import Mpd as Mpd
 import Types
   ( Action(..)
+  , BarTab(..)
   , Role(..)
   , State
   , isStream
@@ -48,45 +68,149 @@ import Types
   , volumeFloor
   , volumeStep
   )
-import Ui (classes, cls, icon, iconSized)
+import Ui (classes, cls, gradeBadge, icon, iconSized)
+import Web.Event.Event (EventType(..))
 import Web.UIEvent.KeyboardEvent as KE
 
 playerBar :: forall m. State -> H.ComponentHTML Action () m
 playerBar st =
-  HH.div [ cls "playerbar" ]
-    [ seekRow st
-    , HH.div [ cls "barrow" ]
-        ( [ HH.div [ cls "transport" ]
-              [ HH.button
-                  [ cls "tr"
-                  , HP.title "Previous"
-                  , HE.onClick \_ -> Command "previous"
-                  ]
-                  [ iconSized "sm" "prev" ]
-              , HH.button
-                  [ cls "tr play"
-                  , HP.title playTitle
-                  , HE.onClick \_ -> Command playPause
-                  ]
-                  [ icon playGlyph ]
-              , HH.button
-                  [ cls "tr"
-                  , HP.title "Next"
-                  , HE.onClick \_ -> Command "next"
-                  ]
-                  [ iconSized "sm" "next" ]
-              ]
-          ]
-            <> volumeGroup st
-        )
+  HH.div [ classes [ "playerbar", if st.barTab == TabModes then "tab-modes" else "tab-volume" ] ]
+    [ nowBlock st
+    , seekRow st
+    , tabs st
+    , transport st
+    , HH.div [ cls "pb-aux" ] [ switches st, level st ]
+    ]
+
+-- | What is playing: the cover when the library has one and a plain
+-- | disc when it does not, so the text beside it never shifts; the
+-- | title; the artist and album; and what the DAC is being fed.
+nowBlock :: forall m. State -> H.ComponentHTML Action () m
+nowBlock st =
+  HH.div [ cls "pb-now" ]
+    [ case artUrl st of
+        Just url -> HH.img [ cls "pb-art", HP.src url, HP.alt "", HE.onError \_ -> ArtMissing ]
+        Nothing -> HH.div [ cls "pb-art blank" ] [ icon "disc" ]
+    , HH.div [ cls "pb-text" ]
+        [ HH.div [ cls "pb-title", HP.title title ] [ HH.text title ]
+        , HH.div [ cls "pb-line", HP.title line ] [ HH.text line ]
+        ]
+    , case qualityBadges st of
+        [] -> HH.text ""
+        bs -> HH.div [ cls "fmts" ] bs
     ]
   where
+  title = maybe "Nothing queued" Mpd.songTitle st.current
+  line = case st.current of
+    Just s -> Mpd.songLine s
+    Nothing -> if st.status.queueLength == 0 then "Add something from the library" else ""
+
+-- | What the DAC is being fed, while something plays: what the file is,
+-- | then the depth and rate the decoder is producing, then the bit rate
+-- | for a stream, which is the only figure a stream has.
+qualityBadges :: forall w i. State -> Array (HH.HTML w i)
+qualityBadges st = case st.current of
+  Nothing -> []
+  Just song ->
+    [ gradeBadge (song { format = Nothing }) ]
+      <> maybe [] (\r -> [ HH.span [ cls "fmt rate", HP.title "What the decoder is producing right now" ] [ HH.text r ] ]) rate
+      <> maybe [] (\b -> [ HH.span [ cls "fmt rate" ] [ HH.text (show b <> " kbps") ] ]) kbps
+  where
+  rate = st.status.audio >>= Mpd.streamFormat
+  -- Printed for a stream, where there is no file to name and no fixed
+  -- depth; for a local file the depth and rate above say more.
+  kbps = case st.current of
+    Just s | isStream s.file -> st.status.bitrate
+    _ -> Nothing
+
+-- | The two tabs a narrow screen chooses between the level and the
+-- | switches with. Hidden where both fit.
+tabs :: forall m. State -> H.ComponentHTML Action () m
+tabs st =
+  HH.div [ cls "pb-tabs" ]
+    [ tab TabVolume "level" "Show the level"
+    , tab TabModes "sliders" "Show shuffle, repeat, single, consume and album mode"
+    ]
+  where
+  tab t glyph title =
+    HH.button
+      [ classes ([ "pb-tab" ] <> (if st.barTab == t then [ "on" ] else []))
+      , HP.title title
+      , HE.onClick \_ -> SetBarTab t
+      ]
+      [ iconSized "sm" glyph ]
+
+-- | Previous, play or pause, next.
+-- |
+-- | Previous and next do two things. A press skips. A press held past
+-- | holdDelayMs scrubs through the track for as long as it is held, and
+-- | then skips nothing when it is let go. The pointer handlers start and
+-- | end the hold; the click that the browser sends after a release is
+-- | what skips, unless the hold scrubbed (Main: HoldStart, HoldEnd,
+-- | SkipClick). A keyboard has no hold and gets the click alone, so
+-- | Enter on either button skips as it always did.
+transport :: forall m. State -> H.ComponentHTML Action () m
+transport st =
+  HH.div [ cls "pb-transport" ]
+    [ skip (-1) "prev" "Previous. Hold to rewind."
+    , HH.button
+        [ cls "tr play"
+        , HP.title playTitle
+        , HE.onClick \_ -> Command playPause
+        ]
+        [ iconSized "lg" playGlyph ]
+    , skip 1 "next" "Next. Hold to fast forward."
+    ]
+  where
+  skip dir glyph title =
+    HH.button
+      [ classes ([ "tr" ] <> (if scrubbing dir then [ "scrub" ] else []))
+      , HP.title title
+      , HE.handler (EventType "pointerdown") \_ -> HoldStart dir
+      , HE.handler (EventType "pointerup") \_ -> HoldEnd
+      , HE.handler (EventType "pointerleave") \_ -> HoldEnd
+      , HE.handler (EventType "pointercancel") \_ -> HoldEnd
+      , HE.onClick \_ -> SkipClick dir
+      ]
+      [ icon (if scrubbing dir then (if dir < 0 then "rew" else "ff") else glyph) ]
+  scrubbing dir = case st.hold of
+    Just h -> h.seeking && h.dir == dir
+    Nothing -> false
   playPause = case st.status.state of
     Playing -> "pause 1"
     Paused -> "pause 0"
     Stopped -> "play"
   playGlyph = if st.status.state == Playing then "pause" else "play"
   playTitle = if st.status.state == Playing then "Pause" else "Play"
+
+-- | The playback switches. Four are MPD's own state, which every page
+-- | sees and any page can change. The fifth, album mode, is this
+-- | browser's: it changes what an add from the library sends (Album).
+-- |
+-- | Consume is the open mouth: each track is eaten off the queue as it
+-- | finishes.
+switches :: forall m. State -> H.ComponentHTML Action () m
+switches st =
+  HH.div [ cls "pb-switches" ]
+    [ mpd "shuffle" "Shuffle" "random" st.status.random
+    , mpd "repeat" "Repeat the queue" "repeat" st.status.repeat
+    , mpd "single" "Single: stop after this track, or repeat it when Repeat is on" "single" st.status.single
+    , mpd "pacman" "Consume: each track leaves the queue once it has played" "consume" st.status.consume
+    , HH.button
+        [ classes ([ "sw" ] <> (if st.albumMode then [ "on" ] else []))
+        , HP.title "Album mode: adds from the library go in as whole albums, each track once, its best copy, in playing order"
+        , HE.onClick \_ -> ToggleAlbumMode
+        ]
+        [ icon "album" ]
+    ]
+  where
+  mpd glyph title command on =
+    HH.button
+      [ classes ([ "sw" ] <> (if on then [ "on" ] else []))
+      , HP.title (title <> (if on then " (on)" else " (off)"))
+      , HE.onClick \_ -> Command (command <> " " <> (if on then "0" else "1"))
+      ]
+      [ icon glyph ]
 
 -- | Elapsed, the bar, and the length. For the host the bar seeks: the
 -- | drag is held in seekDraft so the one-second tick does not move the
@@ -110,7 +234,7 @@ seekRow st =
               , HP.step (HP.Step 1.0)
               , HP.value (show (Int.round (if seekable then at else 0.0)))
               , HP.style ("--pct:" <> show pct <> "%")
-              , HP.title "Seek"
+              , HP.title "Position in the track"
               , HP.disabled (not seekable)
               , HE.onValueInput DragSeek
               , HE.onValueChange CommitSeek
@@ -135,65 +259,69 @@ seekRow st =
     | otherwise = Mpd.clock 0.0
 
 -- | The level. A host with no mixer at all (the null output profile)
--- | gets the transport and nothing else, rather than a dead slider.
-volumeGroup :: forall m. State -> Array (H.ComponentHTML Action () m)
-volumeGroup st = case shownVolume st of
-  Nothing -> []
+-- | gets an empty group here, and the bar's other groups keep their
+-- | places.
+level :: forall m. State -> H.ComponentHTML Action () m
+level st = case shownVolume st of
+  Nothing -> HH.div [ cls "pb-level none" ] []
   Just v ->
     let
       pct =
         if span > 0 then clamp 0.0 100.0 (toNumber (max volumeFloor v - volumeFloor) / toNumber span * 100.0)
         else 0.0
     in
-      [ HH.button
-          [ classes ([ "mute" ] <> (if v == 0 then [ "on" ] else []))
-          , HP.title (if v == 0 then "Unmute" else "Mute")
-          , HE.onClick \_ -> ToggleMute
-          ]
-          [ icon (if v == 0 then "mute" else "vol") ]
-      , HH.div [ cls "track" ]
-          [ HH.input
-              [ HP.type_ HP.InputRange
-              , HP.min (toNumber volumeFloor)
-              , HP.max (toNumber top)
-              , HP.step (HP.Step 1.0)
-              , HP.value (show (max volumeFloor v))
-              , HP.style ("--pct:" <> show pct <> "%")
-              , HP.title "Volume"
-              , HE.onValueInput SetVolume
-              ]
-          ]
-      , HH.input
-          [ cls "level"
-          , HP.type_ HP.InputNumber
-          , HP.min 0.0
-          , HP.max (toNumber top)
-          , HP.step (HP.Step 1.0)
-          -- While the field has focus it shows what is being typed, so
-          -- a report from MPD landing between keystrokes cannot
-          -- rewrite it.
-          , HP.value (fromMaybe (show v) st.volText)
-          , HP.title "Type a level"
-          , HE.onFocus \_ -> VolumeFocus
-          , HE.onValueInput VolumeText
-          , HE.onKeyDown (KE.key >>> VolumeKey)
-          , HE.onBlur \_ -> CommitVolume
-          ]
-      , HH.div [ cls "steps" ]
-          [ HH.button
-              [ HP.title ("Louder by " <> show volumeStep)
-              , HP.disabled (v >= top)
-              , HE.onClick \_ -> Nudge volumeStep
-              ]
-              [ iconSized "sm" "plus" ]
-          , HH.button
-              [ HP.title ("Quieter by " <> show volumeStep)
-              , HP.disabled (v <= volumeFloor)
-              , HE.onClick \_ -> Nudge (negate volumeStep)
-              ]
-              [ iconSized "sm" "minus" ]
-          ]
-      ]
+      HH.div [ cls "pb-level" ]
+        [ HH.button
+            [ classes ([ "mute" ] <> (if v == 0 then [ "on" ] else []))
+            , HP.title (if v == 0 then "Unmute" else "Mute")
+            , HE.onClick \_ -> ToggleMute
+            ]
+            [ icon (if v == 0 then "mute" else "vol") ]
+        -- --pct is set on the slot so the wedge drawn behind the input
+        -- and the input itself read the same figure.
+        , HH.div [ cls "slot", HP.style ("--pct:" <> show pct <> "%") ]
+            [ HH.div [ cls "wedge" ] []
+            , HH.input
+                [ HP.type_ HP.InputRange
+                , HP.min (toNumber volumeFloor)
+                , HP.max (toNumber top)
+                , HP.step (HP.Step 1.0)
+                , HP.value (show (max volumeFloor v))
+                , HP.title ("Volume: " <> show v)
+                , HE.onValueInput SetVolume
+                ]
+            ]
+        , HH.input
+            [ cls "typed"
+            , HP.type_ HP.InputNumber
+            , HP.min 0.0
+            , HP.max (toNumber top)
+            , HP.step (HP.Step 1.0)
+            -- While the field has focus it shows what is being typed, so
+            -- a report from MPD landing between keystrokes cannot
+            -- rewrite it.
+            , HP.value (fromMaybe (show v) st.volText)
+            , HP.title "Type a level"
+            , HE.onFocus \_ -> VolumeFocus
+            , HE.onValueInput VolumeText
+            , HE.onKeyDown (KE.key >>> VolumeKey)
+            , HE.onBlur \_ -> CommitVolume
+            ]
+        , HH.div [ cls "steps" ]
+            [ HH.button
+                [ HP.title ("Louder by " <> show volumeStep)
+                , HP.disabled (v >= top)
+                , HE.onClick \_ -> Nudge volumeStep
+                ]
+                [ iconSized "sm" "plus" ]
+            , HH.button
+                [ HP.title ("Quieter by " <> show volumeStep)
+                , HP.disabled (v <= volumeFloor)
+                , HE.onClick \_ -> Nudge (negate volumeStep)
+                ]
+                [ iconSized "sm" "minus" ]
+            ]
+        ]
   where
   top = maxVolumeOf st
   span = top - volumeFloor

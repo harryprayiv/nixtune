@@ -6,6 +6,7 @@ module Tags where
 
 import Prelude
 
+import Album as Album
 import Browse
   ( Axis
   , Browser
@@ -18,8 +19,9 @@ import Browse
   , columnValues
   , firstUnder
   , heldTo
-  , inListOrder
   , isPlain
+  , isShown
+  , axisOrder
   , listCommand
   , modifyColumn
   , orElse
@@ -51,8 +53,8 @@ import Effect.Aff.Class (class MonadAff)
 import Effect.Class (liftEffect)
 import Halogen as H
 import Mpd as Mpd
-import Net (busy, reopen, send)
-import Types (BrowseMode(..), Conn(..), M, Req(..), View(..), colRef, tracksRef)
+import Net (busy, reopen, send, sendList)
+import Types (BrowseMode(..), Conn(..), Dest(..), M, Req(..), albumFetchLimit, colRef, tracksRef)
 import Web.DOM.Element as Element
 import Web.Event.Event (Event, target)
 import Web.UIEvent.MouseEvent (MouseEvent)
@@ -116,9 +118,16 @@ choose axis v ev = do
 clearColumn :: forall o m. MonadAff m => Axis -> M o m Unit
 clearColumn axis = do
   col <- getColumn axis
-  unless (Array.null col.selected) do
+  if not (Array.null col.selected) then do
     modifyCol axis _ { selected = [], anchor = Nothing }
     narrow axis
+  -- Nothing selected, and the column is still waiting on a list. The
+  -- press means "stop that and give me the column", so whatever the
+  -- library connection is working through is dropped and the column is
+  -- asked for on a clean one.
+  else when col.pending do
+    cancelLibrary
+    loadColumn axis
 
 -- | Drop whatever the library connection is still working on.
 -- |
@@ -173,18 +182,37 @@ jumpTo axis l = do
   col <- getColumn axis
   for_ (firstUnder (railLetters col) l col) \r -> scrollColumn axis (toNumber r * rowHeight)
 
--- | The genre column in or out of the chain. Either way every selection
--- | goes, so no column is left narrowed by a column nobody can see, and
--- | every column on screen is asked for again. The whole-library lists
--- | come from the browser's store, so this is instant on a warm cache.
-toggleGenreColumn :: forall o m. MonadAff m => M o m Unit
-toggleGenreColumn = do
-  modifyBrowser \br -> br
-    { genreColumn = not br.genreColumn
-    , genre = cleared br.genre
-    , artist = br.artist { selected = [], anchor = Nothing }
-    , album = br.album { selected = [], anchor = Nothing }
-    }
+-- | One column in or out of the chain. A column that goes takes its
+-- | selection with it, so nothing is left narrowed by a column nobody
+-- | can see; the other columns keep theirs, and a choice the changed
+-- | chain no longer holds is dropped when its column's reply lands, like
+-- | any other selection that has gone. Every column on screen is asked
+-- | for again, the whole-library lists from the browser's store.
+toggleColumn :: forall o m. MonadAff m => Axis -> M o m Unit
+toggleColumn axis = do
+  modifyBrowser \br ->
+    if isShown axis br then modifyColumn axis cleared (br { hidden = Array.snoc br.hidden axis })
+    else br { hidden = Array.filter (_ /= axis) br.hidden }
+  cancelLibrary
+  reload
+  sync
+
+-- | The lossless switch. It is a term of every filter, so everything is
+-- | asked for again.
+toggleLossless :: forall o m. MonadAff m => M o m Unit
+toggleLossless = do
+  modifyBrowser \br -> br { lossless = not br.lossless }
+  cancelLibrary
+  reload
+  sync
+
+-- | Reset: the search emptied, every column back to All and to its top,
+-- | nothing picked. What is a way of looking and not a choice stays as
+-- | it is: which columns are shown, their widths, the lossless switch.
+reset :: forall o m. MonadAff m => M o m Unit
+reset = do
+  modifyBrowser \br -> Array.foldl (\b a -> modifyColumn a (\c -> c { selected = [], anchor = Nothing, vp = c.vp { top = 0.0 } }) b) (br { query = Nothing }) axisOrder
+  H.modify_ _ { libNote = Nothing }
   cancelLibrary
   reload
   sync
@@ -531,28 +559,90 @@ chooseTrack row ev = modifyTracks \t -> t
 clearPicked :: forall o m. M o m Unit
 clearPicked = modifyTracks _ { picked = [], anchor = Nothing }
 
--- | Queue what the buttons above the list act on: the tracks picked in
--- | the list when any are, and otherwise everything the columns and the
--- | search narrow to.
+-- | Send what the buttons above the list act on to where adds are
+-- | going: the tracks picked in the list when any are, and otherwise
+-- | everything the columns and the search narrow to.
 -- |
--- | A selection is one `add` per track, in the order they are listed. A
--- | whole filter is one `findadd`, so four artists with thirty albums
--- | between them is one command and not nine hundred.
+-- | Without album mode a selection is one `add` per track in the order
+-- | they are listed, and a whole filter is one `findadd`, so four artists
+-- | with thirty albums between them is one command and not nine hundred.
+-- | For a playlist those are `playlistadd` and `searchaddpl`.
+-- |
+-- | With album mode the tracks themselves are needed, to choose between
+-- | copies and to order what is left (Album). Picked rows are already
+-- | held. A whole filter is fetched first, on the library connection, and
+-- | queued when the reply lands (albumReply); a filter that matches more
+-- | than albumFetchLimit tracks is refused with the reason, because
+-- | nobody means "put my whole library in album order" by one press.
 filterCommand :: forall o m. MonadAff m => Boolean -> M o m Unit
 filterCommand play = do
-  br <- getBrowser
-  case inListOrder br.tracks, trackFilter br of
+  st <- H.get
+  let
+    br = st.browser
+    t = br.tracks
+    picked = Array.filter (\s -> Array.elem s.file t.picked) t.rows
+  case picked, trackFilter br of
     [], Nothing -> pure unit
-    [], Just f -> do
-      start
-      send Cmd RFire ("findadd " <> Mpd.quote f)
-      finish
-    uris, _ -> do
-      start
-      for_ uris \u -> send Cmd RFire ("add " <> Mpd.quote u)
-      finish
-  where
-  start = when play (send Cmd RFire "clear")
-  finish = when play do
-    send Cmd RFire "play"
-    H.modify_ _ { view = NowPlaying }
+    [], Just f
+      | st.albumMode ->
+          if t.total > albumFetchLimit then
+            note ("Album mode puts at most " <> show albumFetchLimit <> " tracks in order at once, and this is " <> show t.total <> ". Narrow it, or switch album mode off to add them as they are.")
+          else unless st.albumBusy do
+            H.modify_ _ { albumBusy = true, libNote = Just "Putting the albums in order." }
+            send Lib (RAlbum { play, dest: st.dest, gen: t.gen }) ("find " <> Mpd.quote f <> " window 0:" <> show albumFetchLimit)
+      | otherwise -> do
+          case st.dest of
+            ToQueue -> sendList Cmd ((if play then [ "clear" ] else []) <> [ "findadd " <> Mpd.quote f ] <> (if play then [ "play" ] else []))
+            ToPlaylist n -> send Cmd RFire ("searchaddpl " <> Mpd.quote n <> " " <> Mpd.quote f)
+          note (said st.dest play (show t.total <> (if t.total == 1 then " track" else " tracks")))
+    songs, _
+      | st.albumMode -> deliverAlbums st.dest play songs
+      | otherwise -> do
+          deliver st.dest play (map _.file songs)
+          note (said st.dest play (tally (Array.length songs)))
+
+-- | Album mode's fetch came back. A reply for a selection that has
+-- | since changed answers a press on a list that is no longer there.
+albumReply :: forall o m. MonadAff m => { play :: Boolean, dest :: Dest, gen :: Int } -> Array String -> M o m Unit
+albumReply w block = do
+  H.modify_ _ { albumBusy = false }
+  t <- getTracks
+  if w.gen /= t.gen then note "The selection changed before the albums were in order, so nothing was added."
+  else deliverAlbums w.dest w.play (Mpd.parseSongs block)
+
+-- | The fetch failed, or its connection went away.
+albumFailed :: forall o m. M o m Unit
+albumFailed = H.modify_ \st -> if st.albumBusy then st { albumBusy = false, libNote = Just "The player did not answer, so nothing was added." } else st
+
+deliverAlbums :: forall o m. MonadAff m => Dest -> Boolean -> Array Mpd.Song -> M o m Unit
+deliverAlbums dest play songs = do
+  let
+    a = Album.assemble songs
+  deliver dest play (map _.file a.songs)
+  note
+    ( said dest play (tally (Array.length a.songs))
+        <> " "
+        <> (if a.albums == 1 then "One album" else show a.albums <> " albums")
+        <> ", in playing order"
+        <> (if a.dropped > 0 then ", with " <> show a.dropped <> (if a.dropped == 1 then " copy" else " copies") <> " left out." else ".")
+    )
+
+-- | Tracks, by URI, to the queue or onto the end of a playlist. More
+-- | than one goes as one command list, which MPD applies as a unit and
+-- | reports as one change.
+deliver :: forall o m. MonadAff m => Dest -> Boolean -> Array String -> M o m Unit
+deliver dest play uris = unless (Array.null uris) $ case dest of
+  ToQueue -> sendList Cmd ((if play then [ "clear" ] else []) <> map (\u -> "add " <> Mpd.quote u) uris <> (if play then [ "play" ] else []))
+  ToPlaylist n -> sendList Cmd (map (\u -> "playlistadd " <> Mpd.quote n <> " " <> Mpd.quote u) uris)
+
+tally :: Int -> String
+tally n = if n == 1 then "1 track" else show n <> " tracks"
+
+-- | "Added 12 tracks to the queue."
+said :: Dest -> Boolean -> String -> String
+said dest play what = case dest of
+  ToPlaylist n -> "Added " <> what <> " to the playlist " <> n <> "."
+  ToQueue -> if play then "Playing " <> what <> "." else "Added " <> what <> " to the queue."
+
+note :: forall o m. String -> M o m Unit
+note n = H.modify_ _ { libNote = Just n }

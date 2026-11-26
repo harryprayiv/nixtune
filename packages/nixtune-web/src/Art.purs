@@ -18,22 +18,39 @@ import Data.String (Pattern(..), Replacement(..), replaceAll)
 import Data.String as String
 import Types (State, isStream)
 
--- | The names tried, in order. The cache writes exactly one, so an album
--- | with no art costs a single 404 and the page stops asking.
-artNames :: Array String
-artNames = [ "cover.jpg" ]
+-- | The pictures tried for a track, in order, as paths under the cache.
+-- |
+-- | Everywhere in the library that is one: cover.jpg in the track's
+-- | folder, because a folder is an album. The YouTube download folder is
+-- | the exception. It is one folder holding many unrelated videos, so one
+-- | cover per folder gave every download the picture of whichever file
+-- | the scan met first. There the cache holds a picture per file, named
+-- | for the file with .jpg added, and that is tried first; the folder's
+-- | cover stays as the fallback for a download the scan has not reached
+-- | yet. An album with no art still costs a single 404.
+candidates :: State -> String -> Array String
+candidates st file = case String.lastIndexOf (Pattern "/") file of
+  Nothing -> []
+  Just i ->
+    let
+      folder = String.take i file
+      own = case st.caps >>= _.youtubeDirectory of
+        Just d | folder == d -> [ file <> ".jpg" ]
+        _ -> []
+    in
+      own <> [ folder <> "/cover.jpg" ]
 
--- | The URL of the cover to try for a track, or Nothing when the host
--- | serves no art, the track is a stream, or every name has been tried.
+-- | The URL of the cover to try for the current track, or Nothing when
+-- | the host serves no art, the track is a stream, or every candidate
+-- | has been tried.
 artUrl :: State -> Maybe String
 artUrl st = do
   base <- st.caps >>= _.artPath
   song <- st.current
-  name <- Array.index artNames st.artTry
   if isStream song.file then Nothing
-  else case String.lastIndexOf (Pattern "/") song.file of
-    Nothing -> Nothing
-    Just i -> Just (base <> "/" <> escapePath (String.take i song.file) <> "/" <> name)
+  else do
+    path <- Array.index (candidates st song.file) st.artTry
+    pure (base <> "/" <> escapePath path)
 
 -- | A library path as a URL path. The browser percent-encodes spaces and
 -- | the rest on its own, but not these three, which change what the URL

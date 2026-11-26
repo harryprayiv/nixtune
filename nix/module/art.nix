@@ -19,6 +19,29 @@
 # it stores art. An album whose art is already a file beside the audio goes
 # through the same path, so there is one place the page looks either way.
 #
+# ============================================================================
+# THE ONE FOLDER THAT IS NOT AN ALBUM
+# ============================================================================
+#
+# "One cover per directory" assumes a directory is an album. The YouTube
+# download folder (youtube.nix) is one directory holding every download, each
+# with its own video's thumbnail embedded. Under the rule above that folder
+# got one cover.jpg, taken from whichever file find met first, and the page
+# showed that one picture for every download.
+#
+# So in that folder, and only there, the cache also holds one picture per
+# file, named for the file with .jpg added: "<name>.opus.jpg" beside where
+# "<name>.opus" would be. The page asks for that first for a track in that
+# folder (Art.purs) and falls back to the folder's cover.jpg.
+#
+# A download should have its picture when it starts playing, not at the next
+# six-hourly walk of the whole library. The helper in youtube.nix touches a
+# file on local disk after each download, a path unit here watches that file,
+# and nixtune-art-youtube.service then reads the download folder alone. The
+# trigger is a local file because the two units see the folder through two
+# different NFS mounts, and inotify on one mount does not report a write made
+# through another.
+#
 # This is the shape moOde arrived at as well. The differences are that the
 # cache here is a directory tree rather than rows in a database, and that
 # nothing regenerates it on a web request: a request either finds a file or
@@ -52,6 +75,10 @@ let
   mount = "/srv/music";
   cache = "/var/lib/nixtune/art";
 
+  # The download folder, relative to the library root, or empty without
+  # the YouTube helper. Empty matches no directory in the walk below.
+  youtubeDir = if cfg.youtube.path != null then cfg.youtube.directory else "";
+
   scan = pkgs.writeShellApplication {
     name = "nixtune-art-scan";
     runtimeInputs = [
@@ -64,9 +91,64 @@ let
       cache=${lib.escapeShellArg cache}
       size=${toString cfg.ui.albumArtSize}
 
+      ytdir=${lib.escapeShellArg youtubeDir}
+
       made=0
       none=0
       kept=0
+      pics=0
+
+      # One picture per audio file of a directory, for the download folder.
+      # A file whose picture is newer than it is skipped; a file with no
+      # picture in it gets an empty marker so it is not read again.
+      per_file() {
+        local dir=$1 out=$2 f name
+        [ -d "$dir" ] || return 0
+        mkdir -p "$out"
+        while IFS= read -r -d "" f; do
+          name=$(basename "$f")
+          if [ -e "$out/$name.jpg" ] && [ ! "$f" -nt "$out/$name.jpg" ]; then
+            continue
+          fi
+          if [ -e "$out/$name.none" ] && [ ! "$f" -nt "$out/$name.none" ]; then
+            continue
+          fi
+          if ffmpeg -nostdin -v error -y -i "$f" \
+               -map 0:v:0 -frames:v 1 \
+               -vf "scale='min($size,iw)':-2" -q:v 3 \
+               "$out/$name.jpg" 2>/dev/null; then
+            rm -f "$out/$name.none"
+            pics=$((pics + 1))
+          else
+            rm -f "$out/$name.jpg"
+            : > "$out/$name.none"
+          fi
+        done < <(find "$dir" -maxdepth 1 -type f \
+          \( -iname '*.opus' -o -iname '*.m4a' -o -iname '*.mp3' -o -iname '*.ogg' -o -iname '*.flac' \) \
+          ! -name '*.part' -print0)
+      }
+
+      # Called with "downloads": the download folder alone, which is what
+      # the path unit asks for after a download lands.
+      #
+      # The helper writes the file through its own read-write mount of the
+      # folder and this unit reads the library's read-only mount, whose
+      # directory listing the NFS client caches for up to a minute. So a
+      # run that finds nothing new looks again a few times before it
+      # gives up.
+      if [ "''${1:-}" = downloads ]; then
+        if [ -n "$ytdir" ]; then
+          for _ in 1 2 3 4 5 6 7; do
+            per_file "$root/$ytdir" "$cache/$ytdir"
+            if [ "$pics" -gt 0 ]; then
+              break
+            fi
+            sleep 10
+          done
+        fi
+        echo "nixtune-art: $pics download pictures written"
+        exit 0
+      fi
 
       # Every directory under the library, with Synology's metadata trees
       # pruned: @eaDir holds thumbnails of its own and .checksums holds
@@ -75,6 +157,10 @@ let
         rel=''${dir#"$root"}
         rel=''${rel#/}
         out=$cache/$rel
+
+        if [ -n "$ytdir" ] && [ "$rel" = "$ytdir" ]; then
+          per_file "$dir" "$out"
+        fi
 
         # Already done, and the album has not changed since. A directory
         # touched after the attempt is tried again, so art added later is
@@ -131,8 +217,31 @@ let
         fi
       done < <(find "$root" \( -name '@eaDir' -o -name '.checksums' \) -prune -o -type d -print0)
 
-      echo "nixtune-art: $made covers written, $kept already current, $none albums with no picture"
+      echo "nixtune-art: $made covers written, $kept already current, $none albums with no picture, $pics download pictures written"
     '';
+  };
+  # What both units share: who they run as and what they may touch.
+  sandbox = {
+    Type = "oneshot";
+    User = "nixtune-art";
+    Group = "nixtune-art";
+    # Owned by this user, readable by nginx, which is the whole point of
+    # a fixed user here: a DynamicUser's state directory lives under
+    # /var/lib/private, which nginx cannot traverse.
+    StateDirectory = "nixtune/art";
+    StateDirectoryMode = "0755";
+    # The first run over a large library is thousands of NFS reads and
+    # as many ffmpeg invocations. It yields to everything else.
+    Nice = 19;
+    IOSchedulingClass = "idle";
+    CPUSchedulingPolicy = "idle";
+    NoNewPrivileges = true;
+    ProtectSystem = "strict";
+    ProtectHome = true;
+    PrivateTmp = true;
+    PrivateNetwork = true;
+    RestrictAddressFamilies = [ "AF_UNIX" ];
+    ReadOnlyPaths = [ mount ];
   };
 in
 {
@@ -163,29 +272,25 @@ in
       # inside it. This makes systemd trigger the mount and wait for it
       # before the namespace is taken.
       unitConfig.RequiresMountsFor = [ mount ];
-      serviceConfig = {
-        Type = "oneshot";
+      serviceConfig = sandbox // {
         ExecStart = lib.getExe scan;
-        User = "nixtune-art";
-        Group = "nixtune-art";
-        # Owned by this user, readable by nginx, which is the whole point of
-        # a fixed user here: a DynamicUser's state directory lives under
-        # /var/lib/private, which nginx cannot traverse.
-        StateDirectory = "nixtune/art";
-        StateDirectoryMode = "0755";
-        # The first run over a large library is thousands of NFS reads and
-        # as many ffmpeg invocations. It yields to everything else.
-        Nice = 19;
-        IOSchedulingClass = "idle";
-        CPUSchedulingPolicy = "idle";
-        NoNewPrivileges = true;
-        ProtectSystem = "strict";
-        ProtectHome = true;
-        PrivateTmp = true;
-        PrivateNetwork = true;
-        RestrictAddressFamilies = [ "AF_UNIX" ];
-        ReadOnlyPaths = [ mount ];
       };
+    };
+
+    # The download folder alone, started by the path unit below when the
+    # YouTube helper reports a download.
+    systemd.services.nixtune-art-youtube = lib.mkIf (cfg.youtube.artTrigger != null) {
+      description = "nixtune: extract the pictures of new downloads";
+      unitConfig.RequiresMountsFor = [ mount ];
+      serviceConfig = sandbox // {
+        ExecStart = "${lib.getExe scan} downloads";
+      };
+    };
+
+    systemd.paths.nixtune-art-youtube = lib.mkIf (cfg.youtube.artTrigger != null) {
+      description = "nixtune: a download landed";
+      wantedBy = [ "paths.target" ];
+      pathConfig.PathChanged = cfg.youtube.artTrigger;
     };
 
     systemd.timers.nixtune-art-scan = {

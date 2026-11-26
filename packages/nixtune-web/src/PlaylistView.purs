@@ -4,6 +4,8 @@
 -- | markup out; Playlists performs what the buttons name.
 module PlaylistView
   ( paneSwitch
+  , paneHead
+  , shiftStyle
   , saveForm
   , savedView
   , editView
@@ -22,7 +24,7 @@ import Halogen.HTML.Properties as HP
 import Mpd as Mpd
 import Reorder (rowRef, rowShift)
 import Types (Action(..), PlArm(..), QueuePane(..), State)
-import Ui (classes, cls, formatBadge, iconSized)
+import Ui (classes, cls, gradeBadge, icon, iconSized)
 import Web.Event.Event (EventType(..))
 
 -- | Queue or Playlists, with whatever else belongs on that row after it.
@@ -46,6 +48,30 @@ paneSwitch st rest =
       ]
       [ HH.text label ]
 
+-- | The heading of a pane: a glyph, what the pane is, and one line about
+-- | what a change made in it does. The line is the point. The queue and
+-- | a saved playlist are both lists of tracks with the same rows and the
+-- | same handles, and the difference that matters is the one nobody can
+-- | see: one is temporary and the other is written to the player as it
+-- | is edited.
+paneHead :: forall w i. String -> String -> String -> HH.HTML w i
+paneHead glyph title sub =
+  HH.div [ cls "panehead" ]
+    [ iconSized "sm" glyph
+    , HH.div_
+        [ HH.div [ cls "panetitle" ] [ HH.text title ]
+        , HH.div [ cls "panesub" ] [ HH.text sub ]
+        ]
+    ]
+
+-- | The transform of a row during a drag. The held row is lifted a
+-- | little as well as moved, which is what makes it read as picked up;
+-- | the scale has to be written here with the offset because an inline
+-- | transform replaces the stylesheet's.
+shiftStyle :: Boolean -> Number -> String
+shiftStyle held dy =
+  "transform: translateY(" <> show dy <> "px)" <> (if held then " scale(1.02)" else "")
+
 -- | The queue as a new playlist, or over an old one in two presses.
 saveForm :: forall m. State -> Array (H.ComponentHTML Action () m)
 saveForm st =
@@ -53,7 +79,7 @@ saveForm st =
       [ HH.form [ cls "search", HE.onSubmit SaveQueue ]
           [ HH.input
               [ HP.type_ HP.InputText
-              , HP.placeholder "Save the queue as a playlist"
+              , HP.placeholder "Name, to save this queue as a playlist"
               , HP.value st.plName
               , HE.onValueInput PlNameText
               ]
@@ -62,7 +88,7 @@ saveForm st =
               , classes (if replacing then [ "mode", "clear", "armed" ] else [])
               , HP.disabled (st.plName == "" || st.status.queueLength == 0)
               ]
-              [ HH.text (if replacing then "Replace" else "Save") ]
+              [ HH.text (if replacing then "Replace" else "Save as playlist") ]
           ]
       ]
   ]
@@ -75,7 +101,8 @@ saveForm st =
 -- | The playlists saved on the player.
 savedView :: forall m. State -> Array (H.ComponentHTML Action () m)
 savedView st =
-  noteOf st
+  [ paneHead "saved" "Saved playlists" "Kept on the player. They outlive the queue and a restart. Open one to edit it." ]
+    <> noteOf st
     <>
       [ if null st.saved then HH.p [ cls "empty" ] [ HH.text "No saved playlists yet. Build a queue, then save it from the Queue tab." ]
         else HH.ul [ cls "list" ] (map row st.saved)
@@ -87,8 +114,8 @@ savedView st =
           [ HH.div [ cls "title" ] [ HH.text p.name ]
           , HH.div [ cls "line" ] [ HH.text (if p.modified == "" then "" else "saved " <> take 10 p.modified) ]
           ]
-      , HH.button [ cls "ghost icon-btn", HP.title "Play: replace the queue with this", HE.onClick \_ -> PlayPlaylist p.name ] [ iconSized "sm" "play" ]
-      , HH.button [ cls "ghost icon-btn", HP.title "Add to the end of the queue", HE.onClick \_ -> AddPlaylist p.name ] [ iconSized "sm" "plus" ]
+      , HH.button [ cls "ghost icon-btn", HP.title "Play now: the queue is replaced with this playlist", HE.onClick \_ -> PlayPlaylist p.name ] [ iconSized "sm" "play" ]
+      , HH.button [ cls "ghost icon-btn", HP.title "Add this playlist's tracks to the end of the queue", HE.onClick \_ -> AddPlaylist p.name ] [ iconSized "sm" "toqueue" ]
       , deleteButton st p.name (iconSized "sm" "x")
       ]
 
@@ -96,7 +123,9 @@ savedView st =
 -- | and its rows to reorder or remove.
 editView :: forall m. State -> String -> Array (H.ComponentHTML Action () m)
 editView st name =
-  [ HH.div [ cls "crumbs" ]
+  [ paneHead "saved" ("Playlist: " <> name)
+      "Every change here is written to the player as you make it: a row removed, a row moved, a rename. There is no save button and nothing to lose by leaving."
+  , HH.div [ cls "crumbs" ]
       [ HH.button [ cls "crumb", HE.onClick \_ -> SetPane PaneSaved ] [ HH.text "Playlists" ]
       , HH.span [ cls "crumb crumb-static" ] [ HH.text name ]
       ]
@@ -113,15 +142,25 @@ editView st name =
       ]
   , HH.div [ cls "row-actions" ]
       [ HH.span [ cls "count" ] [ HH.text (tally (length st.plSongs)) ]
+      , HH.span [ cls "savedchip", HP.title "This playlist is saved on the player as it stands" ] [ iconSized "sm" "check", HH.text "saved" ]
       , HH.div [ cls "grow-space" ] []
-      , HH.button [ HP.disabled (null st.plSongs), HE.onClick \_ -> AddPlaylist name ] [ HH.text "Add to queue" ]
+      -- The two buttons that move tracks between the queue and this
+      -- playlist say which way, in words and with an arrow each.
       , HH.button
-          [ HP.disabled (st.status.queueLength == 0)
-          , HP.title "Add every track in the queue to the end of this playlist"
+          [ cls "withicon"
+          , HP.disabled (st.status.queueLength == 0)
+          , HP.title "Copy every track in the queue onto the end of this playlist. The queue is left as it is."
           , HE.onClick \_ -> AppendQueueTo name
           ]
-          [ HH.text "Append the queue" ]
-      , HH.button [ cls "primary", HP.disabled (null st.plSongs), HE.onClick \_ -> PlayPlaylist name ] [ HH.text "Play" ]
+          [ iconSized "sm" "fromqueue", HH.text ("Queue → this playlist" <> (if st.status.queueLength == 0 then "" else " (" <> show st.status.queueLength <> ")")) ]
+      , HH.button
+          [ cls "withicon"
+          , HP.disabled (null st.plSongs)
+          , HP.title "Copy this playlist's tracks onto the end of the queue. The playlist is left as it is."
+          , HE.onClick \_ -> AddPlaylist name
+          ]
+          [ iconSized "sm" "toqueue", HH.text "This playlist → queue" ]
+      , HH.button [ cls "primary", HP.disabled (null st.plSongs), HP.title "Play now: the queue is replaced with this playlist", HE.onClick \_ -> PlayPlaylist name ] [ HH.text "Play" ]
       , deleteButton st name (HH.text "Delete playlist")
       ]
   ]
@@ -130,7 +169,7 @@ editView st name =
       [ if not (Array.any (\p -> p.name == name) st.saved) && not (null st.saved) then
           HH.p [ cls "empty" ] [ HH.text "This playlist is not on the player any more." ]
         else if null st.plSongs then
-          HH.p [ cls "empty" ] [ HH.text "This playlist is empty. Queue some tracks and use Append the queue." ]
+          HH.p [ cls "empty" ] [ HH.text "This playlist is empty. In the Library, set \"Add to\" to this playlist and add tracks straight into it, or copy the queue in with the button above." ]
         else
           HH.ul [ classes ([ "list" ] <> (if st.drag /= Nothing then [ "dragging" ] else [])) ] (Array.mapWithIndex row st.plSongs)
       ]
@@ -147,7 +186,7 @@ editView st name =
         ]
           <> ( case rowShift st.drag i of
                  0.0 -> []
-                 dy -> [ HP.style ("transform: translateY(" <> show dy <> "px)") ]
+                 dy -> [ HP.style (shiftStyle (held == Just i) dy) ]
              )
       )
       [ HH.button
@@ -156,12 +195,12 @@ editView st name =
           , HE.handler (EventType "pointerdown") (GrabRow i)
           , HE.onKeyDown (GripKey i)
           ]
-          [ iconSized "sm" "grip" ]
+          [ icon "grip" ]
       , HH.div [ cls "grow" ]
           [ HH.div [ cls "title" ] [ HH.text (Mpd.songTitle s) ]
           , HH.div [ cls "line" ] [ HH.text (Mpd.songLine s) ]
           ]
-      , formatBadge s.file
+      , gradeBadge s
       , HH.span [ cls "time" ] [ HH.text (if s.duration > 0.0 then Mpd.clock s.duration else "") ]
       , HH.button [ cls "ghost icon-btn", HP.title "Remove from this playlist", HE.onClick \_ -> PlRemove i ] [ iconSized "sm" "x" ]
       ]

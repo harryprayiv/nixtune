@@ -198,6 +198,50 @@ send conn req line = do
       when (conn /= Idle) (modifyLink conn \l -> l { asked = snoc l.asked req })
     _ -> pure unit
 
+-- | Several commands as one MPD command list: applied in order as a
+-- | unit, answered with one OK or the first ACK, and reported to every
+-- | listener as one change. Queueing an album a track at a time made MPD
+-- | announce a new queue once per track, and every page watching the
+-- | queue read it back that many times.
+-- |
+-- | One request joins the connection's queue for the whole list, which
+-- | is what MPD answers. A connection that has not greeted yet gets the
+-- | commands singly through `send`, which holds them; the list is an
+-- | economy and not a different meaning.
+sendList :: forall o m. MonadAff m => Conn -> Array String -> M o m Unit
+sendList conn lines = case lines of
+  [] -> pure unit
+  [ one ] -> send conn RFire one
+  _ -> do
+    st <- H.get
+    case linkOf conn st of
+      Just k | k.ready -> do
+        liftEffect do
+          WS.sendString k.socket "command_list_begin"
+          Array.foldM (\_ l -> WS.sendString k.socket l) unit lines
+          WS.sendString k.socket "command_list_end"
+        modifyLink conn \l -> l { asked = snoc l.asked RFire }
+      _ -> Array.foldM (\_ l -> send conn RFire l) unit lines
+
+-- | Read the queue, one request in flight at a time (Types.Ask). Called
+-- | for every change MPD reports while the Queue view is open.
+askQueue :: forall o m. MonadAff m => M o m Unit
+askQueue = do
+  a <- H.gets _.queueAsk
+  if a.out then H.modify_ _ { queueAsk = a { again = true } }
+  else do
+    H.modify_ _ { queueAsk = { out: true, again: false } }
+    send Cmd RQueue "playlistinfo"
+
+-- | The page has just changed its own copy of the queue, ahead of MPD:
+-- | a row removed or dropped somewhere new. A read that is already in
+-- | flight was answered before that change and would undo it on screen,
+-- | so it is marked stale. Its reply is then not shown and one more read
+-- | follows, which MPD answers after the command, because both went down
+-- | the one connection in order.
+queueTouched :: forall o m. M o m Unit
+queueTouched = H.modify_ \st -> if st.queueAsk.out then st { queueAsk = st.queueAsk { again = true } } else st
+
 -- | What the page asks for the moment the command connection comes up.
 -- | The queue itself is NOT here: `status` carries its length, which is
 -- | all any view but the Queue needs, and fetching a few hundred entries

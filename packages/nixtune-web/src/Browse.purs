@@ -28,7 +28,7 @@ module Browse where
 import Prelude
 
 import Data.Array as Array
-import Data.Enum (enumFromTo)
+import Data.Enum (enumFromTo, fromEnum)
 import Data.Foldable (lookup)
 import Data.Int as Int
 import Data.Maybe (Maybe(..), fromMaybe, isNothing)
@@ -105,10 +105,17 @@ type Tracks =
 
 -- | The whole browser.
 -- |
--- |   genreColumn  whether the chain starts at genre or at artist. It
--- |                starts at artist because this library has hundreds of
--- |                distinct genre strings, most of them spellings of each
--- |                other.
+-- |   hidden       the columns that are switched off. A hidden column is
+-- |                out of the chain: it narrows nothing and is asked for
+-- |                nothing. Genre starts hidden because this library has
+-- |                hundreds of distinct genre strings, most of them
+-- |                spellings of each other.
+-- |   lossless     whether everything is narrowed to the files that keep
+-- |                every sample. It is one more term of every filter, so
+-- |                the columns narrow with the list.
+-- |   widths       each column's share of the row, as flex weights, and
+-- |   split        the columns' share of the height against the track
+-- |                list's. Both are what dragging a divider changes.
 -- |   query        the committed search text, which narrows every column
 -- |                and the track list
 -- |   regex        whether MPD answered the startup probe for regular
@@ -116,7 +123,10 @@ type Tracks =
 -- |                hold one selected value, because MPD has no other way
 -- |                to say "this or that" in one command.
 type Browser =
-  { genreColumn :: Boolean
+  { hidden :: Array Axis
+  , lossless :: Boolean
+  , widths :: Widths
+  , split :: Number
   , genre :: Column
   , artist :: Column
   , album :: Column
@@ -154,7 +164,10 @@ emptyTracks height =
 
 emptyBrowser :: Number -> Browser
 emptyBrowser height =
-  { genreColumn: false
+  { hidden: [ AxGenre ]
+  , lossless: false
+  , widths: evenWidths
+  , split: defaultSplit
   , genre: emptyColumn height
   , artist: emptyColumn height
   , album: emptyColumn height
@@ -186,7 +199,75 @@ cleared col = (emptyColumn col.vp.height) { gen = col.gen }
 
 -- | The columns on screen, in order.
 shownAxes :: Browser -> Array Axis
-shownAxes br = Array.filter (\a -> a /= AxGenre || br.genreColumn) axisOrder
+shownAxes br = Array.filter (\a -> not (Array.elem a br.hidden)) axisOrder
+
+isShown :: Axis -> Browser -> Boolean
+isShown axis br = not (Array.elem axis br.hidden)
+
+-- ---------------------------------------------------------------------
+-- Layout
+
+-- | Each column's flex weight. Only the ratios matter.
+type Widths = { genre :: Number, artist :: Number, album :: Number }
+
+evenWidths :: Widths
+evenWidths = { genre: 1.0, artist: 1.0, album: 1.0 }
+
+-- | The columns' share of the browser's height.
+defaultSplit :: Number
+defaultSplit = 0.55
+
+-- | No divider can squeeze a column or the list below this share.
+minShare :: Number
+minShare = 0.15
+
+widthOf :: Axis -> Widths -> Number
+widthOf axis w = case axis of
+  AxGenre -> w.genre
+  AxArtist -> w.artist
+  AxAlbum -> w.album
+
+setWidth :: Axis -> Number -> Widths -> Widths
+setWidth axis n w = case axis of
+  AxGenre -> w { genre = n }
+  AxArtist -> w { artist = n }
+  AxAlbum -> w { album = n }
+
+-- | Move the divider between two neighbouring columns by a share of the
+-- | whole row. What one gains the other loses, so the columns that are
+-- | not next to the divider keep their width, and neither neighbour goes
+-- | below minShare of the pair.
+shiftWidths :: Axis -> Axis -> Number -> Array Axis -> Widths -> Widths
+shiftWidths left right share shown w =
+  let
+    total = Array.foldl (\acc a -> acc + widthOf a w) 0.0 shown
+    pair = widthOf left w + widthOf right w
+    floor' = pair * minShare
+    l = clamp floor' (pair - floor') (widthOf left w + share * total)
+  in
+    setWidth right (pair - l) (setWidth left l w)
+
+-- | The label a column's row carries. For an artist it is the sort name
+-- | when the files have one, because that is what the column is ordered
+-- | by: "Davis, Miles" sits among the Ds and reads as a D, and a name in
+-- | a script the rail has no letter for is shown by its romanised sort
+-- | name, with the name as tagged beside it (`alias`).
+rowLabel :: Axis -> TagValue -> String
+rowLabel axis v = case axis of
+  AxArtist | v.key /= "" -> v.key
+  _ -> v.display
+
+-- | The name as tagged, when the label is something else and the name
+-- | is in a script other than Latin. "The Beatles" beside "Beatles, The"
+-- | would say the same thing twice; a name in kana beside its romanised
+-- | form says something the label does not.
+rowAlias :: Axis -> TagValue -> Maybe String
+rowAlias axis v =
+  if rowLabel axis v /= v.display && nonLatin v.display then Just v.display else Nothing
+
+-- | Does a string hold a letter from beyond the Latin blocks.
+nonLatin :: String -> Boolean
+nonLatin = Array.any (\c -> fromEnum c > 0x24F) <<< String.toCodePointArray
 
 -- | The columns that narrow this one: everything to its left that is on
 -- | screen. A genre column that is switched off is out of the chain
@@ -249,17 +330,35 @@ selectionTerm axis br = Filter.anyOf (filterTag axis) (columnOf axis br).selecte
 queryTerm :: Browser -> Maybe Filter.Term
 queryTerm br = map Filter.contains br.query
 
--- | The filter one column is listed under: the selections to its left
--- | and the search.
+-- | What the lossless switch contributes: the file's name ends in one of
+-- | the extensions the page badges as lossless. It is a regular
+-- | expression, so the switch is only offered on an MPD that takes them.
+losslessTerm :: Browser -> Maybe Filter.Term
+losslessTerm br =
+  if br.lossless && br.regex then
+    Just (Filter.matches "file" ("(?i)\\.(" <> joinWith "|" Mpd.losslessExtensions <> ")$"))
+  else Nothing
+
+-- | The terms every list shares: the search and the lossless switch.
+commonTerms :: Browser -> Array Filter.Term
+commonTerms br = Array.fromFoldable (queryTerm br) <> Array.fromFoldable (losslessTerm br)
+
+-- | The filter one column is listed under: the selections to its left,
+-- | the search and the lossless switch.
 columnFilter :: Axis -> Browser -> Maybe String
 columnFilter axis br =
-  Filter.conjoin (Array.mapMaybe (\a -> selectionTerm a br) (leftOf axis br) <> Array.fromFoldable (queryTerm br))
+  Filter.conjoin (Array.mapMaybe (\a -> selectionTerm a br) (leftOf axis br) <> commonTerms br)
 
--- | The filter the track list is of: every selection and the search.
--- | Nothing is the whole library.
+-- | The filter the track list is of: every selection, the search and
+-- | the lossless switch. Nothing is the whole library.
 trackFilter :: Browser -> Maybe String
 trackFilter br =
-  Filter.conjoin (Array.mapMaybe (\a -> selectionTerm a br) (shownAxes br) <> Array.fromFoldable (queryTerm br))
+  Filter.conjoin (Array.mapMaybe (\a -> selectionTerm a br) (shownAxes br) <> commonTerms br)
+
+-- | Is anything narrowing the browser that Reset would clear.
+isNarrowed :: Browser -> Boolean
+isNarrowed br =
+  not (isNothing br.query) || Array.any (\a -> not (Array.null (columnOf a br).selected)) axisOrder
 
 -- | Is this column narrowed by nothing, so that it lists the whole
 -- | library. Those are the lists worth keeping in the browser's store.
@@ -345,8 +444,8 @@ byYearThenKey a b = case a.year, b.year of
 -- | heading.
 trackScope :: Browser -> String
 trackScope br = case parts <> search of
-  [] -> "The whole library"
-  ps -> joinWith ", " ps
+  [] -> if br.lossless && br.regex then "Every lossless file" else "The whole library"
+  ps -> joinWith ", " ps <> (if br.lossless && br.regex then ", lossless only" else "")
   where
   parts = Array.mapMaybe describe (shownAxes br)
   describe a = case (columnOf a br).selected of

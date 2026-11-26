@@ -22,6 +22,7 @@ module Filter
   , equals
   , anyOf
   , contains
+  , matches
   , conjoin
   ) where
 
@@ -67,6 +68,12 @@ anyOf tag vs = case vs of
 -- | Some tag of the song contains this text, ignoring case.
 contains :: String -> Term
 contains q = Term ("(any contains_ci " <> literal q <> ")")
+
+-- | The tag, or `file` for the song's path, matches this regular
+-- | expression. The expression is the caller's and is not escaped as a
+-- | regex, only as a filter literal. Needs MPD built with pcre.
+matches :: String -> String -> Term
+matches tag regex = Term ("(" <> tag <> " =~ " <> literal regex <> ")")
 
 -- | All of these at once, as one expression, or Nothing for no filter.
 conjoin :: Array Term -> Maybe String

@@ -27,6 +27,11 @@
 -- supersedes P12), the YouTube field (P28) and the pinned YouTube row
 -- (P29).
 --
+-- Revised 2026-11-26 against multiroom-NEW at 087d036, from Harry's
+-- notes after living with the page: decisions P30 to P42 below, which
+-- amend P2, P6, P20, P25 and P27 where they say so. The second
+-- IMPLEMENTATION STATUS block, after P42, is the current one.
+--
 -- FACTS THIS SPEC IS WRITTEN AGAINST, checked 2026-10-31:
 --   - nixpkgs 6510408d builds mpd 0.24.15 with features = null, which
 --     enables every known feature, pcre (pcre2), icu and sqlite
@@ -90,6 +95,10 @@
 --       seek thumb, a typed field, a queue row being dragged). A draft
 --       is visibly a draft, is dropped when MPD reports a value near
 --       it, and is never sent anywhere except as the command it becomes.
+--       AMENDED by P34 (2026-11-26): a row the person removes or drops
+--       is shown removed or moved at once. That is a second kind of
+--       page-side state that runs ahead of MPD, an ECHO, and P34 says
+--       what bounds it.
 --
 --   P3. ONE LIST ENGINE. Every list on the page (the tag columns, the
 --       track table, the queue, the folder listing, a saved playlist's
@@ -385,6 +394,182 @@
 --       from a warm cache. A file retagged with a real album artist
 --       leaves that row.
 --
+-- Decisions taken 2026-11-26, from use:
+--
+--   P30. THE HOST HAS NO NOW PLAYING VIEW. AMENDS P20 and P25. Everything
+--       that view held is in the bar under every host view: the cover (a
+--       plain disc when there is none, so the text never shifts), the
+--       title, artist and album, the file's container and what the
+--       decoder is producing; the position; previous, play or pause,
+--       next; the four MPD playback switches and album mode (P39); mute
+--       and the level. What is playing is drawn at every width. The host
+--       page opens on the Queue view. The guest keeps the Now playing
+--       card, because a guest has no bar. Clear queue is at the head of
+--       the Queue pane only.
+--         Narrow (under config.bar_wide_breakpoint) the bar is three rows,
+--       top to bottom: two tabs and ONE of the two folding groups (the
+--       level, or the switches); the position; what is playing with the
+--       transport. Wide it is what is playing, the transport and both
+--       groups in one row with the position under them. The typed level
+--       and the steppers appear at config.bar_extras_breakpoint.
+--         The level is never the bottom row. As a home-screen app the
+--       bottom edge of the page belongs to the system's own gestures and
+--       a slider there loses drags to them. The page's viewport declares
+--       viewport-fit=cover and the bar pads itself by the bottom safe
+--       area inset.
+--
+--   P31. THE LEVEL AND THE POSITION DO NOT LOOK ALIKE. The position is a
+--       thin line in the accent colour with a round thumb. The level is
+--       a wedge that thickens to the right, in the text colour, with a
+--       tall bar for a thumb. Both stay range inputs (no FFI, P19).
+--
+--   P32. PREVIOUS AND NEXT SCRUB WHILE HELD. A press shorter than
+--       config.hold_delay skips, as before. A press that outlasts it
+--       scrubs: every config.hold_every the position moves by
+--       config.hold_step seconds, config.hold_step_fast after
+--       config.hold_fast_after steps, with one `seekcur <absolute>` per
+--       step, for as long as the button is held, and the release then
+--       skips nothing. Consume is drawn as an open mouth.
+--
+--   P33. A LOST CONNECTION IS QUIET FOR A WHILE, AND MOST ARE NEVER LOST.
+--       AMENDS rule LinkLost. MPD closes a connection that has sent
+--       nothing for connection_timeout (60 s unless configured); only a
+--       connection parked in `idle` is exempt. The cmd and lib links are
+--       silent whenever nobody is pressing anything, so each was closed
+--       and reopened once a minute and the page said "The player went
+--       away" each time. Now each of those two links sends `ping` every
+--       config.keepalive when it has nothing outstanding. A link that
+--       does drop is reopened after config.reconnect_after with nothing
+--       said: the dot beside the name shows it. Only a link still down
+--       after config.offline_notice puts a sentence on the page.
+--
+--   P34. A REMOVED OR DROPPED ROW IS ECHOED, AND READS ARE COALESCED.
+--       AMENDS P2. Removing a queue row sends `deleteid <id>`, never
+--       `delete <position>`: a position is a count taken from the
+--       page's copy of the queue, and that copy is behind MPD's for as
+--       long as a reply is on its way, so a second quick press could
+--       remove a row other than the one pressed. The row leaves the
+--       page in the same step. A dropped row is shown at its
+--       new place in the same step as its `move` or `playlistmove`, and
+--       a row removed from an open playlist leaves in the same step as
+--       its `playlistdelete` (by position, which is right there because
+--       the page's list and MPD's change in lockstep down one
+--       connection).
+--         What bounds the echo: every such command makes MPD raise an
+--       idle event, the page answers every idle event with a read, and
+--       the read replaces the page's list whole. The echo therefore
+--       lives for one round trip.
+--         The reads are coalesced: at most one queue read and one saved
+--       playlist read are in flight. A change that arrives while one is
+--       out marks it stale; a stale reply is not shown (it would put a
+--       removed row back for a moment) and one more read follows it. Ten
+--       rows removed in a second cost two reads, where they cost ten
+--       before and the page worked through each in turn.
+--         Adds of more than one command go as one MPD command list, which
+--       MPD applies as a unit and reports as one change.
+--
+--   P35. COLUMNS ARE SHOWN AND HIDDEN ONE BY ONE. AMENDS P6. The chain is
+--       still genre, album artist, album, in that order, but each column
+--       can be switched off, by one control of three parts with a glyph
+--       per column. A hidden column is out of the chain and loses its
+--       selection; the others keep theirs. Genre starts hidden. With
+--       every column hidden the Library is the search and the track
+--       list. This replaces the Genre toggle.
+--
+--   P36. THE LIBRARY'S LAYOUT IS DRAGGED, AND KEPT. AMENDS P26's fixed
+--       60/40. Between two columns that sit side by side there is a
+--       divider, and under the columns another. Dragging one moves space
+--       between its two neighbours only, neither going below
+--       config.min_share. The shares are flex weights, so stacking on a
+--       phone still works. Which columns are shown, their weights, the
+--       split and the lossless switch (P38) are kept in localStorage per
+--       browser, beside album mode.
+--
+--   P37. RESET IS ALWAYS THERE; EACH COLUMN HAS ITS OWN CLEAR. Reset sits
+--       beside the search at all times and replaces the Clear button
+--       that appeared only while the search held text. One press empties
+--       the search and puts every column back to All and to its top. It
+--       leaves the layout and the lossless switch alone. Each column's
+--       head carries a clear at its right end, above the scrollbar. With
+--       a selection it clears it. With none, and the column's list still
+--       on its way, it drops the library connection (P22) and asks for
+--       the column again, so it never leaves a person waiting on a
+--       request they have given up on.
+--
+--   P38. QUALITY IS SHOWN FROM THE FILE'S FORMAT, AND CAN BE A FILTER.
+--       Every song listing carries `Format:`, the audio format MPD read
+--       at scan time. A track row's badge is the container, and for a
+--       lossless file its depth and rate ("FLAC 24/96"), in one of
+--       three colours: beyond CD (more than 16 bits, more than 48 kHz,
+--       or DSD), lossless, lossy. Track rows also show the track number,
+--       and the album with its year and genre as a column of its own
+--       where there is width.
+--         "Lossless" is a switch on the Library. It adds one term to
+--       every filter, columns included: (file =~ '(?i)\.(flac|wav|...)$')
+--       over the extensions the page badges as lossless. It is a regular
+--       expression, so it is offered only when has_regex.
+--         NOT DECIDED HERE: sorting the track list by quality. MPD's
+--       `sort` does not take audio format (see FACTS), so it needs either
+--       the whole filtered list in the page or an index outside MPD.
+--
+--   P39. ALBUM MODE. A switch on the bar, this browser's own. With it on,
+--       an add from the track list (the picks, or the whole filter) is
+--       put in album order first: one copy of each track, in disc and
+--       track order, album by album in the order they were listed.
+--         The unit is the EDITION: one folder's worth of one album (album
+--       artist and album, without case). An album plays from a single
+--       edition wherever that edition has the track, chosen by (1) most
+--       track numbers held, (2) highest average grade, lossless before
+--       lossy, then depth, then rate, (3) earliest OriginalDate, else
+--       Date. A track number the chosen edition lacks is filled from the
+--       best copy elsewhere. Tracks with no number follow, one per title.
+--         A whole filter is read first (`find <F> window 0:album_fetch_limit`
+--       on the lib link) and added when the reply lands, unless the
+--       selection changed meanwhile. A filter matching more than
+--       config.album_fetch_limit is refused with the reason (P4).
+--
+--   P40. ADDS HAVE A DESTINATION. Builds P13's add_to_playlist, in a
+--       different shape from PlaylistPickerOpened. The host's track list
+--       carries "Add to": the queue, or one saved playlist. With a
+--       playlist chosen, a row's plus sends `playlistadd`, the picks one
+--       `playlistadd` each in a command list, and a whole filter
+--       `searchaddpl`. Play is offered only for the queue. This is how a
+--       playlist is built without filling the queue with it first.
+--
+--   P41. THE QUEUE AND A SAVED PLAYLIST ARE DRAWN AS DIFFERENT THINGS.
+--       AMENDS P27's presentation, not its commands. Each pane is a
+--       frame in its own colour with a heading that says what it is and
+--       what a change made in it does: the queue is what plays next and
+--       is saved nowhere; an open playlist is a file on the player and
+--       every edit is written as it is made, with a "saved" mark beside
+--       its count. The two buttons that copy tracks between them say
+--       which way: "Queue -> this playlist", "This playlist -> queue".
+--
+--   P42. ARTISTS ARE SHOWN BY THE NAME THEY ARE FILED UNDER. In the album
+--       artist column a row's label is its sort key when the files have
+--       one: "Davis, Miles", "Beatles, The". The column is ordered by
+--       that key (P5) and now reads in that order. A name in a script
+--       beyond the Latin blocks is shown by its romanised sort name with
+--       the name as tagged beside it. Selection and filters still use
+--       the tag's own value. A file with no sort tag is unchanged.
+--         Also 2026-11-26, small: a track in the YouTube download folder
+--       asks the art cache for a picture of its own before the folder's
+--       (contract ArtCache); and the Rooms view of nixtune-multiroom.allium
+--       (surface RoomsPanel) is a host view when caps.multiroom is set.
+--
+-- IMPLEMENTATION STATUS on multiroom-NEW, 2026-11-26. Supersedes the
+-- block below it for the decisions it names:
+--
+--   BUILT      P30, P31, P32, P33, P34, P35, P36, P37, P38 (badge, rows
+--              and the lossless switch), P39, P40, P41, P42.
+--              P13 in part: add_to_playlist, as P40.
+--              RoomsPanel in part: status of every room, Follow, Leave,
+--              Bring, Silence, PinFocus, UnpinFocus, and "everywhere".
+--   NOT BUILT  P38's sort by quality. RoomsPanel's Move, GroupVolume and
+--              Calibrate: nixtune-room's wire does not carry them.
+--              Everything the block below lists as not built, except
+--              P13's add_to_playlist.
+--
 -- IMPLEMENTATION STATUS on the youtube branch, 2026-10-31:
 --
 --   BUILT      P2, P5, P6, P7 (with the regex probe), P8, P9, P17, P18,
@@ -445,6 +630,18 @@ external entity Browser {
 -- Value Types
 ------------------------------------------------------------
 
+-- The rooms, for the Rooms view: names and addresses only.
+value Multiroom {
+    room: String
+    peers: List<RoomAddress>
+}
+
+value RoomAddress {
+    name: String
+    host: String
+    port: Integer
+}
+
 -- capabilities.json as nix/module/ui.nix writes it. Static per
 -- generation.
 value Capabilities {
@@ -461,6 +658,8 @@ value Capabilities {
     art_path: String?
     youtube_path: String?        -- the helper's websocket, or null (P28)
     youtube_artist: String?      -- the album artist to pin, or null (P29)
+    youtube_directory: String?   -- the download folder, or null (P42)
+    multiroom: Multiroom?        -- this room and its peers, or null (P42)
     max_volume: Integer
     public_url: String
     host_path: String
@@ -587,10 +786,17 @@ contract VolumeWriter {
 
 contract ArtCache {
     cover: (album_directory: String) -> Image?
+    picture: (download: String) -> Image?
 
     @invariant OneNamePerAlbum
         -- <art_path>/<directory of the song's URI>/cover.jpg, with %, #
         -- and ? escaped. One 404 at worst, and then the page stops.
+
+    @invariant OnePicturePerDownload
+        -- P42. For a song whose directory is caps.youtube_directory the
+        -- page first asks for <art_path>/<the song's URI>.jpg, which
+        -- art.nix extracts per file in that one folder, and falls back
+        -- to the folder's cover.jpg. Two requests at worst.
 
     @invariant OnlyForFiles
         -- A stream URI (contains "://") has no cover request.
@@ -740,7 +946,18 @@ contract ForeignBudget {
 
 enum Role { host | guest }
 
-enum View { now_playing | queue | library | radio | qr }
+-- now_playing is the guest's only (P30). rooms is the host's, when
+-- caps.multiroom is set (P42).
+enum View { now_playing | queue | library | radio | rooms | qr }
+
+-- Where an add from the track list goes (P40).
+enum DestKind { to_queue | to_playlist }
+
+-- Which folding group of the bar a narrow screen shows (P30).
+enum BarTab { level | switches }
+
+-- A divider in the Library (P36).
+enum DividerKind { between_columns | under_columns }
 
 -- What the host's Queue view shows (P27).
 enum QueuePane { queue | saved | editing }
@@ -791,9 +1008,45 @@ entity Page {
     armed_press: Integer
     drafts: Draft with page = this
 
+    -- P30, P32: the bar.
+    bar_tab: BarTab = level
+    hold: Hold?
+    -- P34: at most one read of each kind in flight.
+    queue_read: Coalesced
+    playlist_read: Coalesced
+    -- P39, P40.
+    album_mode: Boolean = false
+    album_pending: Boolean = false
+    dest: DestKind = to_queue
+    dest_playlist: String?
+    -- P33.
+    offline_since: Timestamp?
+
+    invariant DestNamesAPlaylist {
+        dest = to_queue or dest_playlist != null
+    }
+
+    invariant GuestAddsToQueue {
+        role = host or dest = to_queue
+    }
+
     invariant OneLinkPerConn {
         for c in Conn: links.count(l => l.conn = c) <= 1
     }
+}
+
+-- A read asked for again on every change, one in flight (P34).
+value Coalesced {
+    out: Boolean
+    stale: Boolean
+}
+
+-- Previous (-1) or next (1) held down (P32).
+value Hold {
+    direction: Integer
+    press: Integer
+    scrubbing: Boolean
+    steps: Integer
 }
 
 value PlayerStatus {
@@ -895,18 +1148,25 @@ entity Column {
 
 entity TagBrowser {
     page: Page
-    genre_column: Boolean
     columns: Column with browser = this
     tracks: TrackTable with browser = this
+    -- P38: one more term of every filter, when has_regex.
+    lossless: Boolean = false
+    -- P36: each column's flex weight, and the columns' share of the
+    -- height against the track list's.
+    weights: Map<Axis, Number>
+    split: Number = 0.55
 
     shown_axes: columns where shown = true
 
-    invariant ArtistAndAlbumAlwaysShown {
-        columns.all(c => c.axis = genre or c.shown)
+    -- P35 replaces ArtistAndAlbumAlwaysShown and GenreShownIffToggled:
+    -- any subset of the columns may be shown, the empty one included.
+    invariant HiddenColumnsHoldNothing {
+        columns.all(c => c.shown or c.selected.count = 0)
     }
 
-    invariant GenreShownIffToggled {
-        columns.all(c => c.axis != genre or c.shown = genre_column)
+    invariant SharesAreSane {
+        split >= config.min_share and split <= 1 - config.min_share
     }
 }
 
@@ -1007,7 +1267,17 @@ config {
     search_min_chars: Integer = 2
     search_debounce: Duration = 250.milliseconds
     fetch_ahead_screens: Number = 1.0
-    reconnect_after: Duration = 2.seconds
+    reconnect_after: Duration = 1500.milliseconds
+    offline_notice: Duration = 8.seconds     -- P33
+    keepalive: Duration = 25.seconds         -- P33; under MPD's 60 s
+    hold_delay: Duration = 380.milliseconds  -- P32
+    hold_every: Duration = 220.milliseconds
+    hold_step: Number = 4.0                  -- seconds per step
+    hold_step_fast: Number = 12.0
+    hold_fast_after: Integer = 12
+    min_share: Number = 0.15                 -- P36
+    album_fetch_limit: Integer = 4000        -- P39
+    bar_wide_breakpoint: String = "56rem"    -- P30
     scan_poll_every: Duration = 10.seconds
     volume_floor: Integer = 1
     volume_step: Integer = 5
@@ -1015,7 +1285,7 @@ config {
     volume_glide_step: Integer = 4
     volume_glide_interval: Duration = 40.milliseconds
     phone_breakpoint: String = "40rem"
-    bar_extras_breakpoint: String = "30rem"
+    bar_extras_breakpoint: String = "76rem"
     cache_version: String = "v2"
     idle_subsystems: String = "player mixer playlist options database update sticker stored_playlist"
 }
@@ -1090,14 +1360,41 @@ rule LinkLost {
         for r in link.asked:
             RequestAbandoned(r)
         link.ready = false
-        page.error = "The player went away. Reconnecting."
+        -- P33: nothing is said yet.
+        if link.conn = cmd:
+            page.queue_read = { out: false, stale: false }
+            page.playlist_read = { out: false, stale: false }
         after config.reconnect_after: LinkOpened(conn: link.conn)
+        after config.offline_notice: LinkStillDown(conn: link.conn)
 
     @guidance
         -- An abandoned request clears the pending flag of whatever was
         -- waiting for it, so nothing waits forever for a reply that went
         -- down with the socket. The greeting on the new socket asks
         -- again for what the open view needs.
+}
+
+rule OfflineNoticed {
+    when: LinkStillDown(conn)
+    requires: not page.links.any(l => l.conn = conn and l.ready)
+    ensures: page.error = "The player is not answering. Still trying."
+
+    @guidance
+        -- P33. The greeting on the reopened link clears page.error, as
+        -- LinkGreeted already does. The Cmd greeting also reads again
+        -- whatever the open view shows, since idle events were missed.
+}
+
+rule KeptAlive {
+    when: every config.keepalive
+    ensures:
+        for l in page.links where conn in {cmd, lib} and ready and asked.count = 0:
+            Sent(l.conn, "ping")
+
+    @guidance
+        -- P33. The idle link is exempt from MPD's connection_timeout
+        -- and is left alone. A link with a request outstanding is
+        -- already talking.
 }
 
 rule LibraryCancelled {
@@ -1291,14 +1588,81 @@ rule ColumnsNarrowed {
         -- to its left. The track table goes first (P23).
 }
 
-rule GenreToggled {
-    when: ToggleGenreColumn()
+-- P35. Replaces GenreToggled.
+rule ColumnToggled {
+    when: ToggleColumn(axis)
+    let c = library.columns.first(c => c.axis = axis)
     ensures:
-        library.genre_column = not library.genre_column
+        c.shown = not c.shown
+        if not c.shown:
+            c.selected = {}
+            c.anchor = null
+        LibraryCancelled()
+        LibraryReloaded()
+        LayoutStored()
+
+    @guidance
+        -- The other columns keep their selections. One the changed
+        -- chain no longer holds is dropped when that column's values
+        -- arrive (ColumnValuesArrive), like any selection that has gone.
+}
+
+-- P38.
+rule LosslessToggled {
+    when: ToggleLossless()
+    requires: mpd.has_regex
+    ensures:
+        library.lossless = not library.lossless
+        LibraryCancelled()
+        LibraryReloaded()
+        LayoutStored()
+}
+
+-- P37.
+rule LibraryReset {
+    when: ResetLibrary()
+    ensures:
+        page.query = null
         for c in library.columns:
             c.selected = {}
             c.anchor = null
+            c.vp.top = 0
+        library.tracks.picked = {}
+        LibraryCancelled()
         LibraryReloaded()
+
+    @guidance
+        -- Layout and the lossless switch are a way of looking and are
+        -- left as they are.
+}
+
+-- P37, the second half of a column's clear.
+rule PendingColumnCleared {
+    when: ClearColumn(column)
+    requires: column.selected.count = 0 and column.pending
+    ensures:
+        LibraryCancelled()
+        ColumnRequested(column)
+}
+
+-- P36.
+rule DividerDragged {
+    when: DividerMoved(kind, left, right, share)
+    ensures:
+        if kind = between_columns:
+            let pair = library.weights[left] + library.weights[right]
+            library.weights[left] = Clamp(library.weights[left] + share * Sum(library.weights of shown_axes),
+                                          pair * config.min_share, pair * (1 - config.min_share))
+            library.weights[right] = pair - library.weights[left]
+        if kind = under_columns:
+            library.split = Clamp(library.split + share, config.min_share, 1 - config.min_share)
+            ListsMeasured()
+
+    @guidance
+        -- share is the pointer's travel since the grab as a fraction of
+        -- the box being divided, applied to the weights as they were at
+        -- the grab. On release the lists are measured again and
+        -- LayoutStored() writes the layout to localStorage.
 }
 
 rule LetterJumped {
@@ -1557,7 +1921,10 @@ rule HostReorders {
     requires: page.role = host
     requires: page.playlists.open = null
     requires: from != to
-    ensures: Sent(cmd, "move " + from + " " + to)
+    ensures:
+        -- P34: the echo, then the command.
+        page.queue.held.rows = Moved(page.queue.held.rows, from, to)
+        Sent(cmd, "move " + from + " " + to)
 
     @guidance
         -- The drag is a Draft (P2): rows measured once on grab, drawn
@@ -1566,6 +1933,138 @@ rule HostReorders {
         -- confined to the held window; dragging past its edge scrolls
         -- the list, which extends the window, and the drop target is
         -- still a position.
+}
+
+-- P34.
+rule QueueRowRemoved {
+    when: RemoveRow(index)
+    requires: page.role = host
+    let s = page.queue.held.rows[index]
+    ensures:
+        page.queue.held.rows = page.queue.held.rows without index
+        page.status.playlist_length = page.status.playlist_length - 1
+        Sent(cmd, "deleteid " + s.id)
+
+    @guidance
+        -- By id: it names the same queue entry whatever has moved since
+        -- the page last read the queue.
+}
+
+-- P34. Every `playlist` idle event while the Queue view is open.
+rule QueueReadCoalesced {
+    when: QueueChanged()
+    ensures:
+        if page.queue_read.out:
+            page.queue_read.stale = true
+        else:
+            page.queue_read = { out: true, stale: false }
+            QueueChangesRequested()
+
+    @guidance
+        -- When the reply lands: if stale, it is not shown and
+        -- QueueChanged() fires once more; otherwise it replaces the
+        -- page's rows, echoes included. PlaylistsRefreshed is coalesced
+        -- the same way through page.playlist_read, settling on the last
+        -- of its replies.
+}
+
+-- P32.
+rule SkipHeld {
+    when: SkipPressed(direction)
+    ensures:
+        page.hold = { direction: direction, press: page.hold.press + 1, scrubbing: false, steps: 0 }
+        after config.hold_delay: ScrubStep(press: page.hold.press)
+}
+
+rule Scrubbed {
+    when: ScrubStep(press)
+    requires: page.hold != null and page.hold.press = press
+    requires: page.status.duration > 0 and page.status.state != stopped
+    let by = if page.hold.steps >= config.hold_fast_after then config.hold_step_fast else config.hold_step
+    let to = Clamp(page.status.elapsed + by * page.hold.direction, 0, page.status.duration - 1)
+    ensures:
+        page.hold.scrubbing = true
+        page.hold.steps = page.hold.steps + 1
+        page.status.elapsed = to
+        Sent(cmd, "seekcur " + to)
+        after config.hold_every: ScrubStep(press: press)
+}
+
+rule SkipReleased {
+    when: SkipLetGo(direction)
+    ensures:
+        if not page.hold.scrubbing:
+            Sent(cmd, if direction < 0 then "previous" else "next")
+        page.hold = null
+
+    @guidance
+        -- In the page the release is two browser events: pointerup ends
+        -- the hold and the click that follows skips, unless the hold
+        -- scrubbed. A keyboard sends the click alone and skips.
+}
+
+-- P39, P40.
+rule TracksAdded {
+    when: AddFromTable(play)
+    requires: page.role = host or (page.dest = to_queue and not play)
+    requires: page.dest = to_queue or not play
+    let picks = library.tracks.picked
+    let F = TrackFilter(library)
+    ensures:
+        if picks.count = 0 and F = null:
+            Nothing()
+        else if page.album_mode and picks.count = 0:
+            if library.tracks.total > config.album_fetch_limit:
+                Said("album mode refuses more than album_fetch_limit tracks")
+            else:
+                page.album_pending = true
+                Sent(lib, Request{kind: album_fetch, gen: library.tracks.gen},
+                     "find " + Quote(F) + " window 0:" + config.album_fetch_limit)
+        else if page.album_mode:
+            Delivered(AlbumOrder(HeldRows(picks)), play)
+        else if picks.count > 0:
+            Delivered(InTableOrder(picks), play)
+        else if page.dest = to_queue:
+            SentAsList(cmd, (if play then ["clear"] else []) + ["findadd " + Quote(F)] + (if play then ["play"] else []))
+        else:
+            Sent(cmd, "searchaddpl " + Quote(page.dest_playlist) + " " + Quote(F))
+}
+
+rule AlbumFetchArrives {
+    when: ReplyArrived(request, lines)
+    requires: request.kind = album_fetch
+    ensures:
+        page.album_pending = false
+        if request.gen = library.tracks.gen:
+            Delivered(AlbumOrder(ParseSongs(lines)), request.play)
+        else:
+            Said("the selection changed, so nothing was added")
+
+    @guidance
+        -- AlbumOrder is P39's arithmetic and performs nothing. Delivered
+        -- sends one command list: `add <uri>` each for the queue, with
+        -- `clear` before and `play` after when playing; `playlistadd
+        -- <name> <uri>` each for a playlist.
+}
+
+rule DestChosen {
+    when: DestPicked(kind, name)
+    requires: page.role = host
+    ensures:
+        page.dest = kind
+        page.dest_playlist = name
+}
+
+-- P42. The view itself is surface RoomsPanel of nixtune-multiroom.allium.
+rule RoomsViewOpened {
+    when: Open(rooms)
+    requires: page.role = host and page.caps.multiroom != null
+    ensures: RoomsPanelOpened(page)
+
+    @guidance
+        -- One websocket per declared room, to /room at the address the
+        -- page came from for this room and at host:port for the others,
+        -- each sent `subscribe`. Closed when the view closes.
 }
 
 -- Row actions --------------------------------------------------------------
@@ -2062,7 +2561,10 @@ surface HostPage {
         ClearColumn(column)
         PickTrack(row, modifier)
         ClearPicks()
-        ToggleGenreColumn()
+        ToggleColumn(axis)
+        ToggleLossless() when mpd.has_regex
+        ResetLibrary()
+        DividerMoved(kind, left, right, share)
         JumpTo(column, letter)
         QueryEdited(text)
         QueryCommitted(text)
@@ -2081,6 +2583,13 @@ surface HostPage {
         YoutubeSubmit(url) when caps.youtube_path != null
         Browse(path)
         RowDropped(from, to)
+        RemoveRow(index)
+        AddFromTable(play)
+        DestPicked(kind, name)
+        SkipPressed(direction)
+        SkipLetGo(direction)
+        ToggleAlbumMode()
+        SetBarTab(tab)
         VolumeTarget(level)
         KeyDown(key, focus)
 
@@ -2097,6 +2606,21 @@ surface HostPage {
         -- and the page changes them.
 
     @guidance
+        -- AS BUILT 2026-11-26 (P30 to P42); the paragraphs after this
+        -- one are the older target and still describe what is not built
+        -- (P10's table, P13's other row actions).
+        -- Views: Queue, Library, Radio, Rooms (with multiroom), QR. No
+        -- Now playing view (P30). Queue has the Queue | Playlists switch
+        -- with Clear queue; under it one framed pane (P41): the queue's
+        -- (heading, YouTube field, save-as field, rows) or a playlist's.
+        -- Library: one row with the search box, Reset, the Artists |
+        -- Folders switch, the three-part column control, Lossless and
+        -- Rescan; the shown columns side by side with dividers between,
+        -- each head ending in its clear; a divider; the scope in words,
+        -- the count, the album mode mark, "Add to", and Add / Play; the
+        -- track list. At phone width one column at a time as before.
+        -- Below every view, the bar (P30).
+        --
         -- Views: Now playing, Queue, Library, Radio, QR. Queue has the
         -- Queue | Playlists switch (P27); the Queue pane carries, top to
         -- bottom, the switch with Clear queue, the YouTube field (P28),

@@ -25,6 +25,8 @@ module Playlists
   , editing
   , savedReply
   , songsReply
+  , settle
+  , moved
   , saveQueue
   , play
   , append
@@ -39,7 +41,7 @@ import Prelude
 
 import Data.Array as Array
 import Data.Foldable (for_)
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), fromMaybe)
 import Data.String (Pattern(..), contains, indexOf, splitAt, trim)
 import Data.String as String
 import Data.String.Common (localeCompare)
@@ -67,12 +69,28 @@ editing st = case st.pane of
   PaneEdit n -> Just n
   _ -> Nothing
 
--- | Ask for the saved list, and for the open playlist's tracks.
+-- | Ask for the saved list, and for the open playlist's tracks, one
+-- | pair of requests in flight at a time (Types.Ask). Every edit to a
+-- | stored playlist makes MPD report a change, and the answer to each
+-- | used to be a fresh read of the whole playlist: a dozen rows removed
+-- | quickly left a dozen of those reads to work through, each showing a
+-- | state the list had already left.
 refresh :: forall o m. MonadAff m => M o m Unit
 refresh = do
   st <- H.get
-  send Cmd RSaved "listplaylists"
-  for_ (editing st) \n -> send Cmd (RPlaylistSongs n) ("listplaylistinfo " <> Mpd.quote n)
+  if st.plAsk.out then H.modify_ _ { plAsk = st.plAsk { again = true } }
+  else do
+    H.modify_ _ { plAsk = { out: true, again: false } }
+    send Cmd RSaved "listplaylists"
+    for_ (editing st) \n -> send Cmd (RPlaylistSongs n) ("listplaylistinfo " <> Mpd.quote n)
+
+-- | The last reply of a refresh has been read, or will never come. If
+-- | something changed while it was out, read again.
+settle :: forall o m. MonadAff m => M o m Unit
+settle = do
+  again <- H.gets _.plAsk.again
+  H.modify_ _ { plAsk = { out: false, again: false } }
+  when again refresh
 
 -- | Another pane. Opening a playlist starts its rename field at its
 -- | name and its rows empty, so the previous playlist's rows are never
@@ -92,8 +110,13 @@ setPane p = do
 
 -- | listplaylists: "playlist: NAME" lines, each followed by its
 -- | "Last-Modified:". Ordered by name the way the library columns are.
-savedReply :: forall o m. Array String -> M o m Unit
-savedReply block = H.modify_ _ { saved = Array.sortBy (\a b -> localeCompare a.name b.name) (parse block) }
+savedReply :: forall o m. MonadAff m => Array String -> M o m Unit
+savedReply block = do
+  H.modify_ _ { saved = Array.sortBy (\a b -> localeCompare a.name b.name) (parse block) }
+  -- With a playlist open its tracks are the second reply and that one
+  -- settles; with none open this is the only reply.
+  open <- H.gets editing
+  when (open == Nothing) settle
   where
   parse :: Array String -> Array SavedPlaylist
   parse = Array.foldl step []
@@ -104,10 +127,15 @@ savedReply block = H.modify_ _ { saved = Array.sortBy (\a b -> localeCompare a.n
       Nothing -> acc
     _ -> acc
 
--- | One playlist's tracks, kept only while that playlist is the one open.
-songsReply :: forall o m. String -> Array String -> M o m Unit
-songsReply name block = H.modify_ \st ->
-  if editing st == Just name then st { plSongs = Mpd.parseSongs block } else st
+-- | One playlist's tracks, kept only while that playlist is the one
+-- | open, and only when nothing changed while the reply was on its way:
+-- | a stale reply would put back a row that has just been removed, until
+-- | the next reply took it out again.
+songsReply :: forall o m. MonadAff m => String -> Array String -> M o m Unit
+songsReply name block = do
+  H.modify_ \st ->
+    if editing st == Just name && not st.plAsk.again then st { plSongs = Mpd.parseSongs block } else st
+  settle
 
 keyValue :: String -> Maybe { key :: String, value :: String }
 keyValue l = case indexOf (Pattern ": ") l of
@@ -175,7 +203,7 @@ appendQueue name = do
   if st.status.queueLength == 0 then note "The queue is empty, so there is nothing to add."
   else do
     send Cmd RFire ("save " <> Mpd.quote name <> " append")
-    note ("Added the queue to the end of " <> name <> ".")
+    note ("Added the queue's tracks to the end of " <> name <> ". Saved.")
 
 -- | Delete a playlist, in two presses. The tracks are not touched; only
 -- | the list of them goes.
@@ -208,11 +236,18 @@ rename ev = do
             send Cmd RFire ("rename " <> Mpd.quote old <> " " <> Mpd.quote new)
             H.modify_ _ { pane = PaneEdit new, plRename = new, plArmed = Nothing, plNote = Just ("Renamed " <> old <> " to " <> new <> ".") }
 
--- | One row out of the open playlist.
+-- | One row out of the open playlist. The row leaves the page at once
+-- | and MPD is told in the same breath. The commands go down one
+-- | connection in order, so the position each one names is the position
+-- | the row has on the page at the moment of the press, and MPD's own
+-- | list arrives afterwards and replaces the page's (songsReply).
 remove :: forall o m. MonadAff m => Int -> M o m Unit
 remove pos = do
   st <- H.get
-  for_ (editing st) \n -> send Cmd RFire ("playlistdelete " <> Mpd.quote n <> " " <> show pos)
+  for_ (editing st) \n -> do
+    H.modify_ \s -> s { plSongs = fromMaybe s.plSongs (Array.deleteAt pos s.plSongs) }
+    touched
+    send Cmd RFire ("playlistdelete " <> Mpd.quote n <> " " <> show pos)
 
 -- | One row of the open playlist to another position, from a drag or an
 -- | arrow key.
@@ -220,7 +255,29 @@ move :: forall o m. MonadAff m => Int -> Int -> M o m Unit
 move from to = do
   st <- H.get
   for_ (editing st) \n ->
-    when (from /= to) (send Cmd RFire ("playlistmove " <> Mpd.quote n <> " " <> show from <> " " <> show to))
+    when (from /= to) do
+      -- Shown moved at once, so a dropped row stays where it was dropped
+      -- and does not spring back for the moment MPD takes to say so.
+      H.modify_ \s -> s { plSongs = moved from to s.plSongs }
+      touched
+      send Cmd RFire ("playlistmove " <> Mpd.quote n <> " " <> show from <> " " <> show to)
+
+-- | The page has just changed its own copy of the open playlist, ahead
+-- | of MPD. A read already in flight was answered before that change, so
+-- | it is marked stale: its reply is not shown and one more read follows
+-- | (settle). This matters more here than for the queue. A row is
+-- | removed by its position, and a stale reply that put a removed row
+-- | back would shift every position after it, so the next press would
+-- | remove a different track from the one under the finger.
+touched :: forall o m. M o m Unit
+touched = H.modify_ \st -> if st.plAsk.out then st { plAsk = st.plAsk { again = true } } else st
+
+-- | A list with one element taken from one index and put at another.
+moved :: forall a. Int -> Int -> Array a -> Array a
+moved from to xs = fromMaybe xs do
+  x <- Array.index xs from
+  rest <- Array.deleteAt from xs
+  Array.insertAt to x rest
 
 note :: forall o m. String -> M o m Unit
 note s = H.modify_ _ { plNote = Just s }

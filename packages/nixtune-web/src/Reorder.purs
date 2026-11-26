@@ -45,15 +45,40 @@ rowMiddles n =
         height <- liftEffect (HTMLElement.offsetHeight e)
         pure (Just (top + height / 2.0))
 
+-- | How far the dragged row has travelled through the list: the
+-- | finger's travel, plus however far the view has scrolled under it
+-- | since the grab. A row held at the bottom edge while the list scrolls
+-- | up past it has moved down the list without the finger moving at all.
+travel :: Drag -> Number
+travel d = (d.y - d.startY) + (d.scroll - d.scroll0)
+
 -- | Where the dragged row would land if the finger lifted now: the row
 -- | whose middle the dragged row's middle has last passed.
 dragTarget :: Drag -> Int
 dragTarget d =
   let
-    here = fromMaybe 0.0 (Array.index d.mids d.from) + (d.y - d.startY)
+    here = fromMaybe 0.0 (Array.index d.mids d.from) + travel d
     above = length (Array.filter (_ < here) d.mids)
   in
-    clamp 0 (length d.mids - 1) (if d.y > d.startY then above - 1 else above)
+    clamp 0 (length d.mids - 1) (if travel d > 0.0 then above - 1 else above)
+
+-- | How close to the top or bottom of the view a held row has to be for
+-- | the view to scroll, and how far it scrolls per step at the very
+-- | edge. The speed falls off linearly to nothing at the margin's inner
+-- | side, so the scroll starts gently and the row can be parked.
+edgeMargin :: Number
+edgeMargin = 72.0
+
+edgeSpeed :: Number
+edgeSpeed = 18.0
+
+-- | How far to scroll this step for a pointer at y in a view from top
+-- | to bottom: negative is up, zero is not at all.
+edgePull :: Number -> Number -> Number -> Number
+edgePull top bottom y
+  | y < top + edgeMargin = negate (edgeSpeed * clamp 0.0 1.0 ((top + edgeMargin - y) / edgeMargin))
+  | y > bottom - edgeMargin = edgeSpeed * clamp 0.0 1.0 ((y - (bottom - edgeMargin)) / edgeMargin)
+  | otherwise = 0.0
 
 -- | How far row i is drawn from where it sits, during a drag. The row
 -- | under the finger follows it; the rows the drag has passed step out of
@@ -64,7 +89,7 @@ rowShift (Just d) i =
   let
     to = dragTarget d
   in
-    if i == d.from then d.y - d.startY
+    if i == d.from then travel d
     else if d.from < to && i > d.from && i <= to then negate d.advance
     else if to < d.from && i >= to && i < d.from then d.advance
     else 0.0

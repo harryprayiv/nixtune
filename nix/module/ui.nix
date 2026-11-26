@@ -56,6 +56,26 @@ let
       # The album artist youtube.nix tags downloads with, which the page
       # pins to the top of the artist column; null when it is off.
       youtubeArtist = cfg.youtube.pinnedArtist;
+      # The folder those downloads land in, relative to the library, or
+      # null. In that one folder the art cache holds a picture per file
+      # (art.nix), and the page has to know which folder that is.
+      youtubeDirectory = if cfg.youtube.path != null then cfg.youtube.directory else null;
+      # This room and every declared room, for the page's Rooms view, or
+      # null without multiroom. Each room's coordinator answers on a
+      # websocket at /room on the port its page is served on
+      # (multiroom.nix), and the page opens one to each. Only names and
+      # addresses: the keys stay in the room's own configuration.
+      multiroom =
+        if cfg.multiroom.enable then
+          {
+            room = cfg.multiroom.room;
+            peers = lib.mapAttrsToList (name: p: {
+              inherit name;
+              inherit (p) host port;
+            }) cfg.multiroom.peers;
+          }
+        else
+          null;
       maxVolume = cfg.mpd.maxVolume;
       # Party mode and how many votes it takes to drop a track. Both are
       # build-time facts, like everything else here.

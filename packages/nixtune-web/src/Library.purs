@@ -16,7 +16,13 @@ import Browse
   , columnOf
   , hasRail
   , heldTo
+  , isNarrowed
   , isPicked
+  , isShown
+  , axisOrder
+  , rowAlias
+  , rowLabel
+  , widthOf
   , letterAt
   , lettersPresent
   , pickedCount
@@ -35,8 +41,9 @@ import Browse
 import Data.Array (elem, length, null, take, (:))
 import Data.Array as Array
 import Data.Int (toNumber)
-import Data.Maybe (Maybe(..), isJust, isNothing, maybe)
+import Data.Maybe (Maybe(..), fromMaybe, isJust, maybe)
 import Data.String (Pattern(..), joinWith, split)
+import Data.String as String
 import Data.Tuple (Tuple(..))
 import Halogen as H
 import Halogen.HTML as HH
@@ -45,32 +52,39 @@ import Halogen.HTML.Events as HE
 import Halogen.HTML.Properties as HP
 import Mpd (Entry(..), Song)
 import Mpd as Mpd
-import Types (Action(..), BrowseMode(..), Role(..), State, colRef, tracksRef)
-import Ui (classes, cls, formatBadge, iconSized)
+import Types (Action(..), BrowseMode(..), Dest(..), Divider(..), Role(..), State, browserRef, colRef, columnsRef, tracksRef)
+import Ui (classes, cls, gradeBadge, iconSized)
 import Web.Event.Event (EventType(..))
 
--- | The search row and the mode switch share one line where there is
--- | room, so the browser under them gets the height instead.
+-- | The search row and the switches share one line where there is room,
+-- | so the browser under them gets the height instead.
 -- |
 -- | The search box filters: as it is typed, every column and the track
 -- | list narrow to what matches, and browsing carries on inside the
 -- | result. It is applied after a pause in typing, or at once on Enter.
+-- |
+-- | Reset is always there, in the same place, whatever state the library
+-- | is in. It empties the search and puts every column back to All and
+-- | to its top, in one press. It replaces the Clear button that appeared
+-- | beside the search only while there was text in it.
 libraryView :: forall m. State -> Array (H.ComponentHTML Action () m)
 libraryView st =
   [ HH.div [ cls "libtop" ]
       [ HH.form [ cls "search", HE.onSubmit Search ]
-          ( [ HH.input
-                [ HP.type_ HP.InputSearch
-                , HP.placeholder "Filter by artist, album, title"
-                , HP.value st.query
-                , HE.onValueInput SetQuery
-                ]
-            ]
-              <>
-                ( if st.query == "" && isNothing st.browser.query then []
-                  else [ HH.button [ HP.type_ HP.ButtonButton, HP.title "Clear the filter", HE.onClick \_ -> ClearQuery ] [ HH.text "Clear" ] ]
-                )
-          )
+          [ HH.input
+              [ HP.type_ HP.InputSearch
+              , HP.placeholder "Filter by artist, album, title"
+              , HP.value st.query
+              , HE.onValueInput SetQuery
+              ]
+          , HH.button
+              [ HP.type_ HP.ButtonButton
+              , classes ([ "withicon", "reset" ] <> (if st.query /= "" || isNarrowed st.browser then [ "live" ] else []))
+              , HP.title "Reset: empty the search and put every column back to All"
+              , HE.onClick \_ -> ResetLibrary
+              ]
+              [ iconSized "sm" "reset", HH.span [ cls "lbl" ] [ HH.text "Reset" ] ]
+          ]
       , modeSwitch st
       ]
   , scanBanner st
@@ -79,45 +93,71 @@ libraryView st =
       Tags -> tagBrowser st
       Folders -> folderView st
 
--- | How the library is being looked at, and whether the genre column is
--- | part of the chain. The genre column is off by default: this library
--- | has seven hundred and sixty five distinct genre strings, most of
--- | them spellings of each other, and a column of that many values is
--- | not a way of choosing anything. It is there for when the question
--- | really is "what reggae do I have".
+-- | How the library is being looked at.
+-- |
+-- | Artists or Folders, then, for the tag browser, one button of three
+-- | parts: genre, artist, album. Each part shows or hides its column, so
+-- | the row of columns is whatever is useful at the moment: all three,
+-- | albums alone, or none and the track list at full height. Genre starts
+-- | hidden: this library has seven hundred and sixty five distinct genre
+-- | strings, most of them spellings of each other, and it is there for
+-- | when the question really is "what reggae do I have".
+-- |
+-- | Lossless narrows everything, columns included, to the files that
+-- | keep every sample. It is one regular expression in the filter, so it
+-- | is only offered on an MPD that takes them.
 modeSwitch :: forall m. State -> H.ComponentHTML Action () m
 modeSwitch st =
   HH.div [ cls "modeswitch" ]
-    [ HH.div [ cls "seg" ]
-        [ seg Tags "Artists"
-        , seg Folders "Folders"
-        ]
-    , case st.mode of
-        Tags ->
-          HH.button
-            [ classes ([ "mode" ] <> (if st.browser.genreColumn then [ "on" ] else []))
-            , HP.title "Add a genre column to the left of the artists"
-            , HE.onClick \_ -> ToggleGenreColumn
-            ]
-            [ HH.text "Genre" ]
-        Folders -> HH.text ""
-    , HH.div [ cls "grow-space" ] []
-    , if st.role == Host then
-        HH.button
-          [ cls "ghost"
-          , HP.disabled st.status.updating
-          , HE.onClick \_ -> UpdateLibrary
+    ( [ HH.div [ cls "seg" ]
+          [ seg Tags "Artists"
+          , seg Folders "Folders"
           ]
-          [ HH.text (if st.status.updating then "Scanning…" else "Rescan") ]
-      else HH.text ""
-    ]
+      ]
+        <>
+          ( case st.mode of
+              Tags ->
+                [ HH.div [ cls "seg cols", HP.title "Show or hide each column" ] (map colToggle axisOrder) ]
+                  <>
+                    ( if br.regex then
+                        [ HH.button
+                            [ classes ([ "mode", "withicon", "lossless" ] <> (if br.lossless then [ "on" ] else []))
+                            , HP.title (if br.lossless then "Showing lossless files only. Press to show everything." else "Show lossless files only")
+                            , HE.onClick \_ -> ToggleLossless
+                            ]
+                            [ iconSized "sm" "lossless", HH.span [ cls "lbl" ] [ HH.text "Lossless" ] ]
+                        ]
+                      else []
+                    )
+              Folders -> []
+          )
+        <>
+          [ HH.div [ cls "grow-space" ] []
+          , if st.role == Host then
+              HH.button
+                [ cls "ghost"
+                , HP.disabled st.status.updating
+                , HE.onClick \_ -> UpdateLibrary
+                ]
+                [ HH.text (if st.status.updating then "Scanning…" else "Rescan") ]
+            else HH.text ""
+          ]
+    )
   where
+  br = st.browser
   seg m label =
     HH.button
       [ classes ([ "segbtn" ] <> (if st.mode == m then [ "on" ] else []))
       , HE.onClick \_ -> SetMode m
       ]
       [ HH.text label ]
+  colToggle axis =
+    HH.button
+      [ classes ([ "segbtn" ] <> (if isShown axis br then [ "on" ] else []))
+      , HP.title ((if isShown axis br then "Hide the " else "Show the ") <> pluralOf axis <> " column")
+      , HE.onClick \_ -> ToggleColumn axis
+      ]
+      [ iconSized "sm" (tagOf axis) ]
 
 -- | The folder tree, which is what MPD indexes.
 folderView :: forall m. State -> Array (H.ComponentHTML Action () m)
@@ -174,7 +214,7 @@ songRow s =
         [ HH.div [ cls "title" ] [ HH.text (Mpd.songTitle s) ]
         , HH.div [ cls "line" ] [ HH.text (Mpd.songLine s) ]
         ]
-    , formatBadge s.file
+    , gradeBadge s
     , HH.span [ cls "time" ] [ HH.text (if s.duration > 0.0 then Mpd.clock s.duration else "") ]
     , HH.button
         [ cls "ghost icon-btn"
@@ -190,21 +230,63 @@ songRow s =
 -- | height that is actually there, rather than each stopping at a figure
 -- | picked in advance.
 -- |
--- | The columns are KEYED by axis. Without keys the renderer patches
--- | children by position, so switching the genre column on turns the
--- | element that was the artist column into the genre column, and the
--- | renderer never re-registers a ref whose label changed on a patched
--- | element. Every scroll aimed at the artist column then lands on the
--- | genre column.
+-- | THE DIVIDERS. Between two columns that sit side by side there is a
+-- | divider to drag, and under the columns another. Dragging one moves
+-- | space between the two things it separates and leaves everything else
+-- | as it was (Browse.shiftWidths, Main.DragDivider). The sizes are flex
+-- | weights set inline from the state, so the stylesheet still decides
+-- | what a narrow screen does: stacked, the weights of columns that are
+-- | not drawn count for nothing.
+-- |
+-- | The columns are KEYED by axis, and the dividers by the column to
+-- | their left. Without keys the renderer patches children by position,
+-- | so showing the genre column turns the element that was the artist
+-- | column into the genre column, and the renderer never re-registers a
+-- | ref whose label changed on a patched element. Every scroll aimed at
+-- | the artist column then lands on the genre column.
 tagBrowser :: forall m. State -> Array (H.ComponentHTML Action () m)
 tagBrowser st =
-  [ HH.div [ cls "browser" ]
-      ( [ tagCrumbs st
-        , HK.div [ cls "columns" ] (map (\a -> Tuple (tagOf a) (tagColumn st a)) (shownAxes st.browser))
-        ]
+  [ HH.div [ cls "browser", HP.ref browserRef ]
+      ( [ tagCrumbs st ]
+          <>
+            ( if null axes then []
+              else
+                [ HK.div
+                    [ cls "columns"
+                    , HP.ref columnsRef
+                    , HP.style ("flex-grow:" <> show (br.split * 100.0))
+                    ]
+                    (Array.concat (Array.mapWithIndex column axes))
+                , HH.div
+                    [ classes ([ "divider", "across" ] <> (if dragging then [ "held" ] else []))
+                    , HP.title "Drag to give the columns or the track list more height"
+                    , HE.handler (EventType "pointerdown") (GrabDivider UnderColumns)
+                    ]
+                    []
+                ]
+            )
           <> trackList st
       )
   ]
+  where
+  br = st.browser
+  axes = shownAxes br
+  dragging = isJust st.resize
+  column i a =
+    ( case Array.index axes (i - 1) of
+        Just left ->
+          [ Tuple ("divider-" <> tagOf left)
+              ( HH.div
+                  [ classes ([ "divider", "upright" ] <> (if dragging then [ "held" ] else []))
+                  , HP.title "Drag to resize the columns"
+                  , HE.handler (EventType "pointerdown") (GrabDivider (BetweenColumns left a))
+                  ]
+                  []
+              )
+          ]
+        Nothing -> []
+    )
+      <> [ Tuple (tagOf a) (tagColumn st a) ]
 
 -- | The choices already made, as chips that clear them. Drawn only when
 -- | the columns are stacked, because side by side each column shows its
@@ -231,11 +313,25 @@ tagCrumbs st =
 -- | values in a scroller, and a letter rail beside a long list.
 tagColumn :: forall m. State -> Axis -> H.ComponentHTML Action () m
 tagColumn st axis =
-  HH.div [ classes ([ "col" ] <> (if activeAxis br == axis then [ "cur" ] else [])) ]
+  HH.div
+    [ classes ([ "col" ] <> (if activeAxis br == axis then [ "cur" ] else []))
+    , HP.style ("flex-grow:" <> show (widthOf axis br.widths))
+    ]
     [ HH.div [ cls "colhead" ]
         [ HH.span [ cls "colname" ] [ HH.text (axisLabel axis) ]
         , if col.pending && not (null col.values) then HH.span [ cls "spin" ] [] else HH.text ""
         , HH.span [ cls "count" ] [ HH.text countText ]
+        -- The column's own clear, at the top of its scrollbar. With a
+        -- selection it puts the column back to All. With none and a
+        -- list still on its way it drops that request and asks again on
+        -- a clean connection (Tags.clearColumn), so it never leaves a
+        -- person waiting on something they have given up on.
+        , HH.button
+            [ classes ([ "colclear" ] <> (if null col.selected && not col.pending then [ "idle" ] else []))
+            , HP.title ("Clear the " <> pluralOf axis <> " column")
+            , HE.onClick \_ -> ClearColumn axis
+            ]
+            [ iconSized "sm" "x" ]
         ]
     , HH.div [ cls "colbody" ]
         [ HH.ul
@@ -297,14 +393,18 @@ tagColumn st axis =
           -- A row is one line of a fixed height, which is what the slice
           -- arithmetic above depends on, so a long name is cut and kept
           -- here in full.
-          , HP.title (v.display <> maybe "" (\y -> " (" <> show y <> ")") v.year)
+          , HP.title (v.display <> (if rowLabel axis v /= v.display then " (filed as " <> rowLabel axis v <> ")" else "") <> maybe "" (\y -> " (" <> show y <> ")") v.year)
           -- Shift extends from the anchor, the platform's modifier adds
           -- or removes one row, a plain click replaces the selection.
           , HE.onClick (Choose axis v.display)
           ]
           ( case v.year of
               Just y | col.byYear -> [ HH.span [ cls "year" ] [ HH.text (show y) ], HH.text (" " <> v.display) ]
-              _ -> [ HH.text v.display ]
+              -- An artist is shown by the name the column is ordered
+              -- by, with the name as tagged beside it when that is in
+              -- another script (Browse.rowLabel, Browse.rowAlias).
+              _ -> [ HH.text (rowLabel axis v) ]
+                <> maybe [] (\a -> [ HH.span [ cls "alias" ] [ HH.text a ] ]) (rowAlias axis v)
           )
       ]
   -- The letter the column is sitting on, which is the one the rail
@@ -333,33 +433,54 @@ tagColumn st axis =
 -- | One track in the tag browser's list, where a row is a thing to pick
 -- | as well as a thing to queue.
 -- |
+-- | What the row shows, left to right: the track number; the title over
+-- | the artist; the album over its year and genre; what the file is,
+-- | with its depth and rate when it is lossless; the length; the plus.
+-- | On a phone the album column folds into the line under the title.
+-- | Every one of those comes from the file's tags and is left blank when
+-- | the tag is missing.
+-- |
 -- | The body of the row selects: plain picks it alone, the platform's
 -- | modifier adds or removes it, shift takes the run from the last row
--- | picked. The plus at the end still queues that one track on its own,
--- | so the quickest path to a queue is unchanged and the slower path of
--- | gathering a few tracks and queueing them together exists beside it.
-trackRow :: forall m. Tracks -> Int -> Song -> H.ComponentHTML Action () m
-trackRow t row s =
+-- | picked. The plus at the end sends that one track wherever adds are
+-- | going, so the quickest path is unchanged and the slower path of
+-- | gathering a few tracks and adding them together exists beside it.
+trackRow :: forall m. State -> Tracks -> Int -> Song -> H.ComponentHTML Action () m
+trackRow st t row s =
   HH.li [ classes ([ "song" ] <> (if on then [ "picked" ] else [])) ]
-    [ HH.button
+    [ HH.span [ cls "num" ] [ HH.text (maybe "" show s.track) ]
+    , HH.button
         [ cls "grow"
         , HP.title "Click to select, ctrl or cmd click to add to the selection, shift click for a run"
         , HE.onClick (ChooseTrack row)
         ]
         [ HH.div [ cls "title" ] [ HH.text (Mpd.songTitle s) ]
-        , HH.div [ cls "line" ] [ HH.text (Mpd.songLine s) ]
+        , HH.div [ cls "line" ]
+            [ HH.span [ cls "l-artist" ] [ HH.text (fromMaybe "" s.artist) ]
+            , HH.span [ cls "l-album" ] [ HH.text (maybe "" (\a -> (if isJust s.artist then " · " else "") <> a) s.album) ]
+            ]
         ]
-    , formatBadge s.file
+    , HH.div [ cls "trkalbum" ]
+        [ HH.div [ cls "title" ] [ HH.text (fromMaybe "" s.album) ]
+        , HH.div [ cls "line" ] [ HH.text (joinWith " · " (Array.catMaybes [ map (String.take 4) s.date, s.genre ])) ]
+        ]
+    , gradeBadge s
     , HH.span [ cls "time" ] [ HH.text (if s.duration > 0.0 then Mpd.clock s.duration else "") ]
     , HH.button
         [ cls "ghost icon-btn"
-        , HP.title "Add this track to the queue"
+        , HP.title ("Add this track to " <> destWords st)
         , HE.onClick \_ -> AddPath s.file
         ]
         [ iconSized "sm" "plus" ]
     ]
   where
   on = isPicked t s
+
+-- | Where adds are going, in words.
+destWords :: State -> String
+destWords st = case st.dest of
+  ToPlaylist n | st.role == Host -> "the playlist " <> n
+  _ -> "the queue"
 
 -- | The tracks the columns and the search narrow to. With nothing chosen
 -- | that is the whole library, so this is a filter and never a gate: the
@@ -368,6 +489,12 @@ trackRow t row s =
 -- | Only the pages that have been scrolled to are held, and only the
 -- | rows in view are drawn, so seventy thousand songs cost one request
 -- | of two hundred and a screenful of elements.
+-- |
+-- | ADD TO. The host chooses where adds from this list go: the queue, or
+-- | straight onto the end of a saved playlist. That is how a playlist is
+-- | built without first filling the queue with it and then copying the
+-- | queue across. Play is offered only for the queue, since a playlist
+-- | is not a thing that plays until it is loaded.
 trackList :: forall m. State -> Array (H.ComponentHTML Action () m)
 trackList st =
   [ HH.div [ cls "row-actions trackhead" ]
@@ -376,23 +503,51 @@ trackList st =
             [ HH.text (if picked > 0 then show picked <> " of " <> show total <> " selected" else show total <> " songs") ]
         , HH.div [ cls "grow-space" ] []
         ]
+          <> (if st.albumMode then [ HH.span [ cls "savedchip albumchip", HP.title "Album mode is on (the disc in the bar below): adds go in as whole albums, each track once, its best copy, in playing order" ] [ iconSized "sm" "album", HH.text "album mode" ] ] else [])
+          <> destSelect
           <> bulk
       )
-  , HH.ul
-      [ cls "list tracks"
-      , HP.ref tracksRef
-      , HP.style (rowVar trackHeight)
-      , HE.handler (EventType "scroll") ScrolledTracks
-      ]
-      body
   ]
+    <> maybe [] (\n -> [ HH.p [ cls "note libnote" ] [ HH.text n ] ]) st.libNote
+    <>
+      [ HH.ul
+          [ cls "list tracks"
+          , HP.ref tracksRef
+          , HP.style (rowVar trackHeight <> ";flex-grow:" <> show ((1.0 - br.split) * 100.0))
+          , HE.handler (EventType "scroll") ScrolledTracks
+          ]
+          body
+      ]
   where
   br = st.browser
   t = br.tracks
   total = t.total
+  toQueue = case st.dest of
+    ToPlaylist _ | st.role == Host -> false
+    _ -> true
+
+  destSelect =
+    if st.role /= Host then []
+    else
+      [ HH.label [ classes ([ "dest" ] <> (if toQueue then [] else [ "pl" ])) ]
+          [ HH.span_ [ HH.text "Add to" ]
+          , HH.select [ HE.onValueChange SetDest ]
+              ( [ HH.option [ HP.value "", HP.selected toQueue ] [ HH.text "Queue" ] ]
+                  <> map (\n -> HH.option [ HP.value n, HP.selected (st.dest == ToPlaylist n) ] [ HH.text ("Playlist: " <> n) ]) names
+              )
+          ]
+      ]
+  -- The saved playlists, and the chosen one even if it has just been
+  -- deleted from another page, so the select never shows a choice other
+  -- than the one in force.
+  names = case st.dest of
+    ToPlaylist n | not (elem n saved) -> Array.snoc saved n
+    _ -> saved
+  saved = map _.name st.saved
+
   -- With rows picked the buttons act on exactly those. With none they
   -- act on the whole filter rather than on the rows that happen to be
-  -- loaded, so queueing four artists does not stop at two hundred
+  -- loaded, so adding four artists does not stop at two hundred
   -- tracks. With nothing picked and no filter they would mean "the
   -- entire library", which nobody wants by accident, so they are not
   -- offered at all.
@@ -400,21 +555,17 @@ trackList st =
   bulk
     | picked > 0 =
         [ HH.button [ cls "ghost", HP.title "Clear the selection", HE.onClick \_ -> ClearTracks ] [ HH.text "Clear" ]
-        , HH.button [ HE.onClick \_ -> AddFilter ] [ HH.text ("Add " <> show picked) ]
+        , HH.button [ HP.disabled st.albumBusy, HE.onClick \_ -> AddFilter ] [ HH.text ("Add " <> show picked) ]
         ]
-          <>
-            ( if st.role == Host then
-                [ HH.button [ cls "primary", HE.onClick \_ -> PlayFilter ] [ HH.text ("Play " <> show picked) ] ]
-              else []
-            )
+          <> play ("Play " <> show picked)
     | total == 0 || not (isJust (trackFilter br)) = []
     | otherwise =
-        [ HH.button [ HE.onClick \_ -> AddFilter ] [ HH.text "Add these" ] ]
-          <>
-            ( if st.role == Host then
-                [ HH.button [ cls "primary", HE.onClick \_ -> PlayFilter ] [ HH.text "Play these" ] ]
-              else []
-            )
+        [ HH.button [ HP.disabled st.albumBusy, HE.onClick \_ -> AddFilter ] [ HH.text "Add these" ] ]
+          <> play "Play these"
+  play label =
+    if st.role == Host && toQueue then
+      [ HH.button [ cls "primary", HP.disabled st.albumBusy, HP.title "Replace the queue with these and play", HE.onClick \_ -> PlayFilter ] [ HH.text label ] ]
+    else []
 
   -- The window of rows to draw, in the whole result's numbering, cut
   -- down to the run actually held. Anything outside it is spacing, so
@@ -435,13 +586,14 @@ trackList st =
         [ HH.li [ cls "val empty" ] [ HH.text emptyText ] ]
     | otherwise =
         [ spacer drawnFrom ]
-          <> Array.mapWithIndex (\i -> trackRow t (drawnFrom + i)) shown
+          <> Array.mapWithIndex (\i -> trackRow st t (drawnFrom + i)) shown
           -- The gap below stands in for everything past what has been
           -- fetched as well as for what is simply not drawn, so the
           -- scrollbar is the real length of the result from the start.
           <> [ spacer (total - drawnFrom - length shown) ]
   emptyText =
     if st.status.updating then "Nothing yet. The library is still being scanned."
+    else if br.lossless && br.regex then "Nothing matches with Lossless on."
     else "Nothing matches."
 
 -- | A list's row height as the CSS custom property its rows are sized

@@ -5,6 +5,8 @@
 module Caps
   ( Caps
   , Station
+  , Peer
+  , Multiroom
   , fetch
   ) where
 
@@ -19,6 +21,10 @@ import Data.Maybe (Maybe)
 import Effect.Aff (Aff)
 
 type Station = { name :: String, url :: String }
+
+type Peer = { name :: String, host :: String, port :: Int }
+
+type Multiroom = { room :: String, peers :: Array Peer }
 
 type Caps =
   { hostname :: String
@@ -44,6 +50,14 @@ type Caps =
   -- The album artist those downloads are tagged with, which heads the
   -- artist column, or null without the helper.
   , youtubeArtist :: Maybe String
+  -- The folder in the library those downloads land in, or null. The art
+  -- cache holds one picture per file there, where everywhere else it
+  -- holds one per folder (nix/module/art.nix).
+  , youtubeDirectory :: Maybe String
+  -- This room and every declared room, or null without multiroom. Each
+  -- room's coordinator answers on a websocket at /room on its own page's
+  -- port (nix/module/multiroom.nix).
+  , multiroom :: Maybe Multiroom
   , maxVolume :: Int
   , publicUrl :: String
   , hostPath :: String

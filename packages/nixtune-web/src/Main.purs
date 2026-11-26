@@ -40,6 +40,12 @@
 -- |   Youtube.purs  queueing a track from a YouTube link
 -- |   Playlists.purs      saved playlists: the commands
 -- |   PlaylistView.purs   saved playlists: the Queue view's panes
+-- |   Player.purs   the bar under every host view: what is playing, the
+-- |                 transport, the switches, the level
+-- |   Album.purs    album mode: one copy of each track, in playing order
+-- |   Rooms.purs          multiroom: the coordinators' sockets and requests
+-- |   RoomsView.purs      multiroom: the Rooms view
+-- |   Layout.purs   the library's layout, kept between visits
 -- |   Ui.purs       class attributes, glyphs, the format badge
 -- |   Mpd.purs      the protocol's text, parsed
 -- |   Caps.purs     capabilities.json
@@ -47,7 +53,7 @@ module Main (main) where
 
 import Prelude
 
-import Browse (emptyBrowser)
+import Browse (emptyBrowser, minShare, shiftWidths, shownAxes)
 import Caps as Caps
 import Data.Array (any, elem, filter, head, length, null, snoc, uncons, (:))
 import Data.Array as Array
@@ -71,22 +77,37 @@ import Halogen.Subscription as HS
 import Halogen.VDom.Driver (runUI)
 import Mpd (PlayState(..))
 import Mpd as Mpd
-import Net (browse, connect, connectVolume, connectYoutube, linkOf, liveLink, modifyLink, pushLine, refreshAll, send, setLink, takeBlock, takeLines)
+import Layout as Layout
+import Net (askQueue, queueTouched, browse, connect, connectVolume, connectYoutube, linkOf, liveLink, modifyLink, pushLine, refreshAll, send, setLink, takeBlock, takeLines)
 import Nick (nicknameFor, roleFromPath)
 import Page (render)
-import Reorder (dragTarget, rowMiddles)
+import Reorder (dragTarget, edgePull, rowMiddles)
+import Rooms as Rooms
 import Tags as Tags
 import Types
   ( Action(..)
   , BrowseMode(..)
   , Conn(..)
+  , Dest(..)
+  , Divider(..)
   , M
   , Req(..)
   , Role(..)
   , State
   , View(..)
   , arrived
+  , browserRef
   , clearConfirmMs
+  , columnsRef
+  , holdDelayMs
+  , holdEveryMs
+  , holdFastAfter
+  , holdStep
+  , holdStepFast
+  , keepaliveMs
+  , offlineNoticeMs
+  , pageRef
+  , quietAsk
   , idleCommand
   , initial
   , isQuiet
@@ -106,6 +127,7 @@ import Types
 import Volume (setVolume)
 import Youtube as Youtube
 import Playlists as Playlists
+import Web.DOM.Element as Element
 import Web.Event.Event (EventType(..), preventDefault)
 import Web.HTML (window)
 import Web.HTML.HTMLDocument as HTMLDocument
@@ -140,7 +162,11 @@ handle = case _ of
         -- The lists are measured once they are on the page; until then
         -- the window's height is the guess, so nothing is drawn short.
         height <- liftEffect (innerHeight win)
-        H.modify_ _ { caps = Just caps, role = role, nickname = nick, browser = emptyBrowser (toNumber height) }
+        -- The library's layout and album mode are this browser's own,
+        -- kept between visits.
+        browser <- liftEffect (Layout.restore (emptyBrowser (toNumber height)))
+        albumMode <- liftEffect Layout.loadAlbumMode
+        H.modify_ _ { caps = Just caps, role = role, nickname = nick, browser = browser, albumMode = albumMode }
         connect Cmd
         connect Idle
         connect Lib
@@ -148,7 +174,12 @@ handle = case _ of
         for_ caps.youtubePath connectYoutube
         { emitter, listener } <- liftEffect HS.create
         _ <- liftEffect (setInterval 1000 (HS.notify listener Tick))
+        _ <- liftEffect (setInterval keepaliveMs (HS.notify listener Keepalive))
         void (H.subscribe emitter)
+        -- The host has no Now playing view; what it showed is in the
+        -- bar. The host's page opens on the queue. The requests this
+        -- makes are held until the command connection has greeted.
+        when (role == Host) (handle (Open Queue))
         void (H.subscribe (HQE.eventListener (EventType "resize") (Window.toEventTarget win) (const (Just Measure))))
   Opened _ _ -> pure unit
   -- Only the socket the connection is actually using closing means the
@@ -159,10 +190,32 @@ handle = case _ of
     st <- H.get
     when (isJust (liveLink conn serial st)) do
       setLink conn Nothing
-      when (conn == Lib) Tags.dropPending
-      H.modify_ _ { error = Just "The player went away. Reconnecting." }
-      H.liftAff (delay (Milliseconds 2000.0))
+      when (conn == Lib) do
+        Tags.dropPending
+        Tags.albumFailed
+      -- Replies to what was outstanding will never come.
+      when (conn == Cmd) (H.modify_ _ { queueAsk = quietAsk, plAsk = quietAsk })
+      -- Nothing is said yet. A phone that was asleep, a wifi roam and a
+      -- player restarting all look like this and are all over within a
+      -- second or two; the dot in the corner shows it meanwhile. The
+      -- page says so only if the connection is still down after
+      -- offlineNoticeMs (LinkCheck).
+      void $ H.fork do
+        H.liftAff (delay (Milliseconds offlineNoticeMs))
+        handle (LinkCheck conn)
+      H.liftAff (delay (Milliseconds 1500.0))
       connect conn
+  LinkCheck conn -> do
+    st <- H.get
+    unless (maybe false _.ready (linkOf conn st)) $
+      H.modify_ _ { error = Just "The player is not answering. Still trying." }
+  -- A ping on each connection that has nothing outstanding, so MPD's
+  -- connection_timeout never finds one silent (Types.keepaliveMs). The
+  -- idle connection is exempt on MPD's side and is left alone.
+  Keepalive -> do
+    st <- H.get
+    for_ [ Cmd, Lib ] \conn -> for_ (linkOf conn st) \k ->
+      when (k.ready && null k.asked) (send conn RFire "ping")
   -- One message off the wire. Everything here that is not the end of a
   -- reply happens in Refs, through liftEffect, and touches no component
   -- state: Halogen renders the whole page on every state update, and a
@@ -207,7 +260,11 @@ handle = case _ of
           Folders -> browse st.path
           Tags -> Tags.recount
   Open v -> do
+    before <- H.gets _.view
     H.modify_ _ { view = v }
+    -- The rooms' sockets are held only while their view is open.
+    when (before == Rooms && v /= Rooms) Rooms.close
+    when (v == Rooms) Rooms.open
     -- The clock stops advancing while another view is up (see Tick), so
     -- it is resynced on the way back rather than kept warm the whole
     -- time at the cost of a re-render a second.
@@ -217,7 +274,7 @@ handle = case _ of
     -- page asks for, and every other view needs only its length, which
     -- `status` already carries.
     when (v == Queue) do
-      send Cmd RQueue "playlistinfo"
+      askQueue
       send Cmd RStickers stickerFind
       send Cmd RVetoes vetoFind
       st <- H.get
@@ -227,6 +284,8 @@ handle = case _ of
       case st.mode of
         Folders -> browse st.path
         Tags -> showTags
+      -- The "Add to" select lists the saved playlists.
+      when (st.role == Host) Playlists.refresh
   Measure -> Tags.measure
   Command c -> send Cmd RFire c
   SetVolume raw -> for_ (fromString raw) \v -> do
@@ -293,7 +352,9 @@ handle = case _ of
         move <- H.subscribe (HQE.eventListener (EventType "pointermove") target (Just <<< DragRow))
         up <- H.subscribe (HQE.eventListener (EventType "pointerup") target (const (Just DropRow)))
         off <- H.subscribe (HQE.eventListener (EventType "pointercancel") target (const (Just DropRow)))
-        H.modify_ _ { drag = Just { from: i, startY: y, y, mids, advance, subs: [ move, up, off ] } }
+        scroll <- viewScroll
+        H.modify_ _ { drag = Just { from: i, startY: y, y, mids, advance, subs: [ move, up, off ], scroll0: scroll, scroll } }
+        void (H.fork edgeScroll)
   DragRow ev -> do
     st <- H.get
     for_ st.drag \d -> for_ (MouseEvent.fromEvent ev) \me ->
@@ -308,7 +369,13 @@ handle = case _ of
         at j = fromMaybe j (Array.index st.queue j >>= _.pos)
       case Playlists.editing st of
         Just _ -> Playlists.move d.from to
-        Nothing -> when (to /= d.from) (send Cmd RFire ("move " <> show (at d.from) <> " " <> show (at to)))
+        Nothing -> when (to /= d.from) do
+          -- Shown moved at once, so the row stays where it was dropped
+          -- and does not spring back for the moment MPD takes to report
+          -- the new order. MPD's own order then replaces the page's.
+          H.modify_ \s -> s { queue = renumbered (Playlists.moved d.from to s.queue) }
+          queueTouched
+          send Cmd RFire ("move " <> show (at d.from) <> " " <> show (at to))
   GripKey pos ev -> do
     st <- H.get
     let
@@ -360,7 +427,55 @@ handle = case _ of
     case m of
       Folders -> browse st.path
       Tags -> showTags
-  ToggleGenreColumn -> Tags.toggleGenreColumn
+  ToggleColumn axis -> Tags.toggleColumn axis *> saveLayout
+  ToggleLossless -> Tags.toggleLossless *> saveLayout
+  ResetLibrary -> do
+    H.modify_ \s -> s { query = "", queryTick = s.queryTick + 1 }
+    Tags.reset
+  GrabDivider divider ev -> do
+    st <- H.get
+    for_ (MouseEvent.fromEvent ev) \me -> when (isNothing st.resize) do
+      liftEffect (preventDefault ev)
+      box <- H.getRef case divider of
+        BetweenColumns _ _ -> columnsRef
+        UnderColumns -> browserRef
+      for_ box \el -> do
+        extent <- liftEffect case divider of
+          BetweenColumns _ _ -> Element.clientWidth el
+          UnderColumns -> Element.clientHeight el
+        doc <- liftEffect (window >>= document)
+        let
+          target = HTMLDocument.toEventTarget doc
+          start = toNumber case divider of
+            BetweenColumns _ _ -> MouseEvent.clientX me
+            UnderColumns -> MouseEvent.clientY me
+        move <- H.subscribe (HQE.eventListener (EventType "pointermove") target (Just <<< DragDivider))
+        up <- H.subscribe (HQE.eventListener (EventType "pointerup") target (const (Just DropDivider)))
+        off <- H.subscribe (HQE.eventListener (EventType "pointercancel") target (const (Just DropDivider)))
+        when (extent > 0.0) $
+          H.modify_ _ { resize = Just { divider, start, extent, widths: st.browser.widths, split: st.browser.split, subs: [ move, up, off ] } }
+  -- Reckoned from where the drag started every time, so the divider is
+  -- always exactly as far from its start as the pointer is from its own.
+  DragDivider ev -> do
+    st <- H.get
+    for_ st.resize \r -> for_ (MouseEvent.fromEvent ev) \me -> case r.divider of
+      BetweenColumns left right -> do
+        let
+          share = (toNumber (MouseEvent.clientX me) - r.start) / r.extent
+        Tags.modifyBrowser \br -> br { widths = shiftWidths left right share (shownAxes br) r.widths }
+      UnderColumns -> do
+        let
+          share = (toNumber (MouseEvent.clientY me) - r.start) / r.extent
+        Tags.modifyBrowser _ { split = clamp minShare (1.0 - minShare) (r.split + share) }
+        -- The lists changed height, so what each has to draw changed.
+        Tags.measure
+  DropDivider -> do
+    st <- H.get
+    for_ st.resize \r -> do
+      for_ r.subs H.unsubscribe
+      H.modify_ _ { resize = Nothing }
+      Tags.measure
+      saveLayout
   Choose axis v ev -> Tags.choose axis v ev
   ClearColumn axis -> Tags.clearColumn axis
   JumpTo axis l -> Tags.jumpTo axis l
@@ -418,10 +533,14 @@ handle = case _ of
     send Cmd RFire "clear"
     send Cmd RFire ("add " <> Mpd.quote s.url)
     send Cmd RFire "play"
-    H.modify_ _ { view = NowPlaying }
   AddPath p -> do
     st <- H.get
-    send Cmd RFire ("add " <> Mpd.quote p)
+    case st.dest of
+      -- Host only: a guest has no "Add to" select and no playlists.
+      ToPlaylist n | st.role == Host -> do
+        send Cmd RFire ("playlistadd " <> Mpd.quote n <> " " <> Mpd.quote p)
+        H.modify_ _ { libNote = Just ("Added " <> Mpd.basename p <> " to the playlist " <> n <> ".") }
+      _ -> send Cmd RFire ("add " <> Mpd.quote p)
     when (st.role == Guest) do
       -- Attribution, on the file itself. For a folder MPD has no single
       -- URI to sticker, so a folder appended by a guest is unattributed.
@@ -434,9 +553,23 @@ handle = case _ of
     send Cmd RFire "clear"
     send Cmd RFire ("add " <> Mpd.quote p)
     send Cmd RFire "play"
-    H.modify_ _ { view = NowPlaying }
   PlayPos n -> send Cmd RFire ("play " <> show n)
-  DeletePos n -> send Cmd RFire ("delete " <> show n)
+  -- By the row's index on the page. The row leaves the page at once and
+  -- MPD is told to delete that song by its id, which names the same
+  -- queue entry whatever has moved since the page last read the queue.
+  -- Deleting by position was a count taken from a list that the delete
+  -- before it had already shortened.
+  DeletePos i -> do
+    st <- H.get
+    for_ (Array.index st.queue i) \song -> do
+      H.modify_ \s -> s
+        { queue = renumbered (fromMaybe s.queue (Array.deleteAt i s.queue))
+        , status = s.status { queueLength = max 0 (s.status.queueLength - 1) }
+        }
+      queueTouched
+      case song.id of
+        Just id -> send Cmd RFire ("deleteid " <> show id)
+        Nothing -> send Cmd RFire ("delete " <> show (fromMaybe i song.pos))
   ClearQueue -> do
     st <- H.get
     case st.clearArmed of
@@ -469,6 +602,100 @@ handle = case _ of
   RenameText t -> H.modify_ _ { plRename = t }
   RenamePlaylist ev -> Playlists.rename ev
   PlRemove i -> Playlists.remove i
+  -- Previous or next, pressed. Nothing happens yet: a release inside
+  -- holdDelayMs is a skip (SkipClick), and a press that lasts longer
+  -- starts to scrub.
+  HoldStart dir -> do
+    st <- H.modify \s -> s
+      { holdTick = s.holdTick + 1
+      , hold = Just { dir, press: s.holdTick + 1, seeking: false, steps: 0 }
+      , swallow = false
+      }
+    let
+      press = st.holdTick
+    void $ H.fork do
+      H.liftAff (delay (Milliseconds holdDelayMs))
+      scrub press
+  -- Released, or the pointer left the button. The release of a press
+  -- that scrubbed is followed by a click, which must not also skip.
+  HoldEnd -> H.modify_ \s -> case s.hold of
+    Just h -> s { hold = Nothing, swallow = h.seeking }
+    Nothing -> s
+  SkipClick dir -> do
+    st <- H.get
+    if st.swallow then H.modify_ _ { swallow = false }
+    else send Cmd RFire (if dir < 0 then "previous" else "next")
+  SetBarTab t -> H.modify_ _ { barTab = t }
+  ToggleAlbumMode -> do
+    st <- H.modify \s -> s { albumMode = not s.albumMode }
+    liftEffect (Layout.saveAlbumMode st.albumMode)
+  SetDest raw -> H.modify_ _ { dest = if raw == "" then ToQueue else ToPlaylist raw, libNote = Nothing }
+  RoomOpened name serial -> Rooms.opened name serial
+  RoomClosed name serial -> Rooms.closed name serial
+  RoomChunk name serial raw -> Rooms.received name serial raw
+  RoomAsk name line -> Rooms.ask name line
+  RoomBring origin -> Rooms.bring origin
+  RoomSilence name -> Rooms.silence name
+  RoomEverywhere -> Rooms.everywhere
+
+-- | A queue with every row's position set to where it now sits, after
+-- | the page has moved or removed one itself.
+renumbered :: Array Mpd.Song -> Array Mpd.Song
+renumbered = Array.mapWithIndex \i s -> s { pos = Just i }
+
+-- | Write the library's layout to the browser's store.
+saveLayout :: forall o m. MonadAff m => M o m Unit
+saveLayout = H.gets _.browser >>= (liftEffect <<< Layout.save)
+
+-- | Where the scrolling view is scrolled to.
+viewScroll :: forall o m. MonadAff m => M o m Number
+viewScroll = do
+  el <- H.getRef pageRef
+  case el of
+    Just e -> liftEffect (Element.scrollTop e)
+    Nothing -> pure 0.0
+
+-- | While a row is held: scroll the view when the row is near its top
+-- | or bottom edge, so a row can be carried further than one screen.
+-- | Runs for the length of the drag and ends with it.
+edgeScroll :: forall o m. MonadAff m => M o m Unit
+edgeScroll = do
+  H.liftAff (delay (Milliseconds 24.0))
+  st <- H.get
+  for_ st.drag \d -> do
+    el <- H.getRef pageRef
+    for_ el \e -> do
+      top <- liftEffect (Element.getBoundingClientRect e)
+      let
+        pull = edgePull top.top top.bottom d.y
+      when (pull /= 0.0) do
+        before <- liftEffect (Element.scrollTop e)
+        liftEffect (Element.setScrollTop (before + pull) e)
+        after <- liftEffect (Element.scrollTop e)
+        -- Written only when the view really moved, and only if the same
+        -- drag is still under way.
+        when (after /= d.scroll) $
+          H.modify_ \s -> s { drag = map (\x -> if x.startY == d.startY && x.from == d.from then x { scroll = after } else x) s.drag }
+    edgeScroll
+
+-- | One step of a scrub, and the next one after it, for as long as the
+-- | press that started it is still down.
+scrub :: forall o m. MonadAff m => Int -> M o m Unit
+scrub press = do
+  st <- H.get
+  for_ st.hold \h -> when (h.press == press) do
+    let
+      seekable = st.status.duration > 0.0 && st.status.state /= Stopped
+      by = (if h.steps >= holdFastAfter then holdStepFast else holdStep) * toNumber h.dir
+      to = clamp 0.0 (max 0.0 (st.status.duration - 1.0)) (st.status.elapsed + by)
+    when seekable do
+      H.modify_ \s -> s
+        { hold = Just (h { seeking = true, steps = h.steps + 1 })
+        , status = s.status { elapsed = to }
+        }
+      send Cmd RFire ("seekcur " <> show to)
+    H.liftAff (delay (Milliseconds holdEveryMs))
+    scrub press
 
 -- | How many rows the reorderable list on screen has: the open
 -- | playlist's while one is open, the queue's otherwise.
@@ -499,7 +726,17 @@ finished conn l
       modifyLink conn _ { queued = [] }
       for_ held \h -> send conn h.req h.line
       case conn of
-        Cmd -> refreshAll
+        Cmd -> do
+          refreshAll
+          -- A connection that came back has missed whatever changed
+          -- while it was away, so what the open view shows is read
+          -- again.
+          st <- H.get
+          when (st.view == Queue) do
+            askQueue
+            send Cmd RStickers stickerFind
+            send Cmd RVetoes vetoFind
+          when (st.role == Host && (st.view == Queue || st.view == Library)) Playlists.refresh
         Idle -> send Idle RFire idleCommand
         -- The library connection asks for nothing until a view wants
         -- something from it, and a socket opened to cancel stale work
@@ -527,7 +764,17 @@ finished conn l
             -- A missing sticker is reported by MPD as an error; it is
             -- the normal state of a track nobody attributed.
             when (Mpd.isError l && not (isQuiet req)) (H.modify_ _ { error = Just l })
-            unless (Mpd.isError l) (reply req block)
+            if Mpd.isError l then failed req else reply req block
+
+-- | A request MPD refused. Whatever was waiting on its reply stops
+-- | waiting.
+failed :: forall o m. MonadAff m => Req -> M o m Unit
+failed = case _ of
+  RQueue -> H.modify_ _ { queueAsk = quietAsk }
+  RSaved -> Playlists.settle
+  RPlaylistSongs _ -> Playlists.settle
+  RAlbum _ -> Tags.albumFailed
+  _ -> pure unit
 
 -- | The idle connection's reply: which subsystems changed.
 changed :: forall o m. MonadAff m => Array String -> M o m Unit
@@ -535,7 +782,7 @@ changed block = do
   send Cmd RStatus "status"
   send Cmd RCurrent "currentsong"
   st <- H.get
-  when (elem "changed: playlist" block && st.view == Queue) (send Cmd RQueue "playlistinfo")
+  when (elem "changed: playlist" block && st.view == Queue) askQueue
   when (elem "changed: sticker" block && st.view == Queue) do
     send Cmd RStickers stickerFind
     send Cmd RVetoes vetoFind
@@ -546,7 +793,7 @@ changed block = do
   -- Every stored playlist command raises this, from this page or any
   -- other, so the saved list and the open playlist are only ever what
   -- MPD has on disk.
-  when (elem "changed: stored_playlist" block && st.view == Queue && st.role == Host) Playlists.refresh
+  when (elem "changed: stored_playlist" block && (st.view == Queue || st.view == Library) && st.role == Host) Playlists.refresh
   when (elem "changed: database" block || elem "changed: update" block) do
     -- Only the folder tree is refreshed here. The tag columns follow
     -- the database stamp that this `stats` carries, so reloading them
@@ -580,7 +827,16 @@ reply req block = case req of
         { current = cur
         , artTry = if map _.file cur == map _.file st.current then st.artTry else 0
         }
-  RQueue -> H.modify_ _ { queue = Mpd.parseSongs block }
+  -- A reply that something has overtaken is not shown: the read that
+  -- follows it is already owed, and showing this one would put back a
+  -- row the page has just removed until that read took it out again.
+  RQueue -> do
+    again <- H.gets _.queueAsk.again
+    H.modify_ \st -> st
+      { queue = if again then st.queue else Mpd.parseSongs block
+      , queueAsk = quietAsk
+      }
+    when again askQueue
   RStats -> do
     before <- H.gets _.dbStamp
     let
@@ -603,6 +859,7 @@ reply req block = case req of
   RProbe -> Tags.modifyBrowser _ { regex = true }
   RSaved -> Playlists.savedReply block
   RPlaylistSongs n -> Playlists.songsReply n block
+  RAlbum w -> Tags.albumReply w block
   RFire -> pure unit
 
 -- | What the search box holds, as a search: trimmed, and Nothing when it

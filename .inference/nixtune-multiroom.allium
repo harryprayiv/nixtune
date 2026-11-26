@@ -1814,6 +1814,17 @@ actor PeerRoom {
 
 -- On the host page, beside Queue and Library. Guests do not group
 -- rooms; a guest page in a following room queues to the source.
+--
+-- BUILT 2026-11-26 in the page (Rooms.purs, RoomsView.purs), from
+-- capabilities.json's `multiroom` (room, and each peer's name, host and
+-- port): every exposed field, and Follow ("Join"), Leave ("On its own",
+-- "Release"), Bring ("Bring here": follow, then silence the origin once
+-- this room is in the source's audience, abandoned after 20 s), Silence
+-- in two presses, PinFocus and UnpinFocus sent to the group's source, and
+-- "Send mine" and "Everywhere", which are Follow asked of other rooms.
+-- NOT BUILT: Move, GroupVolume, Calibrate. The coordinator's wire
+-- (Nixtune.Room.Wire) has no move_from, hand_over, calibrate or group
+-- volume yet, so the page has nothing to send for them.
 surface RoomsPanel {
     facing host: Host
 

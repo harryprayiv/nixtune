@@ -114,6 +114,12 @@ let
   cacheName = "nixtune-youtube";
   cacheDir = "/var/cache/${cacheName}";
 
+  # Touched after every download that lands. art.nix watches it and then
+  # extracts that download's picture, so the page has the video's own
+  # thumbnail by the time the track plays. A file on local disk, because a
+  # path unit cannot see a write made through this unit's NFS mount.
+  artTrigger = "${cacheDir}/landed";
+
   socketPort = 8603;
   bridgePort = 8604;
 
@@ -132,6 +138,7 @@ let
       rel=${lib.escapeShellArg yt.directory}
       work=${lib.escapeShellArg cacheDir}/work
       lock=${lib.escapeShellArg cacheDir}/lock
+      landed=${lib.escapeShellArg artTrigger}
       maxsec=${toString (yt.maxMinutes * 60)}
       maxsize=${lib.escapeShellArg yt.maxSize}
       maxitems=${toString yt.maxPlaylistItems}
@@ -209,6 +216,10 @@ let
           return 1
         fi
         rm -rf "''${work:?}/$id" "$work/$id.log"
+        # Tell the art cache a download landed (art.nix). Its failure is
+        # not the download's: the track still queues, without a picture
+        # until the cache's own timer comes round.
+        : > "$landed" || true
         printf '%s\n' "$name"
       }
 
@@ -311,6 +322,17 @@ in
     description = ''
       Where the page sends YouTube links, or null when the feature is off.
       Read by ui.nix for capabilities.json.
+    '';
+  };
+
+  options.services.nixtune.youtube.artTrigger = lib.mkOption {
+    type = lib.types.nullOr lib.types.str;
+    readOnly = true;
+    internal = true;
+    default = if enabled then artTrigger else null;
+    description = ''
+      The file the helper touches after each download lands, or null when
+      the feature is off. Read by art.nix, which watches it.
     '';
   };
 
