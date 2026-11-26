@@ -47,10 +47,15 @@ let
 
   seamless = lib.optionalAttrs sm.enable {
     audio_output_format = sm.format;
-    resampler = {
-      plugin = "soxr";
-      quality = "very high";
-    };
+    # A list of one block, like audio_output: the NixOS module's type for
+    # a block setting is a list of attribute sets, and a bare attribute
+    # set is refused at evaluation.
+    resampler = [
+      {
+        plugin = "soxr";
+        quality = "very high";
+      }
+    ];
   };
 
   # The modes this host sets at every MPD start, as mpc arguments.
