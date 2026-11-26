@@ -6,73 +6,137 @@
      anything. Without it every inset is zero, and as a home-screen app
      the bottom of the player bar sat under the system's home indicator. -->
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="dark light">
-<meta name="theme-color" content="#0f1115">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#131415">
 <title>nixtune</title>
 <!-- The tab icon, drawn here rather than shipped as a file: an SVG data
      URI needs no request, no cache entry and no second format. Safari on
      iOS wants a PNG for a home-screen icon and will not take this, so a
      bookmark there gets a screenshot until a rasterised one is built. -->
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f1115'/%3E%3Cpath d='M8 13h3.5L17 8.5v15L11.5 19H8z' fill='%237aa2f7'/%3E%3Cpath d='M20.5 12.3a5.2 5.2 0 0 1 0 7.4M23.8 9a9.4 9.4 0 0 1 0 14' fill='none' stroke='%237aa2f7' stroke-width='2.1' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23131415'/%3E%3Cpath d='M8 13h3.5L17 8.5v15L11.5 19H8z' fill='%23e8e6e1'/%3E%3Cpath d='M20.5 12.3a5.2 5.2 0 0 1 0 7.4M23.8 9a9.4 9.4 0 0 1 0 14' fill='none' stroke='%23e8e6e1' stroke-width='2.1' stroke-linecap='round'/%3E%3C/svg%3E">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="nixtune">
 <style>
-/* THE LOOK: a hi-fi rack in a dark room. Pitch black, brushed steel
-   where a hand goes, and displays lit blue from behind, as on the night
-   face of open-spro's machine. The blue is that machine's cool end
-   (Sim.Tint.cool) taken a step further towards blue; its warm end is
-   kept for the one thing that has to stand apart, a saved playlist.
+/* THE LOOK: a Braun unit, built the way the hardware was. The page is
+   the front of one device in soft-touch black, and every part on it is
+   drawn as a part: a key is a cap that stands proud and goes down when
+   pressed, a list sits in a tray cut into the plate, a field is a slot.
+   One lamp lights all of it from above left, so every catch light is on
+   a top edge and every shadow falls down.
 
-   There is one scheme. The page does not follow the system's light
-   setting: a player in a bar is read in the dark, and a white page at
-   a counter is a lamp in somebody's face.
+   There is no brand colour. The plate, the keys and the lettering are
+   greys. Colour is only ever a lamp or the display: green for on,
+   amber for the thing chosen or waiting, red for a fault or muted, and
+   blue-white fluorescent lettering behind the display glass.
 
-   Three faces: a serif for the player's name, a plain sans for
-   everything read in a list, and a monospace for labels (small tracked
-   capitals) and for everything a display shows. No face is fetched: the
-   player may be on a network with no way out, so each stack names faces
-   a device may have and ends in one every device has.
+   Lettering is printed like a front panel: one grotesque, small
+   tracked capitals for labels, sentence case for names and titles.
+   Monospace is used inside the display and for figures. No face is
+   fetched: the player may be on a network with no way out.
 
-   To change the look, change this block. --glow is the backlight;
-   --steel-* are the metal. */
-:root {
+   Two finishes read the same names. Graphite is the one the page uses.
+   Aluminium is there for a bright room: put data-finish="aluminium" on
+   the html element. Nothing below this block names a colour of its own
+   except the record, the lamps and the display.
+
+   To change the look, change this block and the section called PLATE,
+   KEYS, TRAYS AND LAMPS at the end. */
+:root, [data-finish="graphite"] {
   color-scheme: dark;
-  --bg: #000000;
-  --panel: #08090a;
-  --raised: #121416;
-  --line: rgba(196, 204, 212, .17);
-  --fg: #e8ecef;
-  --muted: #8a9199;
-  /* The backlight, and the same for lettering that sits on it. */
-  --glow: #63c8ff;
-  --accent: #63c8ff;
-  --accent-fg: #00131f;
-  --ok: #86c9c3;
-  --error: #ff7b70;
-  /* One colour per kind of list, so which one is on screen is never in
-     doubt: the queue is the backlight blue, a saved playlist is warm,
-     the rooms are the cool green. --hires marks a file beyond CD
-     resolution. */
-  --pl: #e88a22;
-  --room: #86c9c3;
-  --hires: #ffc56b;
-  /* Brushed steel: light from above, a band of shine across the
-     middle, and a fine grain along the brushing. --steel is the whole
-     surface as one background; --steel-edge is its shadowed side. */
-  --steel-hi: #e3e7ea;
-  --steel-mid: #9aa1a8;
-  --steel-lo: #5d646b;
-  --steel-edge: #6f757b;
-  --steel: repeating-linear-gradient(90deg, rgba(255, 255, 255, .10) 0 1px, rgba(0, 0, 0, .06) 1px 2px, transparent 2px 4px), linear-gradient(180deg, var(--steel-hi) 0%, var(--steel-mid) 38%, #cfd4d8 52%, var(--steel-mid) 64%, var(--steel-lo) 100%);
+  --tui-desk: #000000;
+  --tui-face: #131415;     /* the plate */
+  --tui-face-hi: #232427;  /* raised parts: key caps, thumbs */
+  --tui-well: #0a0b0c;     /* recesses: trays, slots, fields */
+  --tui-ink: #e8e6e1;      /* printing */
+  --tui-ink-2: #a6a7a9;    /* secondary printing */
+  --tui-ink-3: #7a7c7f;    /* scales and hints */
+  --tui-cap: #e9e7e2;      /* the one contrast key on a panel */
+  --tui-cap-ink: #17181a;
+  --tui-hl: rgb(255 255 255 / 0.11);  /* catch light on a top edge */
+  --tui-sh: 0 0 0;         /* shadow colour, as channels */
+  --tui-sh-a: 0.55;
+  --tui-grain: 0.35;
+  --tui-focus: #e8e6e1;
+}
+[data-finish="aluminium"] {
+  color-scheme: light;
+  --tui-desk: #d8d7d2;
+  --tui-face: #e6e6e2;
+  --tui-face-hi: #f2f2ef;
+  --tui-well: #d3d4d0;
+  --tui-ink: #1b1c1e;
+  --tui-ink-2: #4b4d51;
+  --tui-ink-3: #6c6e72;
+  --tui-cap: #1e1f21;
+  --tui-cap-ink: #efede8;
+  --tui-hl: rgb(255 255 255 / 0.9);
+  --tui-sh: 24 25 28;
+  --tui-sh-a: 0.24;
+  --tui-grain: 0.5;
+  --tui-focus: #1b1c1e;
+}
+:root {
+  /* Lamps and the display: the only colour, and always a signal. */
+  --tui-green: #3fa34d;
+  --tui-amber: #f29f05;
+  --tui-red: #d93a2b;
+  --tui-vfd-bg: #05080b;
+  --tui-vfd: #8fd8ff;
+  --tui-vfd-dim: #3d7d9e;
   --mono: "IBM Plex Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
-  --sans: "Zen Kaku Gothic New", "Noto Sans JP", "Helvetica Neue", system-ui, -apple-system, "Segoe UI", sans-serif;
-  --serif: "Shippori Mincho", "Noto Serif JP", "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  --sans: "Instrument Sans", "Helvetica Neue", Helvetica, "Nimbus Sans", "Liberation Sans", Arial, system-ui, sans-serif;
   /* Every movement on the page uses one of these two. --ease leaves
      slowly and arrives slowly; --settle overshoots a little and comes
-     back, for a thing that has been let go. */
-  --ease: cubic-bezier(.45, 0, .2, 1);
+     back, for a dragged row that has been let go. */
+  --ease: cubic-bezier(.2, .7, .2, 1);
   --settle: cubic-bezier(.2, 1.35, .4, 1);
+}
+:root, [data-finish] {
+  /* The three heights. Raised: light on the top edge, a tight shadow
+     under it and a soft one further down. Recessed: dark under the
+     upper wall, light on the lower wall and on the lip below the cut.
+     Pressed: a cap that now sits below the plate. */
+  --tui-raised:
+    inset 0 1px 0 var(--tui-hl),
+    0 0 0 1px rgb(var(--tui-sh) / calc(var(--tui-sh-a) * 0.35)),
+    0 1px 1.5px rgb(var(--tui-sh) / calc(var(--tui-sh-a) * 1.2)),
+    0 5px 12px -5px rgb(var(--tui-sh) / var(--tui-sh-a));
+  --tui-inset:
+    inset 0 3px 3px -2px rgb(var(--tui-sh) / calc(var(--tui-sh-a) * 2.6)),
+    inset 0 9px 12px -9px rgb(var(--tui-sh) / calc(var(--tui-sh-a) * 1.8)),
+    inset 0 0 0 1px rgb(var(--tui-sh) / calc(var(--tui-sh-a) * 0.45)),
+    inset 0 -1px 0 color-mix(in oklab, var(--tui-hl) 60%, transparent),
+    0 1px 0 var(--tui-hl),
+    0 -1px 0 rgb(var(--tui-sh) / calc(var(--tui-sh-a) * 0.35));
+  --tui-pressed:
+    inset 0 5px 5px -4px rgb(var(--tui-sh) / calc(var(--tui-sh-a) * 3)),
+    inset 4px 0 4px -4px rgb(var(--tui-sh) / calc(var(--tui-sh-a) * 1.4)),
+    inset -4px 0 4px -4px rgb(var(--tui-sh) / calc(var(--tui-sh-a) * 1.4)),
+    0 -1px 0 rgb(var(--tui-sh) / calc(var(--tui-sh-a) * 1.3)),
+    0 1px 0 var(--tui-hl);
+  --tui-well-fill: linear-gradient(to bottom, color-mix(in oklab, var(--tui-well) 86%, rgb(var(--tui-sh))), var(--tui-well) 55%);
+  /* A key is a cap on a skirt: two pixels of its side show under it. */
+  --tui-skirt: color-mix(in oklab, var(--tui-face-hi) 55%, rgb(var(--tui-sh)));
+  --tui-key: 0 2px 0 var(--tui-skirt), var(--tui-raised);
+  --tui-seam: rgb(var(--tui-sh) / calc(var(--tui-sh-a) * 1.5));
+  /* The names the layout rules below were written against. */
+  --bg: var(--tui-face);
+  --panel: var(--tui-face);
+  --raised: var(--tui-face-hi);
+  --line: color-mix(in oklab, var(--tui-ink) 12%, transparent);
+  --fg: var(--tui-ink);
+  --muted: var(--tui-ink-2);
+  --accent: var(--tui-ink);
+  --accent-fg: var(--tui-face);
+  --ok: var(--tui-green);
+  --error: var(--tui-red);
+  --key: var(--tui-face-hi);
+  --queue: var(--tui-green);
+  --pl: var(--tui-amber);
+  --room: var(--tui-green);
+  --hires: var(--tui-amber);
+  --orange: var(--tui-ink-3);
 }
 
 * { box-sizing: border-box; }
@@ -220,9 +284,9 @@ button:disabled { opacity: .45; cursor: default; }
    row, the position under them. */
 .playerbar {
   flex: none; z-index: 2; position: relative;
-  /* The faceplate: black, under a strip of brushed steel. */
-  background: linear-gradient(180deg, #0b0c0d, #000);
-  border-top: 5px solid transparent;
+  /* The faceplate: the same matte black, under one thin line. */
+  background: var(--panel);
+  border-top: 1px solid var(--line);
   padding: .4rem max(.75rem, env(safe-area-inset-right)) calc(.45rem + env(safe-area-inset-bottom)) max(.75rem, env(safe-area-inset-left));
   display: grid; align-items: center; column-gap: .5rem; row-gap: .1rem;
   grid-template-columns: auto minmax(0, 1fr) auto;
@@ -244,13 +308,13 @@ button:disabled { opacity: .45; cursor: default; }
 .jacket .disc { position: absolute; left: 0; top: 4%; width: 92%; height: 92%; border-radius: 50%; background: repeating-radial-gradient(circle at 50% 50%, #050505 0 1px, #1a1c1e 1px 2.2px); box-shadow: 0 1px 6px rgba(0, 0, 0, .7), inset 0 0 0 1px #000; transform: translateX(24%); transition: transform 800ms var(--ease); }
 .jacket.turning .disc { transform: translateX(58%); }
 .jacket .disc::after { content: ""; position: absolute; inset: 0; border-radius: 50%; pointer-events: none; background: conic-gradient(from 25deg, transparent 0 35deg, rgba(255, 255, 255, .16) 52deg, transparent 72deg 205deg, rgba(255, 255, 255, .10) 228deg, transparent 250deg); }
-.jacket .label { position: absolute; left: 29%; top: 29%; width: 42%; height: 42%; border-radius: 50%; object-fit: cover; background: var(--steel-mid); box-shadow: 0 0 0 1px rgba(0, 0, 0, .7); animation: turn 1.8s linear infinite; animation-play-state: paused; }
-.jacket .label.blank { background: radial-gradient(circle at 50% 50%, var(--steel-hi) 0 30%, var(--steel-mid) 31% 100%); }
+.jacket .label { position: absolute; left: 29%; top: 29%; width: 42%; height: 42%; border-radius: 50%; object-fit: cover; background: var(--key); box-shadow: 0 0 0 1px rgba(0, 0, 0, .7); animation: turn 1.8s linear infinite; animation-play-state: paused; }
+.jacket .label.blank { background: var(--orange); }
 .jacket.turning .label { animation-play-state: running; }
 .jacket .spindle { position: absolute; left: 50%; top: 50%; width: .22rem; height: .22rem; transform: translate(-50%, -50%); border-radius: 50%; background: #000; box-shadow: 0 0 0 1px rgba(255, 255, 255, .35); }
 .jacket .sleeve { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; border-radius: 1px; background: #0c0d0e; box-shadow: 3px 0 8px rgba(0, 0, 0, .75), inset 0 0 0 1px rgba(255, 255, 255, .10); }
-/* A record with no cover: a plain black sleeve with a steel edge. */
-.jacket .sleeve.blank { display: flex; align-items: center; justify-content: center; color: var(--steel-edge); background: linear-gradient(135deg, #17191b, #060607); }
+/* A record with no cover: a plain dark sleeve. */
+.jacket .sleeve.blank { display: flex; align-items: center; justify-content: center; color: var(--muted); background: var(--raised); }
 @keyframes turn { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .jacket .label { animation: none; } .jacket .disc { transition: none; } }
 .pb-text { flex: 1; min-width: 0; }
@@ -612,7 +676,7 @@ button:disabled { opacity: .45; cursor: default; }
    what it is and what a change made in it does. The queue and a saved
    playlist hold the same rows with the same handles; the frame is what
    tells them apart at a glance. */
-.pane { --tone: var(--accent); display: flex; flex-direction: column; gap: .6rem; padding: .75rem; border: 1px solid color-mix(in srgb, var(--tone) 35%, var(--line)); border-left: 4px solid var(--tone); border-radius: 12px; background: color-mix(in srgb, var(--tone) 5%, var(--bg)); }
+.pane { --tone: var(--queue); display: flex; flex-direction: column; gap: .6rem; padding: .75rem; border: 1px solid color-mix(in srgb, var(--tone) 35%, var(--line)); border-left: 4px solid var(--tone); border-radius: 12px; background: color-mix(in srgb, var(--tone) 5%, var(--bg)); }
 .pane-saved { --tone: var(--pl); }
 .pane-rooms { --tone: var(--room); }
 .panehead { display: flex; align-items: flex-start; gap: .6rem; color: var(--tone); }
@@ -690,75 +754,195 @@ button:disabled { opacity: .45; cursor: default; }
 }
 
 /* ============================================================
-   STEEL, GLASS AND LIGHT
+   PLATE, KEYS, TRAYS AND LAMPS
    ============================================================
-   The shapes and the lettering of the look described at the top. Kept
-   together and last, so the look can be read and changed in one place
-   without hunting through the layout rules above.
+   The parts of the look described at the top. Kept together and last,
+   so the look can be read and changed in one place without hunting
+   through the layout rules above. */
+body { background: var(--tui-desk); font-feature-settings: "tnum"; }
+:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid var(--tui-focus); outline-offset: 3px; }
 
-   Three materials. BLACK is the panel everything is mounted on. STEEL
-   is what a hand touches: the edge of the bar, the thumb of each
-   slider, the key that plays. A DISPLAY is black glass with lettering
-   lit blue from behind: what is playing, the clocks, the figures. */
-button, input, select { border-radius: 2px; }
-button { transition: border-color 160ms var(--ease), background 160ms var(--ease), color 160ms var(--ease), box-shadow 160ms var(--ease); }
-/* The two steel strips, under the header and over the bar, are drawn as
-   elements of their own so the brushing runs along them at its real
-   size. A border filled with the same gradient is squeezed into a few
-   pixels and comes out as a flat white line. */
-.top { background: #000; position: relative; border-bottom: 4px solid transparent; }
-.top::after, .playerbar::before { content: ""; position: absolute; left: 0; right: 0; height: 4px; background: var(--steel); box-shadow: 0 1px 0 rgba(0, 0, 0, .9), 0 0 10px rgba(0, 0, 0, .8); }
-.top::after { bottom: -4px; }
-.playerbar::before { top: -5px; height: 5px; }
-.brand { font: 700 1.3rem/1.2 var(--serif); letter-spacing: .02em; }
-.brand .host { font: .66rem var(--mono); letter-spacing: .18em; text-transform: uppercase; color: var(--muted); }
-.badge { border-radius: 0; font: .64rem var(--mono); letter-spacing: .14em; text-transform: uppercase; padding: .15rem .55rem; }
-.tab { font: .72rem var(--mono); letter-spacing: .16em; text-transform: uppercase; border-radius: 0; border-width: 0 0 2px 0; padding: .55rem .8rem; }
-.tab.current { background: transparent; border-color: var(--glow); color: var(--fg); text-shadow: 0 0 10px color-mix(in srgb, var(--glow) 60%, transparent); }
-.seg { border-radius: 2px; }
-.segbtn { border-radius: 1px; }
-.col, .tracks, .list li, .pane, .now { border-radius: 2px; }
-.colname, .panetitle { letter-spacing: .16em; }
-.panetitle { font: 600 .74rem var(--mono); }
-.savedchip, .tag { border-radius: 0; letter-spacing: .1em; text-transform: uppercase; }
-.val.on, .tracks li.song.picked { background: color-mix(in srgb, var(--glow) 14%, transparent); }
+/* THE PLATE. Header, view and player bar are three sections of one
+   front, with a seam between them: a dark groove and the light on its
+   lower lip. The plate carries the bead-blast grain and nothing else
+   does. */
+.top, .page, .playerbar, .me { background: var(--tui-face); position: relative; }
+.top::before, .playerbar::before {
+  content: ""; position: absolute; inset: 0; pointer-events: none; opacity: var(--tui-grain);
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='1.1' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0.5 0 0 0 0 0.5 0 0 0 0 0.5 0 0 0 0.28 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+.top { border-bottom: 0; box-shadow: inset 0 1px 0 var(--tui-hl), 0 1px 0 var(--tui-seam), 0 2px 0 var(--tui-hl); z-index: 2; padding: calc(.45rem + env(safe-area-inset-top)) 1rem .5rem; gap: 1.25rem; flex-wrap: nowrap; align-items: center; }
+.playerbar { border-top: 0; box-shadow: inset 0 1px 0 var(--tui-seam), inset 0 2px 0 var(--tui-hl); padding-top: .55rem; }
 
-/* Steel. The key that commits is a steel key with black lettering. */
-button.primary { background: var(--steel); color: #050607; border-color: var(--steel-edge); font-weight: 700; text-shadow: 0 1px 0 rgba(255, 255, 255, .35); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .5), 0 1px 3px rgba(0, 0, 0, .6); }
-button.primary:hover:not(:disabled) { border-color: var(--steel-hi); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .6), 0 0 12px color-mix(in srgb, var(--glow) 35%, transparent); }
-.colhead, .trackcols { background: linear-gradient(180deg, #17191b, #0c0d0e); border-bottom: 1px solid var(--steel-edge); }
-.divider::after { background: var(--steel-edge); }
-.divider:hover::after, .divider.held::after { background: var(--steel-hi); }
-.playerbar .tr.play { background: var(--steel); color: #050607; border-color: var(--steel-edge); border-radius: 50%; width: 2.9rem; height: 2.9rem; margin: 0 .25rem; box-shadow: inset 0 1px 0 rgba(255, 255, 255, .55), 0 1px 4px rgba(0, 0, 0, .7); }
-.playerbar .tr.play:hover { background: var(--steel); border-color: var(--steel-hi); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .6), 0 0 14px color-mix(in srgb, var(--glow) 40%, transparent); }
-/* Both sliders have steel thumbs. They still differ in everything
-   else: the position is a thin lit line with a round knob, the level a
-   wedge with a tall fader cap. */
-.pb-level .slot input[type=range]::-webkit-slider-thumb { background: var(--steel); border: 1px solid #000; border-radius: 2px; width: .7rem; }
-.pb-level .slot input[type=range]::-moz-range-thumb { background: var(--steel-mid); border: 1px solid #000; border-radius: 2px; width: .55rem; }
-.progress input[type=range]::-webkit-slider-thumb { background: var(--steel); border: 1px solid #000; }
-.progress input[type=range]::-moz-range-thumb { background: var(--steel-mid); border: 1px solid #000; }
-.pb-level .wedge { background: linear-gradient(to right, var(--steel-mid) var(--pct), #1c1f22 var(--pct)); }
+/* PRINTING. A label is small tracked capitals, like the legend on a
+   front panel. Names and titles are sentence case. */
+.badge, .tab, .colname, .panetitle, .trackcols, .dest, .savedchip, .tag, .colhead .count, .fmt, .me {
+  font: 500 .68rem/1.4 var(--sans); letter-spacing: .09em; text-transform: uppercase; color: var(--tui-ink-2);
+}
+.brand { font: 700 1.02rem/1 var(--sans); letter-spacing: -.015em; margin-right: 0; flex: none; }
+.brand .host { font: 500 .68rem var(--sans); letter-spacing: .09em; text-transform: uppercase; color: var(--tui-ink-2); }
+.top .badges { flex: none; flex-wrap: nowrap; gap: .9rem; }
+.badge { border: 0; border-radius: 0; padding: 0; background: transparent; }
+.val .year, .tracks.table .c-year, .tracks li.song .num, .time { font-family: var(--mono); color: var(--tui-ink-3); }
+.panehead { color: var(--tui-ink); align-items: baseline; }
+.panehead .i { display: none; }
+.panesub, .note, .empty { color: var(--tui-ink-2); }
 
-/* Displays. Black glass, a hairline of steel round it, lettering lit
-   from behind. */
-.pb-text { background: #020406; border: 1px solid #1d2226; border-radius: 2px; padding: .2rem .6rem; box-shadow: inset 0 0 14px rgba(99, 200, 255, .07), inset 0 1px 3px rgba(0, 0, 0, .9); }
-.pb-title, .playerbar .clock, .pb-level .typed, .sw.blend .secs { color: var(--glow); text-shadow: 0 0 8px color-mix(in srgb, var(--glow) 65%, transparent), 0 0 1px var(--glow); }
-.pb-line { color: color-mix(in srgb, var(--glow) 62%, #000); font-family: var(--mono); font-size: .78rem; }
-.playerbar .clock { font-family: var(--mono); }
-.pb-level .typed { background: #020406; border-color: #1d2226; }
-.fmt { border-radius: 1px; background: #020406; border: 1px solid #1d2226; color: var(--muted); }
-.fmt.lossless { color: var(--glow); border-color: color-mix(in srgb, var(--glow) 40%, #000); background: #020406; text-shadow: 0 0 6px color-mix(in srgb, var(--glow) 50%, transparent); }
-.fmt.hires { color: var(--hires); border-color: color-mix(in srgb, var(--hires) 45%, #000); background: #020406; text-shadow: 0 0 6px color-mix(in srgb, var(--hires) 50%, transparent); }
-.fmt.rate { color: var(--glow); border-color: #1d2226; }
-.sw.on { color: var(--glow); background: #020406; border-color: color-mix(in srgb, var(--glow) 45%, #000); box-shadow: 0 0 10px color-mix(in srgb, var(--glow) 22%, transparent); }
-.dot.on { background: var(--glow); box-shadow: 0 0 8px var(--glow); }
+/* LAMPS. A small round cap. Unlit it is still there, as a dark cap.
+   Lit it is the only thing on the plate that glows. */
+.dot, .lamp, .panetitle::before, .sw::after, .pb-level .mute::after, .mode.on::after, .mode.clear.armed::after, .tab::before, .savedchip::before, .tag.focus::before, .fmt.hires::before, .error::before, .reset.live::after {
+  content: ""; display: inline-block; flex: none; width: .42rem; height: .42rem; border-radius: 50%;
+  background: color-mix(in oklab, var(--tui-well) 70%, var(--tui-ink-3));
+  box-shadow: inset 0 1px 1px rgb(var(--tui-sh) / .6), 0 1px 0 var(--tui-hl);
+}
+.dot { animation: none; }
+.dot.on, .panetitle::before, .sw.on::after, .mode.on::after, .tag.focus::before { background: var(--tui-green); box-shadow: 0 0 6px color-mix(in oklab, var(--tui-green) 75%, transparent), inset 0 1px 1px rgb(255 255 255 / .45); }
+.dot.wait, .pane-saved .panetitle::before, .tab.current::before, .savedchip::before, .fmt.hires::before, .reset.live::after { background: var(--tui-amber); box-shadow: 0 0 6px color-mix(in oklab, var(--tui-amber) 75%, transparent), inset 0 1px 1px rgb(255 255 255 / .45); }
+.dot.off, .pb-level .mute.on::after, .mode.clear.armed::after, .error::before { background: var(--tui-red); box-shadow: 0 0 6px color-mix(in oklab, var(--tui-red) 75%, transparent), inset 0 1px 1px rgb(255 255 255 / .45); }
+@keyframes blink { 50% { opacity: .25; } }
+.dot.wait, .mode.clear.armed::after { animation: blink 1s steps(2, jump-none) infinite; }
+.panetitle::before, .savedchip::before, .tag.focus::before, .fmt.hires::before, .error::before { margin-right: .5em; vertical-align: .08em; }
+.mode.on::after, .mode.clear.armed::after, .reset.live::after { margin-left: .55em; vertical-align: .1em; }
 
-.list li { transition: transform 220ms var(--settle), box-shadow 160ms var(--ease), border-color 160ms var(--ease); }
-/* A row that has just appeared eases in; nothing on the page pops. */
+/* KEYS. A cap on a skirt, lit on its top edge. Pressed or latched it
+   goes down by the skirt and sits below the plate, so the plate's edge
+   shades its top. Hover is a touch brighter and nothing moves. */
+button, select {
+  background: var(--tui-face-hi); color: var(--tui-ink); border: 0; border-radius: 7px;
+  box-shadow: var(--tui-key);
+  transition: transform 70ms linear, box-shadow 70ms linear, filter 70ms linear;
+}
+button:hover:not(:disabled) { filter: brightness(1.12); }
+button:active:not(:disabled), .mode.on, .segbtn.on, .tab.current, .sw.on, .pb-tab.on, .pb-level .mute.on, .playerbar .tr.scrub, .veto.mine {
+  transform: translateY(2px); box-shadow: var(--tui-pressed);
+  background: color-mix(in oklab, var(--tui-face-hi) 55%, var(--tui-well));
+}
+/* Not every button is a key. A row of a list, a handle and a column's
+   clear mark are printing or part of the tray they are in. */
+button.ghost, .grip, .crumb, .colclear, .val .grow, .tracks .cells, .list .grow, .list li .grow, .rail button, .segbtn:not(.on), .veto:not(.mine) {
+  background: transparent; box-shadow: none; border-radius: 4px;
+}
+button.ghost:active, .grip:active, .crumb:active, .colclear:active, .val .grow:active, .tracks .cells:active, .list .grow:active, .rail button:active {
+  transform: none; box-shadow: none; background: transparent;
+}
+button.ghost, .grip, .colclear { color: var(--tui-ink-3); }
+.crumb { color: var(--tui-ink); }
+/* The one contrast key on a panel: the light cap. */
+button.primary, .playerbar .tr.play {
+  background: var(--tui-cap); color: var(--tui-cap-ink); font-weight: 700;
+  box-shadow: 0 2px 0 color-mix(in oklab, var(--tui-cap) 60%, rgb(var(--tui-sh))), var(--tui-raised);
+}
+button.primary:active:not(:disabled), .playerbar .tr.play:active { background: color-mix(in oklab, var(--tui-cap) 85%, rgb(var(--tui-sh))); box-shadow: var(--tui-pressed); }
+.mode, .reset { color: var(--tui-ink-2); }
+.mode.on, .reset.live, .mode.clear.armed, .mode.lossless.on { color: var(--tui-ink); background-color: var(--tui-face-hi); }
+.mode.on, .mode.lossless.on { background: color-mix(in oklab, var(--tui-face-hi) 55%, var(--tui-well)); }
+
+/* The views are a row of latching keys in a tray, as on a band
+   selector: the one that is down is the view that is open, and its
+   lamp is lit. */
+.top .tabs { flex: 0 1 auto; min-width: 0; padding: 3px 3px 5px; gap: 3px; border-radius: 9px; background: var(--tui-well-fill); box-shadow: var(--tui-inset); overflow-x: auto; scrollbar-width: none; }
+.top .tabs::-webkit-scrollbar { display: none; }
+.top .badges { margin-left: auto; }
+.tab { display: inline-flex; align-items: center; gap: .5em; padding: .5rem .8rem; border-radius: 6px; background: var(--tui-face-hi); box-shadow: var(--tui-key); color: var(--tui-ink-2); }
+.tab.current { color: var(--tui-ink); }
+/* A choice of one: the same tray and keys, smaller. */
+.seg { border: 0; border-radius: 9px; padding: 3px 3px 5px; gap: 3px; background: var(--tui-well-fill); box-shadow: var(--tui-inset); }
+.segbtn, .segbtn:not(.on) { border-radius: 6px; background: var(--tui-face-hi); box-shadow: var(--tui-key); color: var(--tui-ink-2); }
+.segbtn.on, .seg.cols .segbtn.on { color: var(--tui-ink); border: 0; }
+
+/* SLOTS AND TRAYS. A field is a slot and a list is a tray: darkest
+   under the upper wall, with light on the lip below the cut. */
+input:not([type=range]), select, .dest select {
+  background: var(--tui-well-fill); color: var(--tui-ink); border: 0; border-radius: 7px; box-shadow: var(--tui-inset);
+}
+input::placeholder { color: var(--tui-ink-3); }
+.dest.pl select { color: var(--tui-ink); }
+.col, .tracks, .now { background: var(--tui-well); border: 0; border-radius: 9px; box-shadow: var(--tui-inset); }
+.tracks.table { border-radius: 9px; }
+.colhead { background: transparent; border-bottom: 1px solid var(--tui-seam); box-shadow: 0 1px 0 var(--tui-hl); }
+.trackcols { background: transparent; border: 0; }
+.colname { color: var(--tui-ink); }
+.tracks li.song { border-bottom-color: color-mix(in oklab, var(--tui-ink) 7%, transparent); }
+.val:hover, .tracks li.song:hover { background: color-mix(in oklab, var(--tui-face-hi) 45%, transparent); }
+/* What is chosen: the row stands a little proud and an amber lamp
+   strip is lit at its left end. */
+.val.on, .tracks li.song.picked { background: var(--tui-face-hi); box-shadow: inset 3px 0 0 var(--tui-amber), inset 0 1px 0 var(--tui-hl); }
+.val.all .grow { color: var(--tui-ink-2); border-bottom-color: var(--tui-seam); }
+.divider::after { background: var(--tui-well); box-shadow: var(--tui-inset); }
+.divider:hover::after, .divider.held::after { background: var(--tui-ink-2); }
+
+/* The queue and a saved playlist are not framed. Each has a printed
+   heading with a lamp, green for the queue and amber for a playlist,
+   and its rows are tiles that stand on the plate and can be lifted. */
+.pane { background: transparent; border: 0; border-radius: 0; padding: .25rem 0; }
+.pane .crumb { color: var(--tui-ink); }
+.list li { background: var(--tui-face-hi); border: 0; border-radius: 7px; box-shadow: var(--tui-raised); }
+.tracks li.song { background: transparent; border-radius: 0; box-shadow: none; }
+.tracks li.song.picked { background: var(--tui-face-hi); box-shadow: inset 3px 0 0 var(--tui-amber), inset 0 1px 0 var(--tui-hl); }
+.list li.current, .pane .list li.current { box-shadow: inset 3px 0 0 var(--tui-green), var(--tui-raised); }
+.list li.held { background: var(--tui-face-hi); box-shadow: inset 0 1px 0 var(--tui-hl), 0 14px 26px -8px rgb(var(--tui-sh) / .8); }
+.savedchip, .tag { border: 0; padding: 0; background: transparent; }
+.error { color: var(--tui-ink); background: var(--tui-face); border-top: 0; box-shadow: inset 0 1px 0 var(--tui-seam), inset 0 2px 0 var(--tui-hl); }
+
+/* THE TRANSPORT. Three round keys; the middle one is the contrast key.
+   A switch is a smaller round key with a lamp in it: dark when off,
+   green when on, and the key stays down while it is on. */
+.playerbar .tr { width: 2.6rem; height: 2.6rem; border-radius: 50%; background: var(--tui-face-hi); box-shadow: var(--tui-key); color: var(--tui-ink); }
+.playerbar .tr.play { width: 3rem; height: 3rem; margin: 0 .3rem; }
+.playerbar .tr.scrub { color: var(--tui-ink); }
+.sw, .pb-tab, .pb-level .mute { position: relative; width: 2.4rem; height: 2.4rem; border-radius: 50%; background: var(--tui-face-hi); box-shadow: var(--tui-key); color: var(--tui-ink-2); }
+.sw.on, .pb-tab.on, .pb-level .mute.on { color: var(--tui-ink); border: 0; }
+.sw::after, .pb-level .mute::after { position: absolute; left: 50%; bottom: .2rem; width: .26rem; height: .26rem; margin-left: -.13rem; }
+.sw.blend .secs { right: .15rem; top: .1rem; bottom: auto; color: var(--tui-ink-2); }
+.pb-level .steps button { border-radius: 5px; }
+
+/* THE LEVEL AND THE POSITION. The level is a wedge cut into the plate,
+   filled in the lettering's grey up to the fader cap. The position is
+   a thin slot lit in the display's colour up to a round cap. */
+.pb-level .wedge { background: linear-gradient(to right, var(--tui-ink-2) var(--pct), var(--tui-well) var(--pct)); filter: drop-shadow(0 1px 0 var(--tui-hl)); }
+.pb-level .slot input[type=range]::-webkit-slider-thumb { width: .8rem; border: 0; border-radius: 3px; background: var(--tui-face-hi); box-shadow: var(--tui-key); }
+.pb-level .slot input[type=range]::-moz-range-thumb { width: .8rem; border: 0; border-radius: 3px; background: var(--tui-face-hi); box-shadow: var(--tui-key); }
+.progress input[type=range]::-webkit-slider-runnable-track { background: linear-gradient(to right, var(--tui-vfd) var(--pct), var(--tui-well) var(--pct)); box-shadow: var(--tui-inset); }
+.progress input[type=range]::-moz-range-track { background: linear-gradient(to right, var(--tui-vfd) var(--pct), var(--tui-well) var(--pct)); box-shadow: var(--tui-inset); }
+.progress input[type=range]::-webkit-slider-thumb { border: 0; background: var(--tui-face-hi); box-shadow: var(--tui-key); }
+.progress input[type=range]::-moz-range-thumb { border: 0; background: var(--tui-face-hi); box-shadow: var(--tui-key); }
+
+/* THE DISPLAY. Dark glass set into the plate, with fluorescent
+   lettering. What is playing, the clocks and the typed level are
+   values that change, so they are shown here and in this colour. */
+.pb-text, .pb-level .typed { background: var(--tui-vfd-bg); border: 0; border-radius: 4px; box-shadow: var(--tui-inset); }
+.pb-text { padding: .3rem .7rem; }
+.pb-title { font: 500 1rem/1.35 var(--mono); letter-spacing: .01em; }
+.pb-title, .playerbar .clock, .pb-level .typed { color: var(--tui-vfd); text-shadow: 0 0 7px color-mix(in oklab, var(--tui-vfd) 45%, transparent); }
+.pb-line { color: var(--tui-vfd-dim); font: .78rem var(--mono); }
+.playerbar .clock { flex: none; min-width: 0; font: .8rem/1 var(--mono); padding: .3rem .45rem; border-radius: 4px; background: var(--tui-vfd-bg); box-shadow: var(--tui-inset); }
+.dest select { font: 400 .9rem var(--sans); letter-spacing: 0; text-transform: none; }
+/* What a file is: printing. A file beyond CD resolution has an amber
+   lamp beside it; a lossy one is printed fainter. */
+.fmt, .fmt.lossless, .fmt.hires, .fmt.rate, .playerbar .fmt { background: transparent; border: 0; border-radius: 0; padding: 0; font-family: var(--mono); letter-spacing: .04em; color: var(--tui-ink-2); text-shadow: none; }
+.fmt.lossless, .fmt.hires { color: var(--tui-ink); }
+.fmt.lossy { color: var(--tui-ink-3); border: 0; }
+.pb-now .fmts { gap: .6rem; }
+.jacket .label.blank { background: var(--tui-ink-3); }
+
+@media (max-width: 46rem) { .top .badges { display: none; } .top { gap: .75rem; } .tab { padding: .5rem .6rem; } }
+@media (max-width: 30rem) {
+  .pb-now .fmts { display: none; }
+  .jacket { margin-right: 1.4rem; }
+  .playerbar .tr { width: 2.35rem; height: 2.35rem; }
+  .playerbar .tr.play { width: 2.75rem; height: 2.75rem; margin: 0 .15rem; }
+}
+
+.list li { transition: transform 220ms var(--settle), box-shadow 160ms var(--ease); }
+/* A row that has just appeared rises a little and fades in. */
 @keyframes arrive { from { opacity: 0; transform: translateY(4px); } }
 .pane .list li.song, .error, .libnote { animation: arrive 260ms var(--ease) backwards; }
-@media (prefers-reduced-motion: reduce) { .pane .list li.song, .error, .libnote { animation: none; } }
+/* Reduced motion: nothing travels and nothing blinks, and every value
+   is still shown. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-duration: 0s !important; }
+  .pane .list li.song, .error, .libnote, .dot.wait, .mode.clear.armed::after { animation: none; }
+}
 </style>
 <script defer src="index.js"></script>
 </head>

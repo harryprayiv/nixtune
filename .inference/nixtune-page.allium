@@ -619,24 +619,58 @@
 --       counted in follows the measured width. This replaces the
 --       two-block row of P38 (title over artist beside album over year).
 --
---   P47. THE LOOK IS A HI-FI RACK IN A DARK ROOM. Revised the same day:
---       the first version (ink, paper, brass, a wood bar) was rejected as
---       ugly. Pitch black; brushed steel where a hand goes (the strips
---       under the header and over the bar, the play key, the slider
---       thumbs, the key that commits); and displays of black glass with
---       lettering lit blue from behind (what is playing, the clocks, the
---       typed level, the file badges), as on the night face of
---       open-spro's machine. A saved playlist keeps the warm colour so
---       it still reads apart from the queue. There is ONE scheme: the
---       page no longer follows the system's light setting. Labels are
---       small tracked monospace capitals, corners are nearly square, and
---       no face is fetched from the network.
+--   P47. THE LOOK IS BRAUN HARDWARE, DRAWN AS PARTS. Fourth version the
+--       same day. Rejected before it: ink, paper and brass on a wood
+--       bar; brushed steel gradients with blue glow everywhere (read as
+--       late 1990s); and a flat black panel with thin lines and an
+--       orange play key (read as a wireframe). What stands, taken from
+--       the Tactile Modernism rules the owner supplied:
+--         a. NO BRAND COLOUR. The plate, the keys and the lettering are
+--            greys. Colour is only a lamp or the display: green for on
+--            (connected, a switch that is on, the queue, the row that
+--            is playing), amber for chosen or waiting (the open view,
+--            a chosen value, a saved playlist, a live Reset, a file
+--            beyond CD resolution, reconnecting), red for a fault,
+--            muted, or Clear queue armed. A lamp always sits beside
+--            words or a glyph, and an unlit lamp is still drawn.
+--         b. ONE LIGHT, ABOVE LEFT. Three heights and no others: raised
+--            (a key, a queue row), level (printing), recessed (a field,
+--            a tag column, the track list, the tray the view keys sit
+--            in, the position slot, the display).
+--         c. A KEY IS A CAP ON A SKIRT. Pressed, or latched on, it goes
+--            down by the skirt and is shaded as below the plate. A
+--            state is never shown by a border or a tint alone.
+--         d. ONE CONTRAST KEY PER SECTION: the light cap. Play in the
+--            bar; Play these in the library.
+--         e. PRINTING. One grotesque. Labels are small tracked
+--            capitals; names and titles are sentence case. Monospace is
+--            for the display and for figures.
+--         f. THE DISPLAY is dark glass with blue-white fluorescent
+--            lettering, for the title, the clocks and the typed level,
+--            and is the only thing besides a lit lamp that glows.
+--         g. TWO FINISHES from one set of names: graphite, which the
+--            page uses, and aluminium, chosen by data-finish on the
+--            html element. The page does NOT follow the system's light
+--            setting (a departure from those rules, kept from the
+--            earlier decision that a bar is read in the dark). No rule
+--            outside the token block names a colour except the record.
+--         h. MOTION is mechanical: a key takes 70 ms, hover brightens
+--            and moves nothing, and under reduced motion nothing
+--            travels or blinks while every value is still shown.
+--       The queue and a saved playlist are no longer framed in a
+--       colour (amends P41): each has a printed heading with a lamp, and
+--       their rows are raised tiles. No face is fetched from the
+--       network.
 --         What is playing is drawn as its cover, square, as a sleeve,
 --       with the record standing out of the sleeve's right side. While
 --       something plays the record slides further out on the page's one
 --       ease curve and its label turns once every 1.8 seconds; while
 --       nothing does it slides back and the label stops where it was.
---       With no cover the sleeve is plain black.
+--
+--   P48. THE HEADER IS ONE ROW. The name, the views and the renderer
+--       badges share it; the views are no longer a row of their own.
+--       The name is written once: the host's name follows "nixtune" only
+--       when it is something else. Under 46rem the badges are not drawn.
 --
 -- IMPLEMENTATION STATUS on the youtube branch, 2026-10-31:
 --

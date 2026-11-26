@@ -39,6 +39,10 @@ import Web.Event.Event (EventType(..))
 
 render :: forall m. State -> H.ComponentHTML Action () m
 render st = HH.main_
+  -- One row: the name, the views, and what the player can do. The name
+  -- is written once. The host's own name follows it only when it says
+  -- something the product's does not, which on a player called nixtune
+  -- it does not.
   [ HH.header [ cls "top" ]
       [ HH.div [ cls "brand" ]
           [ HH.span
@@ -47,8 +51,11 @@ render st = HH.main_
               ]
               []
           , HH.span_ [ HH.text "nixtune" ]
-          , HH.span [ cls "host" ] [ HH.text (maybe "" _.hostname st.caps) ]
+          , case map _.hostname st.caps of
+              Just h | h /= "" && h /= "nixtune" -> HH.span [ cls "host" ] [ HH.text h ]
+              _ -> HH.text ""
           ]
+      , HH.nav [ cls "tabs" ] tabs
       , HH.div [ cls "badges" ]
           ( map badge renderers
               <> [ HH.span [ classes ([ "badge" ] <> (if st.status.updating then [ "scanning" ] else [])) ]
@@ -56,7 +63,6 @@ render st = HH.main_
                  ]
           )
       ]
-  , HH.nav [ cls "tabs" ] tabs
   , HH.section [ cls "page", HP.ref pageRef ] $ case st.view of
       NowPlaying -> nowPlaying st
       Queue -> queueView st
