@@ -688,7 +688,7 @@
 --           `set N` writes target (N turned once into the card's raw
 --           step by ALSA's normalized mapping); `dip`, `hush` and
 --           `rise` write gate (shut, hush, open). Files under
---           /run/nixtune-volume: target, gate, moving, at, lock.
+--           /run/nixtune-volume: target, gate, moving, level, lock.
 --        b. One process moves the card: `nixtune-volume follow`, unit
 --           nixtune-volume-follow.service, started by
 --           nixtune-volume-follow.path while `moving` exists, and it

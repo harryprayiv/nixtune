@@ -41,7 +41,7 @@
 #            hush (be quiet at once: nothing is playing)
 #   moving   exists while there is somewhere to go; a path unit starts
 #            the follower when it appears
-#   at       where the level is now, written by the follower
+#   level    where the level is now, written by the follower
 #
 # The follower moves the level like a weight on a spring with a damper
 # that exactly stops it ringing. Its speed builds from nothing and falls
@@ -271,7 +271,7 @@ follow() {
   esac
   pos=$((u * 1000))
   last=$u
-  printf '%s\n' "$u" > at
+  printf '%s\n' "$u" > level
   before=$(clock_ms)
 
   while true; do
@@ -375,7 +375,7 @@ follow() {
     if [ "$u" != "$last" ]; then
       units_set "$u" || true
       last=$u
-      printf '%s\n' "$u" > at
+      printf '%s\n' "$u" > level
     fi
 
     if [ "$d" = 0 ] && [ "$vel" = 0 ]; then
@@ -413,7 +413,7 @@ dip() {
     return 0
   fi
   while [ "$n" -lt "$most" ]; do
-    if [ "$(slurp at x)" = "$lo" ]; then
+    if [ "$(slurp level x)" = "$lo" ]; then
       break
     fi
     sleep 0.02
