@@ -1,28 +1,32 @@
--- | The level: how a change is applied. The bar that asks for one is in
--- | Player.
+-- | The level: how a change is asked for. The bar that asks is in Player.
 -- |
--- | A press or a drag sets a target and the level is eased to it, never
--- | jumped. Where each write goes depends on the
--- | host: a socket to the amixer helper when capabilities.json names one,
--- | MPD's own setvol otherwise. The level the page SHOWS always comes
--- | back from MPD, which reports the mixer whoever moved it, so AirPlay
--- | and a knob on the amplifier show up here too.
+-- | The page does not move the level. A press or a drag names where the
+-- | level should be, and the player moves there by itself: in the card's
+-- | own decibel steps, with the motion of a weight, so that a fast or
+-- | erratic hand produces a slow and even change in the room
+-- | (nix/module/volume-helper.sh). Doing it on the player means the
+-- | motion does not depend on this page's timers or on the wifi, and it
+-- | finishes if the phone is locked half way.
+-- |
+-- | What the page shows is two things. The cap is where the hand put it.
+-- | The lit part of the wedge and the figures are the level MPD reports,
+-- | which follows the card whoever moved it, so AirPlay and a knob on
+-- | the amplifier show up here too.
 module Volume where
 
 import Prelude
 
-import Data.Int (round, toNumber)
-import Data.Maybe (Maybe(..), fromMaybe)
+import Data.Maybe (Maybe(..))
 import Effect.Aff (Milliseconds(..), delay)
 import Effect.Aff.Class (class MonadAff)
 import Effect.Class (liftEffect)
 import Halogen as H
 import Net (send)
-import Types (Conn(..), M, Req(..), volumeEaseMax, volumeEaseMin, volumeEaseMs)
+import Types (Conn(..), M, Req(..), volumeSendMs)
 import Web.Socket.WebSocket as WS
 
--- | Ask for a level. The bar reports every pixel of a drag, so the value
--- | is held in the state and the sender below decides what is written.
+-- | Name a level. The bar reports every pixel of a drag, so the value is
+-- | held in the state and the sender below decides what is passed on.
 -- | During an eased change of what is playing the level being held for
 -- | the rise moves with it, so the bar shows what was just asked for.
 setVolume :: forall o m. MonadAff m => Int -> M o m Unit
@@ -33,51 +37,27 @@ setVolume v = do
     }
   busy <- H.gets _.volSending
   unless busy do
-    H.modify_ _ { volSending = true }
+    H.modify_ _ { volSending = true, volSent = Nothing }
     void (H.fork sendVolume)
 
--- | Ease the level to the target. No change of level is a jump: a tap at
--- | the far end of the slider, a typed number, mute and unmute all travel
--- | there along x*x*(3-2x), which leaves slowly and arrives slowly. The
--- | number of steps grows with the distance, so a nudge is quick and a
--- | move across the whole range takes about a second.
+-- | Pass the newest level on, wait, and look again. It stops once the
+-- | level last sent is the level last named, so the final position of a
+-- | drag is always the one the player is left with.
 -- |
--- | A drag is a stream of targets a unit or two apart. Each one starts a
--- | new ease from wherever the level is, a few steps long, so the level
--- | follows the finger closely and still never steps.
--- |
--- | The draft is not cleared here: it stands until MPD reports the level
--- | back (see reply RStatus), so the thumb never falls back for a frame.
+-- | The draft is not cleared here: it stands until MPD reports that
+-- | level back (see reply RStatus).
 sendVolume :: forall o m. MonadAff m => M o m Unit
 sendVolume = do
   st <- H.get
   case st.volDraft of
-    Nothing -> H.modify_ _ { volSending = false, volPlan = Nothing }
-    Just target -> do
-      let
-        known = case st.soft.level of
-          Just l -> Just l
-          Nothing -> st.status.volume
-        now = fromMaybe (fromMaybe target known) st.volSent
-      if now == target then H.modify_ _ { volSending = false, volPlan = Nothing }
-      else do
-        let
-          gap = if target > now then target - now else now - target
-          plan = case st.volPlan of
-            Just p | p.to == target -> p
-            _ -> { from: now, to: target, i: 0, n: clamp volumeEaseMin volumeEaseMax (gap * 2 / 3) }
-          i = plan.i + 1
-          x = toNumber i / toNumber plan.n
-          eased = x * x * (3.0 - 2.0 * x)
-          next =
-            if i >= plan.n then target
-            else plan.from + round (toNumber (plan.to - plan.from) * eased)
-        when (next /= now) (writeVolume next)
-        H.modify_ _ { volSent = Just next, volPlan = Just (plan { i = i }) }
-        H.liftAff (delay (Milliseconds volumeEaseMs))
-        sendVolume
+    Just target | st.volSent /= Just target -> do
+      writeVolume target
+      H.modify_ _ { volSent = Just target }
+      H.liftAff (delay (Milliseconds volumeSendMs))
+      sendVolume
+    _ -> H.modify_ _ { volSending = false }
 
--- | One level, to whichever thing on this host can actually apply it.
+-- | One level, to whichever thing on this host can apply it.
 writeVolume :: forall o m. MonadAff m => Int -> M o m Unit
 writeVolume v = do
   st <- H.get
@@ -88,4 +68,6 @@ writeVolume v = do
       -- nothing. Falling back to setvol here would mute the card, which
       -- is the whole reason the helper exists.
       Just _ -> H.modify_ _ { error = Just "The volume control is not reachable; the level was not changed." }
+      -- No helper means no sound output on this host (the null
+      -- profile), so there is nothing in the room to protect.
       Nothing -> send Cmd RFire ("setvol " <> show v)

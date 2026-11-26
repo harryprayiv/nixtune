@@ -596,13 +596,10 @@
 --         On a host with no helper (the null output) the commands go as
 --       they are.
 --
---   P44. NO CHANGE OF LEVEL IS A JUMP. AMENDS invariant Glides. A new
---       target is reached along x*x*(3-2x) in n steps of
---       config.volume_ease_interval, n = clamp(volume_ease_min,
---       volume_ease_max, distance * 2/3): a tap at the far end of the
---       slider, a typed number, mute and unmute all travel. A drag is a
---       stream of near targets, each a short ease from wherever the
---       level is.
+--   P44. NO CHANGE OF LEVEL IS A JUMP. AMENDS invariant Glides. A tap
+--       at the far end of the slider, a typed number, mute and unmute
+--       all travel. SUPERSEDED IN HOW BY P49: the page no longer walks
+--       the level itself.
 --
 --   P45. CROSSFADE IS ON THE BAR. A sixth switch steps MPD's `crossfade`
 --       round config.crossfade_choices and shows the seconds. It is
@@ -671,6 +668,49 @@
 --       badges share it; the views are no longer a row of their own.
 --       The name is written once: the host's name follows "nixtune" only
 --       when it is something else. Under 46rem the badges are not drawn.
+--
+--   P49. THE PLAYER MOVES THE LEVEL; THE PAGE NAMES IT AND WATCHES.
+--       Replaces the page-side walk of P44, which stepped whole numbers
+--       of MPD's 0 to 100 scale. Those steps are not equal to the ear
+--       (the scale is 10^(dB/60): one step is 0.3 dB at 50 and 2.5 dB
+--       at 10), so a slow walk through them was a staircase at the
+--       levels a quiet room is played at. Now:
+--         a. A press, a drag, a typed number, mute and unmute send
+--            "set N" with the level wanted, at most every
+--            config.volume_send_interval, the last one always.
+--         b. The player moves the card there in the card's own decibel
+--            steps with the motion of a damped weight
+--            (nixtune.allium decision 42). The page runs no timer for
+--            the motion and does not write intermediate levels.
+--         c. The bar shows both. The cap is where the hand put it and
+--            stays there until MPD reports that level, give or take
+--            one. The lit part of the wedge and the typed figures are
+--            the level MPD reports, gliding between reports, so the
+--            light is seen trailing the cap and catching up.
+--         d. On a host with no helper (the null output) the level goes
+--            to MPD as "setvol N" as named.
+--
+--   P50. THE LOOK IS WARM. Amends P47 a, f. Tungsten (config-free, a
+--       token in the stylesheet) replaces blue as the colour of the
+--       display's lettering and amber as the colour of what is chosen.
+--       Light in that colour also appears where no lamp could be: along
+--       the seams between the header, the view and the bar; low in the
+--       trays under the tag columns and the track list; through a
+--       chosen row from its left end; filling the level's wedge and the
+--       position's slot; and behind the record, coming up over 1.6 s
+--       when something starts playing and going down when it stops.
+--       The contrast key is champagne. Green and red lamps keep their
+--       meanings.
+--
+--   P51. A PHONE SHOWS MORE ROWS. Under 40rem wide nothing is removed
+--       and everything is set closer: header, the two rows of library
+--       controls, the heading over the tracks with its actions on two
+--       short lines ("Add to" is not printed beside its menu there),
+--       and the bar's three rows. A two-line track row is
+--       config.track_row_height = 50 pixels (was 58). The library no
+--       longer keeps a minimum height that pushed the track list down
+--       to two rows; the tag column and the track list share the height
+--       there is, and the divider still sets the share.
 --
 -- IMPLEMENTATION STATUS on the youtube branch, 2026-10-31:
 --
@@ -879,8 +919,10 @@ contract VolumeWriter {
         -- `status` reports as volume.
 
     @invariant Glides
-        -- P44. A target is approached along x*x*(3-2x) in steps of
-        -- volume_ease_interval; the last value is always sent.
+        -- P44, P49. The page sends the level wanted and nothing in
+        -- between; the helper moves the card there in equal steps of
+        -- loudness and never at once. The last value named is always
+        -- sent.
 
     @invariant EasesRunOnThePlayer
         -- P43. dip, hush and rise are carried out by the helper, which
@@ -1371,7 +1413,7 @@ entity YoutubeForm {
 
 config {
     row_height: Number = 40.0           -- tag columns, folder rows
-    track_row_height: Number = 58.0     -- two-line rows today; 40 once
+    track_row_height: Number = 50.0     -- two-line rows today; 40 once
                                         -- P10's one-line table exists
     rail_pitch: Number = 15.0           -- the least height a rail letter gets
     clear_confirm: Duration = 3.seconds -- P25 and P27's second press
@@ -1399,9 +1441,7 @@ config {
     volume_floor: Integer = 1
     volume_step: Integer = 5
     unmute_floor: Integer = 20
-    volume_ease_interval: Duration = 30.milliseconds  -- P44
-    volume_ease_min: Integer = 4
-    volume_ease_max: Integer = 32
+    volume_send_interval: Duration = 60.milliseconds  -- P49
     soft_ack: Duration = 900.milliseconds             -- P43
     soft_rise: Duration = 1500.milliseconds
     soft_hold: Duration = 1400.milliseconds

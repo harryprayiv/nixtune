@@ -678,6 +678,52 @@
 --      is, a skip is decision 40's dip and rise: about a second of ease
 --      with a moment of quiet in it, and no cut.
 --
+--  42. THE LEVEL IS MOVED IN DECIBELS, BY ONE PROCESS, LIKE A WEIGHT.
+--      Replaces decision 40's mechanics (its purpose stands) and the
+--      page's own walk of the level. The fault it fixes: every earlier
+--      motion stepped whole numbers of MPD's 0 to 100 scale, which is
+--      10^(dB/60), so one step is 0.3 dB near 50, 1.3 dB at 20, 2.5 dB
+--      at 10 and 4.8 dB at 5. Audible steps at quiet levels.
+--        a. Requests write down what is wanted and move nothing:
+--           `set N` writes target (N turned once into the card's raw
+--           step by ALSA's normalized mapping); `dip`, `hush` and
+--           `rise` write gate (shut, hush, open). Files under
+--           /run/nixtune-volume: target, gate, moving, at, lock.
+--        b. One process moves the card: `nixtune-volume follow`, unit
+--           nixtune-volume-follow.service, started by
+--           nixtune-volume-follow.path while `moving` exists, and it
+--           stops itself two seconds after arriving. It is the only
+--           writer of the card's level.
+--        c. Units are the card's raw steps when the control has a plain
+--           dB scale wider than 24 dB (read with amixer cget from
+--           "<control> Playback Volume"; 0.5 dB on the DAC2 HD).
+--           Otherwise, and for the software mixer, whole percent.
+--        d. Motion is a critically damped spring stepped about every
+--           20 ms: speed starts at nothing and ends at nothing, and a
+--           new target bends the motion in progress. For a person's
+--           change: stiffness 3.5 rad/s (95% of a move in about 1.4 s),
+--           at most 24 dB/s upward and 60 dB/s downward, and no more
+--           than half a second's worth of that speed gained per half
+--           second. Slowing is never limited, so it does not overshoot.
+--        e. Going quiet (dip) travels 48 dB down from where the level
+--           is, stiffness from transitions.fadeOutMs, then mutes; "ok
+--           dip" is sent when the card is muted. Coming back (rise, or
+--           any move up from muted) starts 48 dB under the level
+--           wanted, stiffness from transitions.fadeInMs. A person's
+--           move does not travel through levels more than 72 dB down.
+--        f. A dip takes the level to come back to from the card when
+--           nothing is in motion, so a level set by AirPlay or a knob
+--           since the last request is the one returned to.
+--        g. The watchdog and the rise on a closed connection of
+--           decision 40 stand. The generation counter and the `held`
+--           file are gone.
+--      New file nix/module/volume-helper.sh holds the script; volume.nix
+--      prefixes the settings. TESTED AGAINST A MOCK DAC2 HD ONLY (raw 0
+--      to 240, 0.5 dB, mute sentinel): set, rapid sets, dip and rise,
+--      mute and unmute, a connection closing while dipped. UNTESTED:
+--      the real card, the cget control name on other cards, the systemd
+--      path unit, shellcheck.
+--
 -- Earlier decisions still in force: AirPlay on, UPnP off until upmpdcli
 -- builds, hardware facts from the datasheet and the kernel source. "SD
 -- card on oracle's boot path" holds for the fleet's row until it moves to

@@ -512,7 +512,7 @@ rowHeight = 40.0
 
 -- | A track row is two lines.
 trackHeight :: Number
-trackHeight = 58.0
+trackHeight = 50.0
 
 -- | A track row's height as a table row, where the list is wide enough
 -- | for one line to hold everything the two lines held.

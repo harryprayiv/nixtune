@@ -88,10 +88,6 @@ type Soft =
   , level :: Maybe Int
   }
 
--- | A change of level in progress: from where, to where, and how many of
--- | its steps have been taken (Volume.sendVolume).
-type VolPlan = { from :: Int, to :: Int, i :: Int, n :: Int }
-
 -- | A divider in the library: between two columns that sit side by
 -- | side, or under the columns, above the track list.
 data Divider = BetweenColumns Axis Axis | UnderColumns
@@ -316,9 +312,9 @@ type State =
   -- reports that level back, so the thumb does not snap to a stale value
   -- between the command and the report.
   , volDraft :: Maybe Int
-  -- The last level actually sent, and whether the sender is running. A
-  -- drag produces an event per pixel; the sender turns that into one
-  -- write per glide step, with the last value always sent.
+  -- The last level asked of the player, and whether the sender is
+  -- running. A drag produces an event per pixel; the sender passes the
+  -- newest on at most every volumeSendMs, and always the last.
   , volSent :: Maybe Int
   , volSending :: Boolean
   -- The level to return to when unmuting. MPD has no mute of its own.
@@ -396,9 +392,8 @@ type State =
   -- "bring it here" waiting for this room to join before the other one
   -- is silenced, and a Silence waiting for its second press.
   , rooms :: Array RoomLink
-  -- An eased change of what is playing, and a change of level under way.
+  -- An eased change of what is playing.
   , soft :: Soft
-  , volPlan :: Maybe VolPlan
   , roomBring :: Maybe { origin :: String, source :: String }
   , roomArmed :: Maybe { room :: String, press :: Int }
   , roomTick :: Int
@@ -466,7 +461,6 @@ initial =
   , resize: Nothing
   , rooms: []
   , soft: { phase: Level, waiting: [], token: 0, level: Nothing }
-  , volPlan: Nothing
   , roomBring: Nothing
   , roomArmed: Nothing
   , roomTick: 0
@@ -676,18 +670,13 @@ volumeStep = 5
 unmuteFloor :: Int
 unmuteFloor = 20
 
--- | A press or a drag sets a target and the level is eased to it, never
--- | jumped. This is how often an ease takes a step, and the fewest and
--- | most steps one takes. A small move is over in a little more than a
--- | tenth of a second; the largest takes about a second.
-volumeEaseMs :: Number
-volumeEaseMs = 30.0
-
-volumeEaseMin :: Int
-volumeEaseMin = 4
-
-volumeEaseMax :: Int
-volumeEaseMax = 32
+-- | A press or a drag names a level, and the player moves there by
+-- | itself, in decibels and with the motion of a weight
+-- | (nix/module/volume-helper.sh). The page only says where to go, so
+-- | it passes a drag on at most this often, in milliseconds. The last
+-- | level named is always sent.
+volumeSendMs :: Number
+volumeSendMs = 60.0
 
 -- | The crossfade lengths the bar's control steps round, in seconds.
 crossfadeChoices :: Array Int
@@ -718,6 +707,18 @@ shownVolume st = case st.volDraft, st.soft.level of
   -- bar shows where it was, which is where it is going.
   Nothing, Just held -> Just held
   Nothing, Nothing -> st.status.volume
+
+-- | The level that is sounding now: what MPD reports, which follows
+-- | the card as the player moves it. The bar lights its wedge and counts
+-- | its figures from this while the cap sits where it was put, so the
+-- | level is seen trailing the hand and catching up. During an eased
+-- | change of what is playing the card goes quiet and comes back, and
+-- | the bar shows the level it is coming back to.
+soundingVolume :: State -> Maybe Int
+soundingVolume st = case st.soft.level, st.status.volume of
+  Just held, _ -> Just held
+  Nothing, Just v -> Just v
+  Nothing, Nothing -> st.volDraft
 
 -- | Has MPD reported the level the page asked for, give or take a step.
 arrived :: Maybe Int -> Maybe Int -> Boolean
