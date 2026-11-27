@@ -87,6 +87,7 @@ import Rooms as Rooms
 import Tags as Tags
 import Types
   ( Action(..)
+  , BarTab(..)
   , BrowseMode(..)
   , Conn(..)
   , Dest(..)
@@ -101,8 +102,8 @@ import Types
   , clearConfirmMs
   , colSwapPx
   , kissDamperMs
-  , kissFadeLeast
-  , kissFadeMost
+  , kissFades
+  , kissShapes
   , columnsRef
   , holdDelayMs
   , holdEveryMs
@@ -301,11 +302,15 @@ handle = case _ of
   -- Kissaten mode's two knobs. A turn is sent to the player as it is
   -- made, so the next fade already has it; it is stored, and MPD's own
   -- crossfade set to the same length, when the knob is let go.
-  SetKissFade raw -> for_ (fromString raw) \v -> do
-    H.modify_ \s -> s { kiss = s.kiss { fade = clamp kissFadeLeast kissFadeMost v } }
+  -- The fade knob reports which of its stops it is on.
+  SetKissFade raw -> for_ (fromString raw >>= Array.index kissFades) \v -> do
+    H.modify_ \s -> s { kiss = s.kiss { fade = v } }
     sendTune
-  SetKissShape raw -> for_ (fromString raw) \v -> do
-    H.modify_ \s -> s { kiss = s.kiss { shape = clamp 0 100 v } }
+  -- The shape key steps to the next shape, and round to the first.
+  CycleKissShape -> do
+    st <- H.modify \s -> s
+      { kiss = s.kiss { shape = fromMaybe 0 (orHead (Array.find (_ > s.kiss.shape) kissShapes)) } }
+    liftEffect (Layout.saveKiss st.kiss)
     sendTune
   CommitKiss -> do
     st <- H.get
@@ -711,6 +716,8 @@ handle = case _ of
   ToggleAlbumMode -> do
     st <- H.modify \s -> s { albumMode = not s.albumMode }
     liftEffect (Layout.saveAlbumMode st.albumMode)
+    -- The bar's third tab holds the fade controls and goes with them.
+    when (not st.albumMode && st.barTab == TabKiss) (H.modify_ _ { barTab = TabVolume })
     sendTune
     when st.albumMode sendCrossfade
   SetDest raw -> H.modify_ _ { dest = if raw == "" then ToQueue else ToPlaylist raw, libNote = Nothing }
@@ -746,6 +753,11 @@ sendCrossfade :: forall o m. MonadAff m => M o m Unit
 sendCrossfade = do
   st <- H.get
   when st.albumMode $ send Cmd RFire ("crossfade " <> show (max 1 ((st.kiss.fade + 500) / 1000)))
+
+orHead :: Maybe Int -> Maybe Int
+orHead = case _ of
+  Just v -> Just v
+  Nothing -> Array.head kissShapes
 
 saveLayout :: forall o m. MonadAff m => M o m Unit
 saveLayout = H.gets _.browser >>= (liftEffect <<< Layout.save)

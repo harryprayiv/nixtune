@@ -10,6 +10,7 @@ import Caps (Station)
 import Data.Array (elem, length, null)
 import Data.Array as Array
 import Data.Foldable (lookup)
+import Data.Int (toNumber)
 import Data.Maybe (Maybe(..), fromMaybe, isJust, isNothing, maybe)
 import Data.String (joinWith)
 import Halogen as H
@@ -155,6 +156,42 @@ nowPlaying st =
     Paused -> "Paused by the host."
     Stopped -> "Nothing playing. The first thing you add starts it."
 
+-- | The record that is playing, large, beside the queue on a screen
+-- | wide enough to have room beside it: the sleeve with its disc out
+-- | and turning, as in the bar, and in the middle of the disc a half
+-- | circle that fills from left to right as the track plays. The half
+-- | circle is cut from the cover itself, blurred until only its colours
+-- | are left: bright for what has played and dark for what has not, so
+-- | it takes each record's own palette with nothing computed. With no
+-- | cover it is the display's colour.
+deck :: forall m. State -> H.ComponentHTML Action () m
+deck st =
+  HH.div [ cls "deck" ]
+    [ HH.div [ classes ([ "jacket", "big" ] <> (if st.status.state == Playing then [ "turning" ] else [])) ]
+        [ HH.div [ cls "disc" ]
+            [ case cover of
+                Just url -> HH.img [ cls "label", HP.src url, HP.alt "" ]
+                Nothing -> HH.div [ cls "label blank" ] []
+            , HH.div [ cls "gauge", HP.style ("--played:" <> show pct) ]
+                [ HH.div ([ cls "rest" ] <> tint) []
+                , HH.div ([ cls "done" ] <> tint) []
+                ]
+            , HH.div [ cls "spindle" ] []
+            ]
+        , case cover of
+            Just url -> HH.img [ cls "sleeve", HP.src url, HP.alt "", HE.onError \_ -> ArtMissing ]
+            Nothing -> HH.div [ cls "sleeve blank" ] [ icon "disc" ]
+        ]
+    , HH.div [ cls "deck-title" ] [ HH.text (maybe "" Mpd.songTitle st.current) ]
+    , HH.div [ cls "deck-line" ] [ HH.text (maybe "" Mpd.songLine st.current) ]
+    ]
+  where
+  cover = artUrl st
+  tint = maybe [] (\url -> [ HP.style ("background-image:url('" <> url <> "')") ]) cover
+  pct =
+    if st.status.duration > 0.0 && st.status.state /= Stopped then clamp 0.0 100.0 (st.status.elapsed / st.status.duration * 100.0)
+    else 0.0
+
 -- | Clear the queue, in two presses. MPD has no undo for `clear`, and a
 -- | queue a room spent an evening building is one stray tap from gone, so
 -- | the first press arms the button and says so, and only a second press
@@ -187,16 +224,19 @@ queueView st = case st.role, st.pane of
   Host, PaneEdit name -> [ PlaylistView.paneSwitch st [], pane "saved" (PlaylistView.editView st name) ]
   Host, PaneQueue ->
     [ PlaylistView.paneSwitch st [ clearButton st ]
-    , pane "queue"
-        ( [ PlaylistView.paneHead "list" "Queue"
-              ( if st.status.queueLength == 0 then "What plays next. Empty."
-                else "What plays next, top to bottom. Drag the handle to reorder. It is not saved anywhere until you save it as a playlist."
-              )
-          ]
-            <> youtubeForm st
-            <> PlaylistView.saveForm st
-            <> [ queueList ]
-        )
+    , HH.div [ cls "queuewide" ]
+        [ deck st
+        , pane "queue"
+            ( [ PlaylistView.paneHead "list" "Queue"
+                  ( if st.status.queueLength == 0 then "What plays next. Empty."
+                    else "What plays next, top to bottom. Drag the handle to reorder. It is not saved anywhere until you save it as a playlist."
+                  )
+              ]
+                <> youtubeForm st
+                <> PlaylistView.saveForm st
+                <> [ queueList ]
+            )
+        ]
     ]
   Guest, _ ->
     [ if partyOn st then
@@ -223,15 +263,16 @@ queueView st = case st.role, st.pane of
                 <> (if Just pos == playing then [ "current" ] else [])
                 <> (if not st.status.random && playing /= Nothing && Just pos < playing then [ "past" ] else [])
                 <> (if held == Just i then [ "held" ] else [])
+                <> (if isJust headAt then [ "playhead" ] else [])
             )
         ]
           -- The style is left off entirely for a row that is not moving,
           -- which is almost all of them: a pointer event redraws the whole
           -- list, and a queue of a few hundred makes the difference between
           -- one attribute to compare per row and none worth having.
-          <> ( case rowShift st.drag i of
-                 0.0 -> []
-                 dy -> [ HP.style (PlaylistView.shiftStyle (held == Just i) dy) ]
+          <> ( case styles of
+                 [] -> []
+                 _ -> [ HP.style (joinWith ";" styles) ]
              )
       )
       ( ( if st.role == Host then
@@ -254,6 +295,31 @@ queueView st = case st.role, st.pane of
             )
       )
     where
+    styles =
+      ( case rowShift st.drag i of
+          0.0 -> []
+          dy -> [ PlaylistView.shiftStyle (held == Just i) dy ]
+      )
+        <> maybe [] (\p -> [ "--at:" <> show p <> "%" ]) headAt
+    -- Where the playhead is in this row, as a share of the row's
+    -- width. The row that is playing has one. So does the row after
+    -- it while MPD is crossfading into it: for the last `xfade`
+    -- seconds of a track the next one is already sounding, and its
+    -- playhead starts from the left as the first one's reaches the
+    -- right. With shuffle on the next track is not the next row, so
+    -- only the playing row has one.
+    left = st.status.duration - st.status.elapsed
+    fading = toNumber st.status.xfade
+    headAt
+      | Just pos == playing && st.status.duration > 0.0 =
+          Just (clamp 0.0 100.0 (st.status.elapsed / st.status.duration * 100.0))
+      | Just (pos - 1) == playing && not st.status.random && st.status.state == Playing
+          && fading > 0.0
+          && st.status.duration > 0.0
+          && left < fading
+          && s.duration > 0.0 =
+          Just (clamp 0.0 100.0 ((fading - left) / s.duration * 100.0))
+      | otherwise = Nothing
     -- The queue arrives in order, so the index is the position. Pos from
     -- MPD is used when it is there and the index covers a reply that
     -- left it out.

@@ -521,16 +521,16 @@ data ColRow = AllRow | ValueRow TagValue
 -- | a row height is written down: Library hands them to the stylesheet
 -- | as --row on each list, and index.html sizes rows by that.
 rowHeight :: Number
-rowHeight = 40.0
+rowHeight = 32.0
 
 -- | A track row is two lines.
 trackHeight :: Number
-trackHeight = 50.0
+trackHeight = 44.0
 
 -- | A track row's height as a table row, where the list is wide enough
 -- | for one line to hold everything the two lines held.
 tableHeight :: Number
-tableHeight = 40.0
+tableHeight = 30.0
 
 -- | The least width, in pixels, at which the track list is a table.
 tableWidth :: Number

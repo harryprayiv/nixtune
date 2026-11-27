@@ -773,6 +773,63 @@
 --       charred cedar, a crop of open-spro's shou sugi ban texture,
 --       with a lit line across it.
 --
+--   P58. THE FADES ARE IN THE BAR, NOT A DRAWER. Replaces P52 e. While
+--       Kissaten mode is on the bar gains a group between the switches
+--       and the level: a knob, a small display and a key. On a narrow
+--       bar the group is a third tab beside the level's and the
+--       switches'. Nothing in it is lettered.
+--         a. THE FADE KNOB has stops (config.kiss_fades) and rests
+--            nowhere between them; the stops are closer at the short
+--            end. The display beside it shows the seconds.
+--         b. THE SHAPE KEY is a window with the fade's curve drawn in
+--            it. A press steps to the next of config.kiss_shapes and
+--            round to the first.
+--         c. The settings of P52 a to d stand. The fixed damper stands.
+--
+--   P59. THE FADER'S LIGHT HAS THE FADE'S SHAPE. Amends P57. The light
+--       behind the fader is symmetrical about the fader's slot, which
+--       runs through its middle. Its half height at x along the slot
+--       is a tenth plus nine tenths of the fade curve at x: the shape
+--       chosen in Kissaten mode while the mode is on, a straight taper
+--       otherwise. It is lit as far as the level has got (P49 c).
+--       Under it is a ruler of lines with no figures, one at each of
+--       0, 3, 6, 9, 12, 15, 18, 24, 30, 36, 42, 48 and 60 dB below
+--       full, placed by MPD's scale, the multiples of 6 taller.
+--
+--   P60. KEYS CARRY GLYPHS. Reset, lossless, rescan, the bulk add, the
+--       bulk play, clear selection and everything in the bar are a
+--       drawing with a tooltip and no lettering. "Add to" is not
+--       printed beside its menu. STILL LETTERED: the view tabs, Artists
+--       and Folders, Queue and Playlists, Clear queue, and the save
+--       form.
+--
+--   P61. THE LIBRARY IS SET SMALLER. config.row_height 32,
+--       config.table_row_height 30, config.track_row_height 44. The
+--       status strip is one line on every width. The columns are no
+--       taller than their longest list (was: only when stacked, P55).
+--       The page does not read the system's text size setting.
+--
+--   P62. THE QUEUE USES THE WIDTH. The queue and playlist panes are not
+--       held to 60rem. From 64rem the Queue view has, to the left of
+--       the queue, the record that is playing: sleeve, disc out and
+--       turning, and in the middle of the disc a half circle that
+--       fills from left to right as the track plays. Both of the half
+--       circle's tones are the cover blurred to its colours, bright
+--       for played and dark for unplayed; nothing reads pixels.
+--
+--   P63. THE PLAYHEAD IS IN THE QUEUE. The row that is playing is lit
+--       from its left as far as elapsed / duration, with a line at the
+--       place. While MPD is crossfading (less than status.xfade seconds
+--       left, playing, shuffle off) the next row has a playhead too,
+--       at (xfade - left) / its own duration.
+--
+--   P64. THE TRACK LIST KEEPS ITS REF. A defect since P46: the table's
+--       heading row was added and removed as the list crossed
+--       config.table_width, which moved the list among its siblings,
+--       so the renderer rebuilt it and dropped its ref, and a list
+--       that had once been narrow could never become a table again.
+--       The heading is now always an element, empty when not a table.
+--
 -- IMPLEMENTATION STATUS on the youtube branch, 2026-10-31:
 --
 --   BUILT      P2, P5, P6, P7 (with the regex probe), P8, P9, P17, P18,
@@ -1475,8 +1532,8 @@ entity YoutubeForm {
 ------------------------------------------------------------
 
 config {
-    row_height: Number = 40.0           -- tag columns, folder rows
-    track_row_height: Number = 50.0     -- two-line rows today; 40 once
+    row_height: Number = 32.0           -- tag columns, folder rows
+    track_row_height: Number = 44.0     -- two-line rows today; 40 once
                                         -- P10's one-line table exists
     rail_pitch: Number = 15.0           -- the least height a rail letter gets
     clear_confirm: Duration = 3.seconds -- P25 and P27's second press
@@ -1510,10 +1567,12 @@ config {
     soft_hold: Duration = 1400.milliseconds
     kiss_damper: Duration = 2800.milliseconds         -- P52
     kiss_fade_least: Duration = 500.milliseconds
-    kiss_fade_most: Duration = 8000.milliseconds
+    kiss_fade_most: Duration = 12000.milliseconds
+    kiss_fades: List<Integer> = [500, 750, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000, 10000, 12000]  -- P58, ms
+    kiss_shapes: List<Integer> = [0, 25, 50, 75, 100]
     col_swap_distance: Number = 42.0                  -- P53, pixels
     table_width: Number = 700.0                       -- P46
-    table_row_height: Number = 40.0
+    table_row_height: Number = 30.0
     phone_breakpoint: String = "40rem"
     bar_extras_breakpoint: String = "76rem"
     cache_version: String = "v2"
@@ -2686,7 +2745,7 @@ rule SoftRises {
 
 -- P52. Replaces P45's CrossfadeStepped.
 rule KissatenTuned {
-    when: KissFadeSet(ms) or KissShapeSet(n) or ToggleAlbumMode() or VolumeLinkOpened()
+    when: KissFadeSet(ms) or KissShapeStepped() or ToggleAlbumMode() or VolumeLinkOpened()
     requires: page.role = host
     ensures:
         if page.album_mode:

@@ -81,7 +81,7 @@ libraryView st =
               , HP.title "Reset: empty the search and put every column back to All"
               , HE.onClick \_ -> ResetLibrary
               ]
-              [ iconSized "sm" "reset", HH.span [ cls "lbl" ] [ HH.text "Reset" ] ]
+              [ iconSized "sm" "reset" ]
           ]
       , modeSwitch st
       ]
@@ -123,7 +123,7 @@ modeSwitch st =
                             , HP.title (if br.lossless then "Showing lossless files only. Press to show everything." else "Show lossless files only")
                             , HE.onClick \_ -> ToggleLossless
                             ]
-                            [ iconSized "sm" "lossless", HH.span [ cls "lbl" ] [ HH.text "Lossless" ] ]
+                            [ iconSized "sm" "lossless" ]
                         ]
                       else []
                     )
@@ -133,11 +133,12 @@ modeSwitch st =
           [ HH.div [ cls "grow-space" ] []
           , if st.role == Host then
               HH.button
-                [ cls "ghost"
+                [ classes ([ "ghost", "rescan" ] <> (if st.status.updating then [ "busy" ] else []))
                 , HP.disabled st.status.updating
+                , HP.title (if st.status.updating then "Scanning the library" else "Rescan the library for new and changed files")
                 , HE.onClick \_ -> UpdateLibrary
                 ]
-                [ HH.text (if st.status.updating then "Scanning…" else "Rescan") ]
+                [ iconSized "sm" "scan" ]
             else HH.text ""
           ]
     )
@@ -260,11 +261,10 @@ tagBrowser st =
                 [ HK.div
                     [ cls "columns"
                     , HP.ref columnsRef
-                    -- --fit is the height the open column's rows come
-                    -- to. Where the columns are stacked the stylesheet
-                    -- stops the column there, so a column of three
-                    -- values is three rows tall and the track list has
-                    -- the rest.
+                    -- --fit is the height the longest column's rows come
+                    -- to, and the stylesheet stops the columns there:
+                    -- columns of three values are three rows tall and
+                    -- the track list has the rest.
                     , HP.style ("flex-grow:" <> show (br.split * 100.0) <> ";--fit:" <> show fit <> "px")
                     ]
                     (Array.concat (Array.mapWithIndex column axes))
@@ -283,7 +283,7 @@ tagBrowser st =
   br = st.browser
   axes = shownAxes br
   dragging = isJust st.resize
-  fit = 38.0 + rowHeight * toNumber (1 + length (columnOf (activeAxis br) br).values)
+  fit = 34.0 + rowHeight * toNumber (1 + Array.foldl max (length (columnOf (activeAxis br) br).values) (map (\a -> length (columnOf a br).values) axes))
   column i a =
     ( case Array.index axes (i - 1) of
         Just left ->
@@ -526,7 +526,7 @@ statusStrip st =
             [ HH.text (if picked > 0 then show picked <> " of " <> show total <> " selected" else show total <> " songs") ]
         , HH.div [ cls "grow-space" ] []
         ]
-          <> (if st.albumMode then [ HH.span [ cls "savedchip albumchip", HP.title "Kissaten mode is on (the disc in the bar below): adds go in as whole albums, each track once, its best copy, in playing order" ] [ iconSized "sm" "album", HH.text "kissaten mode" ] ] else [])
+          <> (if st.albumMode then [ HH.span [ cls "savedchip albumchip", HP.title "Kissaten mode is on (the disc in the bar below): adds go in as whole albums, each track once, its best copy, in playing order" ] [ iconSized "sm" "album" ] ] else [])
           <> destSelect
           <> bulk
       )
@@ -544,8 +544,7 @@ statusStrip st =
     if st.role /= Host then []
     else
       [ HH.label [ classes ([ "dest" ] <> (if toQueue then [] else [ "pl" ])) ]
-          [ HH.span_ [ HH.text "Add to" ]
-          , HH.select [ HE.onValueChange SetDest ]
+          [ HH.select [ HP.title "Where adds go", HE.onValueChange SetDest ]
               ( [ HH.option [ HP.value "", HP.selected toQueue ] [ HH.text "Queue" ] ]
                   <> map (\n -> HH.option [ HP.value n, HP.selected (st.dest == ToPlaylist n) ] [ HH.text ("Playlist: " <> n) ]) names
               )
@@ -568,17 +567,17 @@ statusStrip st =
   picked = pickedCount t
   bulk
     | picked > 0 =
-        [ HH.button [ cls "ghost", HP.title "Clear the selection", HE.onClick \_ -> ClearTracks ] [ HH.text "Clear" ]
-        , HH.button [ HP.disabled st.albumBusy, HE.onClick \_ -> AddFilter ] [ HH.text ("Add " <> show picked) ]
+        [ HH.button [ cls "ghost", HP.title "Clear the selection", HE.onClick \_ -> ClearTracks ] [ iconSized "sm" "x" ]
+        , HH.button [ cls "glyph", HP.disabled st.albumBusy, HP.title ("Add the " <> show picked <> " selected"), HE.onClick \_ -> AddFilter ] [ iconSized "sm" "plus" ]
         ]
-          <> play ("Play " <> show picked)
+          <> play ("Replace the queue with the " <> show picked <> " selected and play")
     | total == 0 || not (isJust (trackFilter br)) = []
     | otherwise =
-        [ HH.button [ HP.disabled st.albumBusy, HE.onClick \_ -> AddFilter ] [ HH.text "Add these" ] ]
-          <> play "Play these"
+        [ HH.button [ cls "glyph", HP.disabled st.albumBusy, HP.title "Add all of these", HE.onClick \_ -> AddFilter ] [ iconSized "sm" "plus" ] ]
+          <> play "Replace the queue with these and play"
   play label =
     if st.role == Host && toQueue then
-      [ HH.button [ cls "primary", HP.disabled st.albumBusy, HP.title "Replace the queue with these and play", HE.onClick \_ -> PlayFilter ] [ HH.text label ] ]
+      [ HH.button [ cls "primary glyph", HP.disabled st.albumBusy, HP.title label, HE.onClick \_ -> PlayFilter ] [ iconSized "sm" "play" ] ]
     else []
 
 -- | The tracks the columns and the search narrow to. With nothing chosen
@@ -596,7 +595,13 @@ statusStrip st =
 -- | is not a thing that plays until it is loaded.
 trackList :: forall m. State -> Array (H.ComponentHTML Action () m)
 trackList st =
-  (if br.wide then [ trackHead ] else [])
+  -- The headings are always an element here, empty and not drawn when
+  -- the list is not a table. If they came and went, the list after
+  -- them would change position among its siblings, the renderer would
+  -- build a new list and drop the old one, and dropping the old one
+  -- takes the list's ref with it: nothing could measure the list again
+  -- and it would stay in whichever layout it had.
+  [ if br.wide then trackHead else HH.div [ cls "trackcols off" ] [] ]
     <>
       [ HH.ul
           [ classes ([ "list", "tracks" ] <> (if br.wide then [ "table" ] else []))

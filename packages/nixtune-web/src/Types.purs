@@ -49,7 +49,7 @@ derive instance eqDest :: Eq Dest
 
 -- | Which of the bar's two folding groups a narrow screen shows: the
 -- | level, or the playback switches. A wide screen shows both.
-data BarTab = TabVolume | TabModes
+data BarTab = TabVolume | TabModes | TabKiss
 
 derive instance eqBarTab :: Eq BarTab
 
@@ -599,7 +599,7 @@ data Action
   | Transport String
   -- The crossfade length, stepped round its choices.
   | SetKissFade String
-  | SetKissShape String
+  | CycleKissShape
   | CommitKiss
   | GrabCol Axis Event
   | DragCol Event
@@ -739,13 +739,24 @@ kissDamperMs :: Int
 kissDamperMs = 2800
 
 kissDefault :: Kiss
-kissDefault = { fade: 2500, shape: 35 }
+kissDefault = { fade: 2500, shape: 50 }
 
 kissFadeLeast :: Int
 kissFadeLeast = 500
 
 kissFadeMost :: Int
-kissFadeMost = 8000
+kissFadeMost = 12000
+
+-- | The fade knob's stops, in milliseconds. The knob clicks from one to
+-- | the next and rests nowhere between. They are closer together at
+-- | the short end, where a quarter of a second is heard, and further
+-- | apart at the long end, where it is not.
+kissFades :: Array Int
+kissFades = [ 500, 750, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000, 10000, 12000 ]
+
+-- | The shapes the shape key steps through, straight to longest ease.
+kissShapes :: Array Int
+kissShapes = [ 0, 25, 50, 75, 100 ]
 
 kissKey :: String
 kissKey = "nixtune.kissaten"

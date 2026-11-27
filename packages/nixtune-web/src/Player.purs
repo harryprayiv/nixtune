@@ -16,13 +16,13 @@
 -- |   transport  previous, play or pause, next. Always drawn. Previous
 -- |              and next skip on a press and scrub while held.
 -- |   switches   shuffle, repeat, single, consume and Kissaten mode.
--- |   drawer     Kissaten mode's two knobs, above the rest, only while
+-- |   fades      Kissaten mode's fade knob and shape key, only while
 -- |              the mode is on.
 -- |   level      mute and the slider; the typed field and the steppers
 -- |              join them where there is room.
 -- |
--- | A wide screen shows all five. A narrow one shows the first three and
--- | ONE of the last two, chosen by the two small tabs beside the
+-- | A wide screen shows them all. A narrow one shows the first three and
+-- | ONE of the others, chosen by the small tabs beside the
 -- | transport, because five switches and a slider do not fit across a
 -- | phone at a size a thumb can hit. index.html does the arranging; this
 -- | module draws every group every time and marks which tab is up.
@@ -77,9 +77,7 @@ import Types
   , Role(..)
   , State
   , isStream
-  , kissDamperMs
-  , kissFadeLeast
-  , kissFadeMost
+  , kissFades
   , maxVolumeOf
   , shownVolume
   , soundingVolume
@@ -92,72 +90,88 @@ import Web.UIEvent.KeyboardEvent as KE
 
 playerBar :: forall m. State -> H.ComponentHTML Action () m
 playerBar st =
-  HH.div [ classes [ "playerbar", if st.barTab == TabModes then "tab-modes" else "tab-volume" ] ]
-    [ if st.albumMode then drawer st else HH.text ""
-    , nowBlock st
+  HH.div [ classes ([ "playerbar", tabClass ] <> (if st.albumMode then [ "kissaten" ] else [])) ]
+    [ nowBlock st
     , seekRow st
     , tabs st
     , transport st
-    , HH.div [ cls "pb-aux" ] [ switches st, level st ]
-    ]
-
--- | Kissaten mode's drawer, open above the bar while the mode is on. Two
--- | knobs and a picture. FADE is how long the level takes to go down
--- | before a change of what is playing and to come back after it, and
--- | the overlap MPD gives two tracks at the natural end of one. SHAPE
--- | is the curve the level follows through a fade, from a straight line
--- | to a long soft start and finish; the picture beside it is that
--- | curve, level against time, redrawn as the knob turns.
--- |
--- | A knob is a range input with a dial drawn under it, so a drag, a
--- | tap and the arrow keys all work with no geometry arithmetic.
-drawer :: forall m. State -> H.ComponentHTML Action () m
-drawer st =
-  HH.div [ cls "drawer" ]
-    [ HH.span [ cls "drawer-name" ] [ HH.text "Kissaten" ]
-    , knob "Fade" (toNumber kissFadeLeast) (toNumber kissFadeMost) 100.0 (toNumber st.kiss.fade) (seconds st.kiss.fade) SetKissFade
-    , knob "Shape" 0.0 100.0 1.0 (toNumber st.kiss.shape) shapeWord SetKissShape
-    , HH.div [ cls "curve", HP.title "The level through a fade, against time" ]
-        [ HH.div [ cls "trace", HP.style ("clip-path:polygon(" <> outline <> ")") ] [] ]
-    , HH.span [ cls "drawer-note" ]
-        [ HH.text ("The level follows the fader over about " <> seconds kissDamperMs <> ". A change of track fades out and in.") ]
+    , HH.div [ cls "pb-aux" ]
+        ([ switches st ] <> (if st.albumMode then [ fades st ] else []) <> [ level st ])
     ]
   where
-  seconds ms = show (ms / 1000) <> "." <> show ((ms `mod` 1000) / 100) <> " s"
-  shapeWord
-    | st.kiss.shape < 12 = "straight"
-    | st.kiss.shape < 60 = "eased"
-    | otherwise = "long ease"
-  -- The helper's curve (volume-helper.sh): x^a / (x^a + (1-x)^a), with
-  -- a running from 1 to 4 as the shape runs from 0 to 100.
-  a = 1.0 + toNumber st.kiss.shape * 0.03
-  curve x
-    | x <= 0.0 = 0.0
-    | x >= 1.0 = 1.0
-    | otherwise = Number.pow x a / (Number.pow x a + Number.pow (1.0 - x) a)
-  point i =
+  tabClass = case st.barTab of
+    TabModes -> "tab-modes"
+    TabKiss | st.albumMode -> "tab-kiss"
+    _ -> "tab-volume"
+
+-- | The curve a fade follows, as the helper computes it
+-- | (volume-helper.sh): x^a / (x^a + (1-x)^a), with a running from 1 to
+-- | 4 as the shape runs from 0 to 100. The bar draws it twice: in the
+-- | shape key, and as the outline of the light behind the fader.
+fadeCurve :: Int -> Number -> Number
+fadeCurve shape x
+  | x <= 0.0 = 0.0
+  | x >= 1.0 = 1.0
+  | otherwise = Number.pow x a / (Number.pow x a + Number.pow (1.0 - x) a)
+      where
+      a = 1.0 + toNumber shape * 0.03
+
+-- | Twenty-five points along the curve, 0 to 1 each way.
+curvePoints :: Int -> Array { x :: Number, y :: Number }
+curvePoints shape = map (\i -> let x = toNumber i / 24.0 in { x, y: fadeCurve shape x }) (Array.range 0 24)
+
+-- | Kissaten mode's two controls, in the bar beside the switches while
+-- | the mode is on. Nothing here is lettered; each control is its glyph.
+-- |
+-- | THE FADE KNOB is how long the level takes to go down before a change
+-- | of what is playing and to come back after it, and the overlap MPD
+-- | gives two tracks at the natural end of one. It has stops and rests
+-- | nowhere between them (Types.kissFades): close together at the short
+-- | end and further apart toward the long end. It is a range input over
+-- | the stops with a dial drawn under it, so a drag, a tap and the arrow
+-- | keys all move it one stop at a time. The seconds are shown in the
+-- | glass beside it.
+-- |
+-- | THE SHAPE KEY is the curve itself, drawn level against time. A press
+-- | steps to the next shape and the drawing changes with it, and so does
+-- | the outline of the light behind the fader.
+fades :: forall m. State -> H.ComponentHTML Action () m
+fades st =
+  HH.div [ cls "pb-kiss" ]
+    [ HH.label [ cls "knob", HP.title ("Fade time: " <> seconds <> " seconds. Drag, or use the arrow keys.") ]
+        [ HH.span [ cls "dial", HP.style ("--turn:" <> show turn <> "deg") ]
+            [ HH.span [ cls "tick" ] [], iconSized "sm" "blend" ]
+        , HH.input
+            [ HP.type_ HP.InputRange
+            , HP.min 0.0
+            , HP.max (toNumber last)
+            , HP.step (HP.Step 1.0)
+            , HP.value (show stop)
+            , HE.onValueInput SetKissFade
+            , HE.onValueChange \_ -> CommitKiss
+            ]
+        ]
+    , HH.span [ cls "reading" ] [ HH.text seconds ]
+    , HH.button
+        [ cls "curve"
+        , HP.title "The shape of a fade, level against time. Press for the next shape."
+        , HE.onClick \_ -> CycleKissShape
+        ]
+        [ HH.span [ cls "trace", HP.style ("clip-path:polygon(" <> outline <> ")") ] [] ]
+    ]
+  where
+  last = Array.length kissFades - 1
+  -- The stop the stored time is on, or the nearest below it.
+  stop = max 0 (Array.length (Array.filter (_ <= st.kiss.fade) kissFades) - 1)
+  turn = -135.0 + 270.0 * toNumber stop / toNumber (max 1 last)
+  seconds =
     let
-      x = toNumber i / 24.0
+      whole = st.kiss.fade / 1000
+      part = (st.kiss.fade `mod` 1000) / 10
     in
-      show (x * 100.0) <> "% " <> show ((1.0 - curve x) * 100.0) <> "%"
-  outline = joinWith "," ([ "0% 100%" ] <> map point (Array.range 0 24) <> [ "100% 100%" ])
-  knob label lo hi step value reading act =
-    HH.label [ cls "knob" ]
-      [ HH.span [ cls "dial", HP.style ("--turn:" <> show (-135.0 + 270.0 * (value - lo) / (hi - lo)) <> "deg") ]
-          [ HH.span [ cls "tick" ] [] ]
-      , HH.input
-          [ HP.type_ HP.InputRange
-          , HP.min lo
-          , HP.max hi
-          , HP.step (HP.Step step)
-          , HP.value (show (Int.round value))
-          , HP.title label
-          , HE.onValueInput act
-          , HE.onValueChange \_ -> CommitKiss
-          ]
-      , HH.span [ cls "legend" ] [ HH.text label ]
-      , HH.span [ cls "reading" ] [ HH.text reading ]
-      ]
+      show whole <> (if part == 0 then "" else "." <> (if part `mod` 10 == 0 then show (part / 10) else show part))
+  point p = show (p.x * 100.0) <> "% " <> show ((1.0 - p.y) * 100.0) <> "%"
+  outline = joinWith "," ([ "0% 100%" ] <> map point (curvePoints st.kiss.shape) <> [ "100% 100%" ])
 
 -- | What is playing: the sleeve and its record, a plain black sleeve
 -- | when the library has no cover, so the text beside it never shifts;
@@ -215,13 +229,16 @@ qualityBadges st = case st.current of
 tabs :: forall m. State -> H.ComponentHTML Action () m
 tabs st =
   HH.div [ cls "pb-tabs" ]
-    [ tab TabVolume "level" "Show the level"
-    , tab TabModes "sliders" "Show shuffle, repeat, single, consume and Kissaten mode"
-    ]
+    ( [ tab TabVolume "level" "Show the level"
+      , tab TabModes "sliders" "Show shuffle, repeat, single, consume and Kissaten mode"
+      ]
+        <> (if st.albumMode then [ tab TabKiss "blend" "Show the fade time and the fade's shape" ] else [])
+    )
   where
+  shownTab = if st.barTab == TabKiss && not st.albumMode then TabVolume else st.barTab
   tab t glyph title =
     HH.button
-      [ classes ([ "pb-tab" ] <> (if st.barTab == t then [ "on" ] else []))
+      [ classes ([ "pb-tab" ] <> (if shownTab == t then [ "on" ] else []))
       , HP.title title
       , HE.onClick \_ -> SetBarTab t
       ]
@@ -372,7 +389,8 @@ level st = case shownVolume st of
         -- --pct is set on the slot so the wedge drawn behind the input
         -- and the input itself read the same figure.
         , HH.div [ cls "slot", HP.style ("--pct:" <> show pct <> "%") ]
-            [ HH.div [ cls "wedge" ] []
+            [ HH.div [ cls "wedge", HP.style ("clip-path:polygon(" <> wedge <> ")") ] []
+            , HH.div [ cls "ruler" ] (Array.mapMaybe mark decibels)
             , HH.input
                 [ HP.type_ HP.InputRange
                 , HP.min (toNumber volumeFloor)
@@ -417,3 +435,25 @@ level st = case shownVolume st of
   where
   top = maxVolumeOf st
   span = top - volumeFloor
+  -- The light behind the fader. Its slot runs through the middle of
+  -- it, and it widens to either side of the slot along the fade's
+  -- curve: the shape chosen in Kissaten mode, a straight taper
+  -- otherwise. A tenth of the height is kept at the quiet end so the
+  -- light has somewhere to start.
+  shape = if st.albumMode then st.kiss.shape else 0
+  half p = 5.0 + 45.0 * p.y
+  upper p = show (p.x * 100.0) <> "% " <> show (50.0 - half p) <> "%"
+  lower p = show (p.x * 100.0) <> "% " <> show (50.0 + half p) <> "%"
+  wedge = joinWith "," (map upper (curvePoints shape) <> map lower (Array.reverse (curvePoints shape)))
+  -- The ruler under the fader: a line at each of these levels below
+  -- full, in decibels. MPD's scale is 10^(dB/60), so even steps of
+  -- loudness crowd toward the loud end, which is what the lines show.
+  -- No figures: the spacing is the information.
+  decibels = [ 0, 3, 6, 9, 12, 15, 18, 24, 30, 36, 42, 48, 60 ]
+  mark db =
+    let
+      level' = 100.0 * Number.pow 10.0 (negate (toNumber db) / 60.0)
+      at = (level' - toNumber volumeFloor) / toNumber (max 1 span) * 100.0
+    in
+      if at < 0.0 || at > 100.0 then Nothing
+      else Just (HH.span [ classes ([ "mark" ] <> (if db `mod` 6 == 0 then [ "major" ] else [])), HP.style ("left:" <> show at <> "%") ] [])
