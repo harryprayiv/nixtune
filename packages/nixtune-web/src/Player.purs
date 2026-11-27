@@ -16,8 +16,8 @@
 -- |   transport  previous, play or pause, next. Always drawn. Previous
 -- |              and next skip on a press and scrub while held.
 -- |   switches   shuffle, repeat, single, consume and Kissaten mode.
--- |   fades      Kissaten mode's fade knob and shape key, only while
--- |              the mode is on.
+-- |   fades      Kissaten mode's fade knob, curve key and curve window,
+-- |              only while the mode is on.
 -- |   level      mute and the slider; the typed field and the steppers
 -- |              join them where there is room.
 -- |
@@ -64,7 +64,7 @@ import Data.Int (toNumber)
 import Data.Int as Int
 import Data.Number as Number
 import Data.String (joinWith)
-import Data.Maybe (Maybe(..), fromMaybe, maybe)
+import Data.Maybe (Maybe(..), fromMaybe, isJust, maybe)
 import Halogen as H
 import Halogen.HTML as HH
 import Halogen.HTML.Events as HE
@@ -77,7 +77,10 @@ import Types
   , Role(..)
   , State
   , isStream
+  , Kiss
   , kissFades
+  , kissOrders
+  , kissStop
   , maxVolumeOf
   , shownVolume
   , soundingVolume
@@ -105,23 +108,31 @@ playerBar st =
     _ -> "tab-volume"
 
 -- | The curve a fade follows, as the helper computes it
--- | (volume-helper.sh): x^a / (x^a + (1-x)^a), with a running from 1 to
--- | 4 as the shape runs from 0 to 100. The bar draws it twice: in the
--- | shape key, and as the outline of the light behind the fader.
-fadeCurve :: Int -> Number -> Number
-fadeCurve shape x
-  | x <= 0.0 = 0.0
-  | x >= 1.0 = 1.0
-  | otherwise = Number.pow x a / (Number.pow x a + Number.pow (1.0 - x) a)
-      where
-      a = 1.0 + toNumber shape * 0.03
+-- | (volume-helper.sh, which says where the curves come from): order n
+-- | and a pivot p. Before the pivot it is p*(x/p)^n and after it
+-- | 1 - (1-p)*((1-x)/(1-p))^n, so p = 1 eases in, p = 0 eases out, and
+-- | a half is the in-out curve. The bar draws it twice: in the curve's
+-- | window, and as the outline of the light behind the fader.
+fadeCurve :: Kiss -> Number -> Number
+fadeCurve k x =
+  let
+    n = toNumber k.order
+    p = toNumber k.pivot / 100.0
+  in
+    if x <= 0.0 then 0.0
+    else if x >= 1.0 then 1.0
+    else if p <= 0.0 then 1.0 - Number.pow (1.0 - x) n
+    else if p >= 1.0 then Number.pow x n
+    else if x < p then p * Number.pow (x / p) n
+    else 1.0 - (1.0 - p) * Number.pow ((1.0 - x) / (1.0 - p)) n
 
--- | Twenty-five points along the curve, 0 to 1 each way.
-curvePoints :: Int -> Array { x :: Number, y :: Number }
-curvePoints shape = map (\i -> let x = toNumber i / 24.0 in { x, y: fadeCurve shape x }) (Array.range 0 24)
+-- | Forty-nine points along the curve, 0 to 1 each way.
+curvePoints :: Kiss -> Array { x :: Number, y :: Number }
+curvePoints k = map (\i -> let x = toNumber i / 48.0 in { x, y: fadeCurve k x }) (Array.range 0 48)
 
--- | Kissaten mode's two controls, in the bar beside the switches while
--- | the mode is on. Nothing here is lettered; each control is its glyph.
+-- | Kissaten mode's controls, in the bar beside the switches while the
+-- | mode is on: a knob with a key in its middle, a small display, and
+-- | the curve's window.
 -- |
 -- | THE FADE KNOB is how long the level takes to go down before a change
 -- | of what is playing and to come back after it, and the overlap MPD
@@ -129,41 +140,57 @@ curvePoints shape = map (\i -> let x = toNumber i / 24.0 in { x, y: fadeCurve sh
 -- | nowhere between them (Types.kissFades): close together at the short
 -- | end and further apart toward the long end. It is a range input over
 -- | the stops with a dial drawn under it, so a drag, a tap and the arrow
--- | keys all move it one stop at a time. The seconds are shown in the
--- | glass beside it.
+-- | keys all move it one stop at a time. The seconds are in the glass
+-- | beside it.
 -- |
--- | THE SHAPE KEY is the curve itself, drawn level against time. A press
--- | steps to the next shape and the drawing changes with it, and so does
--- | the outline of the light behind the fader.
+-- | THE KEY IN ITS MIDDLE steps to the next curve: linear, quad, cubic,
+-- | quart, quint, and round again. The curve's name is printed small at
+-- | the top of the window.
+-- |
+-- | THE WINDOW shows the curve, level against time, and is where it is
+-- | tuned. A drag sideways changes the time and the knob turns with it;
+-- | a drag up or down moves the pivot, the point where the curve stops
+-- | easing in and starts easing out, so the steep part of the fade can
+-- | be put early, late or anywhere between. The light behind the fader
+-- | has the same outline and changes with it.
 fades :: forall m. State -> H.ComponentHTML Action () m
 fades st =
   HH.div [ cls "pb-kiss" ]
-    [ HH.label [ cls "knob", HP.title ("Fade time: " <> seconds <> " seconds. Drag, or use the arrow keys.") ]
-        [ HH.span [ cls "dial", HP.style ("--turn:" <> show turn <> "deg") ]
-            [ HH.span [ cls "tick" ] [], iconSized "sm" "blend" ]
+    [ HH.div [ cls "knob" ]
+        [ HH.span [ cls "dial", HP.style ("--turn:" <> show turn <> "deg") ] [ HH.span [ cls "tick" ] [] ]
         , HH.input
             [ HP.type_ HP.InputRange
             , HP.min 0.0
             , HP.max (toNumber last)
             , HP.step (HP.Step 1.0)
             , HP.value (show stop)
+            , HP.title ("Fade time: " <> seconds <> " seconds. Drag, or use the arrow keys.")
             , HE.onValueInput SetKissFade
             , HE.onValueChange \_ -> CommitKiss
             ]
+        , HH.button
+            [ cls "hub"
+            , HP.title ("The fade's curve: " <> name <> ". Press for the next.")
+            , HE.onClick \_ -> CycleKissOrder
+            ]
+            [ iconSized "sm" "blend" ]
         ]
     , HH.span [ cls "reading" ] [ HH.text seconds ]
-    , HH.button
-        [ cls "curve"
-        , HP.title "The shape of a fade, level against time. Press for the next shape."
-        , HE.onClick \_ -> CycleKissShape
+    , HH.div
+        [ classes ([ "curve" ] <> (if isJust st.curveDrag then [ "held" ] else []))
+        , HP.title "The fade, level against time. Drag sideways for its time, up or down to move where it is steepest."
+        , HE.handler (EventType "pointerdown") GrabCurve
         ]
-        [ HH.span [ cls "trace", HP.style ("clip-path:polygon(" <> outline <> ")") ] [] ]
+        [ HH.span [ cls "trace", HP.style ("clip-path:polygon(" <> outline <> ")") ] []
+        , HH.span [ cls "pivot", HP.style ("--p:" <> show (toNumber st.kiss.pivot / 100.0)) ] []
+        , HH.span [ cls "name" ] [ HH.text name ]
+        ]
     ]
   where
   last = Array.length kissFades - 1
-  -- The stop the stored time is on, or the nearest below it.
-  stop = max 0 (Array.length (Array.filter (_ <= st.kiss.fade) kissFades) - 1)
+  stop = kissStop st.kiss.fade
   turn = -135.0 + 270.0 * toNumber stop / toNumber (max 1 last)
+  name = fromMaybe "" (Array.index kissOrders (st.kiss.order - 1))
   seconds =
     let
       whole = st.kiss.fade / 1000
@@ -171,7 +198,7 @@ fades st =
     in
       show whole <> (if part == 0 then "" else "." <> (if part `mod` 10 == 0 then show (part / 10) else show part))
   point p = show (p.x * 100.0) <> "% " <> show ((1.0 - p.y) * 100.0) <> "%"
-  outline = joinWith "," ([ "0% 100%" ] <> map point (curvePoints st.kiss.shape) <> [ "100% 100%" ])
+  outline = joinWith "," ([ "0% 100%" ] <> map point (curvePoints st.kiss) <> [ "100% 100%" ])
 
 -- | What is playing: the sleeve and its record, a plain black sleeve
 -- | when the library has no cover, so the text beside it never shifts;
@@ -440,7 +467,7 @@ level st = case shownVolume st of
   -- curve: the shape chosen in Kissaten mode, a straight taper
   -- otherwise. A tenth of the height is kept at the quiet end so the
   -- light has somewhere to start.
-  shape = if st.albumMode then st.kiss.shape else 0
+  shape = if st.albumMode then st.kiss else { fade: 0, order: 1, pivot: 50 }
   half p = 5.0 + 45.0 * p.y
   upper p = show (p.x * 100.0) <> "% " <> show (50.0 - half p) <> "%"
   lower p = show (p.x * 100.0) <> "% " <> show (50.0 + half p) <> "%"

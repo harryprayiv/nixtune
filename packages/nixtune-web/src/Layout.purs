@@ -105,11 +105,13 @@ loadAlbumMode = do
     Storage.getItem albumModeKey s
   pure (join got == Just "1")
 
--- | Kissaten mode's fade time and shape, as two numbers.
+-- | Kissaten mode's fade time, curve order and pivot, as three numbers.
+-- | Anything else in the store, an older page's two numbers included,
+-- | is ignored and the defaults stand.
 saveKiss :: Kiss -> Effect Unit
 saveKiss k = void $ attempt do
   s <- window >>= localStorage
-  Storage.setItem kissKey (show k.fade <> " " <> show k.shape) s
+  Storage.setItem kissKey (show k.fade <> " " <> show k.order <> " " <> show k.pivot) s
 
 loadKiss :: Effect Kiss
 loadKiss = do
@@ -117,6 +119,6 @@ loadKiss = do
     s <- window >>= localStorage
     Storage.getItem kissKey s
   pure case map (Array.mapMaybe Int.fromString <<< split (Pattern " ")) (join got) of
-    Just [ fade, shape ] -> { fade: clamp kissFadeLeast kissFadeMost fade, shape: clamp 0 100 shape }
+    Just [ fade, order, pivot ] -> { fade: clamp kissFadeLeast kissFadeMost fade, order: clamp 1 5 order, pivot: clamp 0 100 pivot }
     _ -> kissDefault
 

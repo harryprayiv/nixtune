@@ -60,6 +60,7 @@ import Data.Array as Array
 import Data.Either (Either(..))
 import Data.Foldable (for_)
 import Data.Int (fromString, toNumber)
+import Data.Int as Int
 import Data.Maybe (Maybe(..), fromMaybe, isJust, isNothing, maybe)
 import Data.Number as Number
 import Data.String (joinWith, trim)
@@ -102,8 +103,10 @@ import Types
   , clearConfirmMs
   , colSwapPx
   , kissDamperMs
+  , curveStopPx
   , kissFades
-  , kissShapes
+  , kissOrders
+  , kissStop
   , columnsRef
   , holdDelayMs
   , holdEveryMs
@@ -306,12 +309,53 @@ handle = case _ of
   SetKissFade raw -> for_ (fromString raw >>= Array.index kissFades) \v -> do
     H.modify_ \s -> s { kiss = s.kiss { fade = v } }
     sendTune
-  -- The shape key steps to the next shape, and round to the first.
-  CycleKissShape -> do
+  -- The key in the middle of the knob steps to the next curve, and
+  -- round to the first.
+  CycleKissOrder -> do
     st <- H.modify \s -> s
-      { kiss = s.kiss { shape = fromMaybe 0 (orHead (Array.find (_ > s.kiss.shape) kissShapes)) } }
+      { kiss = s.kiss { order = if s.kiss.order >= Array.length kissOrders then 1 else s.kiss.order + 1 } }
     liftEffect (Layout.saveKiss st.kiss)
     sendTune
+  -- A drag in the curve's window tunes the fade: sideways is its time,
+  -- one stop of the knob at a time, and up or down is the pivot. Both
+  -- are reckoned from where the drag started, so the curve is always
+  -- as far from its start as the pointer is from its own.
+  GrabCurve ev -> do
+    st <- H.get
+    for_ (MouseEvent.fromEvent ev) \me -> when (isNothing st.curveDrag) do
+      liftEffect (preventDefault ev)
+      doc <- liftEffect (window >>= document)
+      let
+        target = HTMLDocument.toEventTarget doc
+      move <- H.subscribe (HQE.eventListener (EventType "pointermove") target (Just <<< DragCurve))
+      up <- H.subscribe (HQE.eventListener (EventType "pointerup") target (const (Just DropCurve)))
+      off <- H.subscribe (HQE.eventListener (EventType "pointercancel") target (const (Just DropCurve)))
+      H.modify_ _
+        { curveDrag = Just
+            { x: toNumber (MouseEvent.clientX me)
+            , y: toNumber (MouseEvent.clientY me)
+            , stop: kissStop st.kiss.fade
+            , pivot: st.kiss.pivot
+            , subs: [ move, up, off ]
+            }
+        }
+  DragCurve ev -> do
+    st <- H.get
+    for_ st.curveDrag \d -> for_ (MouseEvent.fromEvent ev) \me -> do
+      let
+        stop = clamp 0 (Array.length kissFades - 1) (d.stop + Int.round ((toNumber (MouseEvent.clientX me) - d.x) / curveStopPx))
+        pivot = clamp 0 100 (d.pivot + Int.round (toNumber (MouseEvent.clientY me) - d.y))
+        fade = fromMaybe st.kiss.fade (Array.index kissFades stop)
+      when (fade /= st.kiss.fade || pivot /= st.kiss.pivot) do
+        H.modify_ \s -> s { kiss = s.kiss { fade = fade, pivot = pivot } }
+        sendTune
+  DropCurve -> do
+    st <- H.get
+    for_ st.curveDrag \d -> do
+      for_ d.subs H.unsubscribe
+      H.modify_ _ { curveDrag = Nothing }
+      liftEffect (Layout.saveKiss st.kiss)
+      sendCrossfade
   CommitKiss -> do
     st <- H.get
     liftEffect (Layout.saveKiss st.kiss)
@@ -743,7 +787,7 @@ sendTune :: forall o m. MonadAff m => M o m Unit
 sendTune = do
   st <- H.get
   for_ st.volLink \k -> when k.ready $ liftEffect $ WS.sendString k.socket
-    ( if st.albumMode then "tune " <> show kissDamperMs <> " " <> show st.kiss.fade <> " " <> show st.kiss.shape
+    ( if st.albumMode then "tune " <> show kissDamperMs <> " " <> show st.kiss.fade <> " " <> show st.kiss.order <> " " <> show st.kiss.pivot
       else "tune"
     )
 
@@ -753,11 +797,6 @@ sendCrossfade :: forall o m. MonadAff m => M o m Unit
 sendCrossfade = do
   st <- H.get
   when st.albumMode $ send Cmd RFire ("crossfade " <> show (max 1 ((st.kiss.fade + 500) / 1000)))
-
-orHead :: Maybe Int -> Maybe Int
-orHead = case _ of
-  Just v -> Just v
-  Nothing -> Array.head kissShapes
 
 saveLayout :: forall o m. MonadAff m => M o m Unit
 saveLayout = H.gets _.browser >>= (liftEffect <<< Layout.save)

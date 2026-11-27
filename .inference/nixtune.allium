@@ -742,6 +742,18 @@
 --      nixtune-page.allium P52 says when the page sends it. Tested
 --      against the mock card only.
 --
+--  44. THE FADE'S CURVE IS A POLYNOMIAL WITH A PIVOT. Replaces 43 b's
+--      curve and changes `tune` to four numbers: DAMPER_MS FADE_MS
+--      ORDER PIVOT. ORDER is 1 to 5 (linear, quadratic, cubic, quartic,
+--      quintic, after Arduino-Easing). PIVOT is 0 to 100, the point p
+--      along the fade where easing in turns into easing out: for x
+--      before p the curve is p*(x/p)^n, after it 1 - (1-p)*((1-x)/
+--      (1-p))^n; p = 1 is ease in, p = 0 ease out. Applied to the level
+--      in decibels. Without `tune`: order 3, pivot 50. Every curve here
+--      only rises: the library has no overshooting curves, and none
+--      would be taken, because a level that passes its target and
+--      comes back is a jump in loudness. Tested against the mock card.
+--
 -- Earlier decisions still in force: AirPlay on, UPnP off until upmpdcli
 -- builds, hardware facts from the datasheet and the kernel source. "SD
 -- card on oracle's boot path" holds for the fleet's row until it moves to

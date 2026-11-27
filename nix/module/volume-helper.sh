@@ -42,10 +42,10 @@
 #   moving   exists while there is somewhere to go; a path unit starts
 #            the follower when it appears
 #   level    where the level is now, written by the follower
-#   tune     three numbers the page may set while it runs, on one line:
-#            the damper's time, the fade's time (both milliseconds) and
-#            the fade's shape (0 to 100). Absent, the settings above
-#            and the defaults below are used.
+#   tune     four numbers the page may set while it runs, on one line:
+#            the damper's time and the fade's time (both milliseconds),
+#            the fade curve's order (1 to 5) and its pivot (0 to 100).
+#            Absent, the settings above and the defaults below are used.
 #
 # The follower moves the level like a weight on a spring with a damper
 # that exactly stops it ringing. Its speed builds from nothing and falls
@@ -57,10 +57,16 @@
 # time: the level covers 95% of a move in that long.
 #
 # The eases around a change of what is playing are fades of a set
-# length along a set curve. The curve is x^a / (x^a + (1-x)^a), where a
-# runs from 1 (a straight line in decibels, which is an even fade to
-# the ear) to 4 (a long soft start and a long soft end with the change
-# in the middle), chosen by the shape, 0 to 100.
+# length along a set curve. The curves are the polynomial easings of
+# Luis Llamas's Arduino-Easing: an order, 1 linear, 2 quadratic, 3
+# cubic, 4 quartic, 5 quintic, where a higher order starts and ends
+# more gently and is steeper between. That library offers each order
+# three ways, in, out and in-out. Here the three are one curve with a
+# pivot, the point along the fade where easing in turns into easing
+# out: 100 is ease in, 50 is in-out, 0 is ease out, and everything
+# between is there too. Before the pivot p the curve is p*(x/p)^n, and
+# after it 1 - (1-p)*((1-x)/(1-p))^n. It is applied to the level in
+# decibels, so order 1 is an even fade to the ear.
 #
 # Going quiet does not travel to silence step by step. The level goes
 # down 48 dB from where it was, which is inaudible against what was
@@ -78,7 +84,8 @@ cd "$state_dir"
 # the level covers 95% of a move in about 4.7 divided by that many
 # seconds. Speed limits are in hundredths of a decibel a second.
 user_w=35
-shape_default=35
+order_default=3
+pivot_default=50
 up_cdb=2400
 down_cdb=6000
 span_cdb=4800
@@ -251,7 +258,7 @@ follow() {
   local span floor up down
   local u pos vel=0 last tgt gate seen=open mode=user quiet=0
   local now before dt goal g w d acc rest=0
-  local tune tuned="?" damp_ms fade_out fade_in shape w_user=$user_w
+  local tune tuned="?" damp_ms fade_out fade_in order pivot w_user=$user_w
   local t0=0 from=0 dur=1 x i f
   local -a curve=()
 
@@ -291,32 +298,39 @@ follow() {
       tuned=$tune
       # shellcheck disable=SC2086
       set -- $tune
-      case "${1:-}${2:-}${3:-}" in
+      case "${1:-}${2:-}${3:-}${4:-}" in
         "" | *[!0-9]*) set -- ;;
       esac
-      if [ "$#" -eq 3 ]; then
+      if [ "$#" -eq 4 ]; then
         damp_ms=$1
         fade_out=$2
         fade_in=$2
-        shape=$3
+        order=$3
+        pivot=$4
       else
         damp_ms=$((47400 / user_w))
         fade_out=$out_ms
         fade_in=$in_ms
-        shape=$shape_default
+        order=$order_default
+        pivot=$pivot_default
       fi
       if [ "$damp_ms" -lt 200 ]; then damp_ms=200; fi
       if [ "$fade_out" -lt 60 ]; then fade_out=60; fi
       if [ "$fade_in" -lt 60 ]; then fade_in=60; fi
-      if [ "$shape" -gt 100 ]; then shape=100; fi
+      if [ "$order" -lt 1 ]; then order=1; fi
+      if [ "$order" -gt 5 ]; then order=5; fi
+      if [ "$pivot" -gt 100 ]; then pivot=100; fi
       w_user=$((47400 / damp_ms))
       if [ "$w_user" -lt 5 ]; then w_user=5; fi
       # The curve, as 51 values in thousandths.
-      mapfile -t curve < <(awk -v s="$shape" 'BEGIN {
-        a = 1 + s * 0.03
+      mapfile -t curve < <(awk -v n="$order" -v pv="$pivot" 'BEGIN {
+        p = pv / 100
         for (k = 0; k <= 50; k++) {
           x = k / 50
-          if (x <= 0) y = 0; else if (x >= 1) y = 1; else y = x ^ a / (x ^ a + (1 - x) ^ a)
+          if (p <= 0) y = 1 - (1 - x) ^ n
+          else if (p >= 1) y = x ^ n
+          else if (x < p) y = p * (x / p) ^ n
+          else y = 1 - (1 - p) * ((1 - x) / (1 - p)) ^ n
           printf "%d\n", y * 1000 + 0.5
         }
       }')
@@ -555,7 +569,7 @@ while true; do
       rise
       ;;
     tune)
-      # tune DAMPER_MS FADE_MS SHAPE, or tune alone to go back to the
+      # tune DAMPER_MS FADE_MS ORDER PIVOT, or tune alone to go back to the
       # settings this player was built with.
       if [ -z "$value" ]; then
         rm -f tune
@@ -565,13 +579,13 @@ while true; do
       # shellcheck disable=SC2086
       set -- $value $rest
       case "$#:$value$rest" in
-        3:*[!0-9\ ]*) echo "err tune takes three numbers" ;;
-        3:*)
-          printf '%s %s %s\n' "$1" "$2" "$3" > tune.new
+        4:*[!0-9\ ]*) echo "err tune takes four numbers" ;;
+        4:*)
+          printf '%s %s %s %s\n' "$1" "$2" "$3" "$4" > tune.new
           mv tune.new tune
           echo "ok tune"
           ;;
-        *) echo "err tune takes three numbers" ;;
+        *) echo "err tune takes four numbers" ;;
       esac
       ;;
     set)

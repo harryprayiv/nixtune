@@ -830,6 +830,29 @@
 --       that had once been narrow could never become a table again.
 --       The heading is now always an element, empty when not a table.
 --
+--   P65. THE FADE'S CURVE IS CHOSEN AND TUNED. Replaces P58 b and the
+--       shape of P52 c. The curves are the polynomial easings of
+--       Arduino-Easing (github.com/luisllamasbinaburo/Arduino-Easing):
+--       an order, config.kiss_orders, linear to quintic. That library's
+--       in, out and in-out are one curve here with a pivot, 0 to 100:
+--       100 is ease in, 50 in-out, 0 ease out (nixtune.allium decision
+--       44 has the formula).
+--         a. A key in the middle of the fade knob steps to the next
+--            order and round to the first.
+--         b. The curve's window shows the curve, level against time,
+--            with the order's name in small capitals along its top and
+--            a faint line at the pivot.
+--         c. A drag in the window tunes the fade. Sideways moves the
+--            fade knob one stop per config.curve_stop_distance, and the
+--            knob and its display follow. Up or down moves the pivot,
+--            one per pixel, up toward ease out. Both are reckoned from
+--            where the drag began.
+--         d. Each change is sent to the helper as it is made, as "tune
+--            DAMPER FADE ORDER PIVOT". The settings are stored, and
+--            MPD's crossfade set, when the drag or the knob is let go;
+--            a press of the key stores at once.
+--         e. The light behind the fader (P59) has this curve's outline.
+--
 -- IMPLEMENTATION STATUS on the youtube branch, 2026-10-31:
 --
 --   BUILT      P2, P5, P6, P7 (with the regex probe), P8, P9, P17, P18,
@@ -1293,7 +1316,7 @@ entity Page {
     soft_level: Integer?
     -- P39, P40.
     album_mode: Boolean = false         -- shown as Kissaten mode (P52)
-    kiss: { fade: Duration, shape: Integer }  -- P52; 2.5 s and 35 to begin
+    kiss: { fade: Duration, order: Integer, pivot: Integer }  -- P65; 2.5 s, 3 and 50 to begin
     column_order: List<Axis>            -- P53; genre, artist, album to begin
     album_pending: Boolean = false
     dest: DestKind = to_queue
@@ -1569,7 +1592,8 @@ config {
     kiss_fade_least: Duration = 500.milliseconds
     kiss_fade_most: Duration = 12000.milliseconds
     kiss_fades: List<Integer> = [500, 750, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000, 10000, 12000]  -- P58, ms
-    kiss_shapes: List<Integer> = [0, 25, 50, 75, 100]
+    kiss_orders: List<String> = ["linear", "quad", "cubic", "quart", "quint"]  -- P65
+    curve_stop_distance: Number = 16.0                -- P65, pixels
     col_swap_distance: Number = 42.0                  -- P53, pixels
     table_width: Number = 700.0                       -- P46
     table_row_height: Number = 30.0
@@ -2745,11 +2769,11 @@ rule SoftRises {
 
 -- P52. Replaces P45's CrossfadeStepped.
 rule KissatenTuned {
-    when: KissFadeSet(ms) or KissShapeStepped() or ToggleAlbumMode() or VolumeLinkOpened()
+    when: KissFadeSet(ms) or KissOrderStepped() or CurveDragged(stop, pivot) or ToggleAlbumMode() or VolumeLinkOpened()
     requires: page.role = host
     ensures:
         if page.album_mode:
-            SentToHelper("tune " + config.kiss_damper + " " + page.kiss.fade + " " + page.kiss.shape)
+            SentToHelper("tune " + config.kiss_damper + " " + page.kiss.fade + " " + page.kiss.order + " " + page.kiss.pivot)
         else:
             SentToHelper("tune")
 }

@@ -112,9 +112,21 @@ type ColDrag =
   , subs :: Array H.SubscriptionId
   }
 
--- | Kissaten mode's two settings: how long a fade takes, in
--- | milliseconds, and its shape, 0 (a straight line) to 100.
-type Kiss = { fade :: Int, shape :: Int }
+-- | Kissaten mode's settings: how long a fade takes, in milliseconds;
+-- | the order of its curve, 1 (linear) to 5 (quintic); and the curve's
+-- | pivot, 0 to 100, the point along the fade where easing in turns
+-- | into easing out.
+type Kiss = { fade :: Int, order :: Int, pivot :: Int }
+
+-- | The fade's curve being tuned by a drag in its window: where the
+-- | pointer went down, and the knob's stop and the pivot at that moment.
+type CurveDrag =
+  { x :: Number
+  , y :: Number
+  , stop :: Int
+  , pivot :: Int
+  , subs :: Array H.SubscriptionId
+  }
 
 type Resize =
   { divider :: Divider
@@ -411,6 +423,7 @@ type State =
   , colMoved :: Boolean
   -- Kissaten mode's fade time and shape. This browser's, like the mode.
   , kiss :: Kiss
+  , curveDrag :: Maybe CurveDrag
   -- The Rooms view: one socket per declared room while it is open, a
   -- "bring it here" waiting for this room to join before the other one
   -- is silenced, and a Silence waiting for its second press.
@@ -485,6 +498,7 @@ initial =
   , colDrag: Nothing
   , colMoved: false
   , kiss: kissDefault
+  , curveDrag: Nothing
   , rooms: []
   , soft: { phase: Level, waiting: [], token: 0, level: Nothing }
   , roomBring: Nothing
@@ -599,7 +613,10 @@ data Action
   | Transport String
   -- The crossfade length, stepped round its choices.
   | SetKissFade String
-  | CycleKissShape
+  | CycleKissOrder
+  | GrabCurve Event
+  | DragCurve Event
+  | DropCurve
   | CommitKiss
   | GrabCol Axis Event
   | DragCol Event
@@ -739,7 +756,7 @@ kissDamperMs :: Int
 kissDamperMs = 2800
 
 kissDefault :: Kiss
-kissDefault = { fade: 2500, shape: 50 }
+kissDefault = { fade: 2500, order: 3, pivot: 50 }
 
 kissFadeLeast :: Int
 kissFadeLeast = 500
@@ -754,9 +771,20 @@ kissFadeMost = 12000
 kissFades :: Array Int
 kissFades = [ 500, 750, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000, 10000, 12000 ]
 
--- | The shapes the shape key steps through, straight to longest ease.
-kissShapes :: Array Int
-kissShapes = [ 0, 25, 50, 75, 100 ]
+-- | The curves the key in the middle of the knob steps through, by
+-- | order, with the name printed over the curve. They are the orders
+-- | of Arduino-Easing.
+kissOrders :: Array String
+kissOrders = [ "linear", "quad", "cubic", "quart", "quint" ]
+
+-- | A drag in the curve's window: this many pixels sideways moves the
+-- | fade knob one stop, and one pixel up or down moves the pivot by one.
+curveStopPx :: Number
+curveStopPx = 16.0
+
+-- | The stop of the fade knob a time is on: the last stop not above it.
+kissStop :: Int -> Int
+kissStop ms = max 0 (Array.length (Array.filter (_ <= ms) kissFades) - 1)
 
 kissKey :: String
 kissKey = "nixtune.kissaten"
