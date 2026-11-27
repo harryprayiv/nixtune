@@ -34,7 +34,7 @@ import Foreign (readString)
 import Halogen as H
 import Halogen.Query.Event as HQE
 import Mpd as Mpd
-import Types (Action(..), Conn(..), Link, M, Req(..), SoftPhase(..), State, softAckMs, softHoldMs, softRiseMs)
+import Types (Action(..), Conn(..), Link, M, Req(..), SoftPhase(..), State, softAckFor, softHoldFor, softRiseMs)
 import Web.HTML (window)
 import Web.HTML.Location as Location
 import Web.HTML.Window (location)
@@ -178,7 +178,7 @@ softly lines = do
           H.modify_ _ { soft = { phase: Dipping, waiting: Array.snoc st.soft.waiting lines, token, level } }
           when (st.soft.phase == Level) $
             liftEffect (WS.sendString k.socket (if st.status.state == Mpd.Playing then "dip" else "hush"))
-          softTimer softAckMs token softGo
+          softTimer (softAckFor st) token softGo
     _ -> sendList Cmd lines
 
 -- | The level is down, or has had long enough to be.
@@ -199,7 +199,7 @@ softRise = do
   when (st.soft.phase == Dipped) do
     H.modify_ _ { soft = st.soft { phase = Level } }
     for_ st.volLink \k -> when k.ready (liftEffect (WS.sendString k.socket "rise"))
-    softTimer softHoldMs st.soft.token softDone
+    softTimer (softHoldFor st) st.soft.token softDone
 
 softDone :: forall o m. MonadAff m => M o m Unit
 softDone = H.modify_ \st ->

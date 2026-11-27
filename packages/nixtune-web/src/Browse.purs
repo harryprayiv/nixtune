@@ -105,6 +105,9 @@ type Tracks =
 
 -- | The whole browser.
 -- |
+-- |   order     the three columns left to right. A column narrows the
+-- |                ones to its right, so this is also the order of the
+-- |                chain. Set by dragging the column buttons.
 -- |   hidden       the columns that are switched off. A hidden column is
 -- |                out of the chain: it narrows nothing and is asked for
 -- |                nothing. Genre starts hidden because this library has
@@ -127,7 +130,8 @@ type Tracks =
 -- |                hold one selected value, because MPD has no other way
 -- |                to say "this or that" in one command.
 type Browser =
-  { hidden :: Array Axis
+  { order :: Array Axis
+  , hidden :: Array Axis
   , lossless :: Boolean
   , wide :: Boolean
   , widths :: Widths
@@ -169,7 +173,8 @@ emptyTracks height =
 
 emptyBrowser :: Number -> Browser
 emptyBrowser height =
-  { hidden: [ AxGenre ]
+  { order: axisOrder
+  , hidden: [ AxGenre ]
   , lossless: false
   , wide: false
   , widths: evenWidths
@@ -205,7 +210,7 @@ cleared col = (emptyColumn col.vp.height) { gen = col.gen }
 
 -- | The columns on screen, in order.
 shownAxes :: Browser -> Array Axis
-shownAxes br = Array.filter (\a -> not (Array.elem a br.hidden)) axisOrder
+shownAxes br = Array.filter (\a -> not (Array.elem a br.hidden)) br.order
 
 isShown :: Axis -> Browser -> Boolean
 isShown axis br = not (Array.elem axis br.hidden)
@@ -390,7 +395,7 @@ listCommand axis br =
   groups = case axis of
     AxGenre -> ""
     AxArtist -> "group albumartistsort"
-    AxAlbum -> if yearOrdered axis br then "group albumsort group date" else "group albumsort"
+    AxAlbum -> if yearOrdered axis br then "group albumsort group date group originaldate" else "group albumsort"
 
 -- | A `list` reply as a column's values, in the page's order. Empty
 -- | values are dropped: MPD lists the songs that lack the tag under "",
@@ -410,7 +415,15 @@ columnValues axis byYear block =
           , key: case keyLabel axis >>= \l -> lookup l g.context of
               Just k | k /= "" -> k
               _ -> g.value
-          , year: if byYear then lookup "Date" g.context >>= yearOf else Nothing
+          -- The year the recording first came out where the files say
+          -- (OriginalDate), and the year of this pressing where they do
+          -- not: a 1959 session reissued in 2011 belongs under 1959.
+          , year:
+              if byYear then
+                case lookup "OriginalDate" g.context of
+                  Just d | d /= "" -> yearOf d
+                  _ -> lookup "Date" g.context >>= yearOf
+              else Nothing
           }
   order = if byYear then byYearThenKey else byKey
 

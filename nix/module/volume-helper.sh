@@ -42,6 +42,10 @@
 #   moving   exists while there is somewhere to go; a path unit starts
 #            the follower when it appears
 #   level    where the level is now, written by the follower
+#   tune     three numbers the page may set while it runs, on one line:
+#            the damper's time, the fade's time (both milliseconds) and
+#            the fade's shape (0 to 100). Absent, the settings above
+#            and the defaults below are used.
 #
 # The follower moves the level like a weight on a spring with a damper
 # that exactly stops it ringing. Its speed builds from nothing and falls
@@ -49,8 +53,14 @@
 # instead of restarting it. However fast or erratically the target is
 # changed, the level cannot do anything sudden: it trails and settles.
 # A move asked for by a person is also held under a speed limit, lower
-# going up than going down. The eases around a change of what is playing
-# use the same motion, stiffer, with no limit.
+# going up than going down. How long the weight takes is the damper's
+# time: the level covers 95% of a move in that long.
+#
+# The eases around a change of what is playing are fades of a set
+# length along a set curve. The curve is x^a / (x^a + (1-x)^a), where a
+# runs from 1 (a straight line in decibels, which is an even fade to
+# the ear) to 4 (a long soft start and a long soft end with the change
+# in the middle), chosen by the shape, 0 to 100.
 #
 # Going quiet does not travel to silence step by step. The level goes
 # down 48 dB from where it was, which is inaudible against what was
@@ -68,6 +78,7 @@ cd "$state_dir"
 # the level covers 95% of a move in about 4.7 divided by that many
 # seconds. Speed limits are in hundredths of a decibel a second.
 user_w=35
+shape_default=35
 up_cdb=2400
 down_cdb=6000
 span_cdb=4800
@@ -237,9 +248,12 @@ may_stop() {
 # ---------------------------------------------------------------------------
 
 follow() {
-  local span floor up down near dip_w rise_w
+  local span floor up down
   local u pos vel=0 last tgt gate seen=open mode=user quiet=0
   local now before dt goal g w d acc rest=0
+  local tune tuned="?" damp_ms fade_out fade_in shape w_user=$user_w
+  local t0=0 from=0 dur=1 x i f
+  local -a curve=()
 
   calibrate
   if [ "$decibel" = 1 ]; then
@@ -247,24 +261,15 @@ follow() {
     floor=$((hi - floor_cdb / step_c))
     up=$((up_cdb * 1000 / step_c))
     down=$((down_cdb * 1000 / step_c))
-    near=3000
   else
     span=$((hi - lo))
     floor=$lo
     up=$up_pct
     down=$down_pct
-    near=600
   fi
   if [ "$floor" -lt "$lo" ]; then
     floor=$lo
   fi
-  dip_w=$((47400 / (out_ms > 0 ? out_ms : 1)))
-  rise_w=$((47400 / (in_ms > 0 ? in_ms : 1)))
-  if [ "$dip_w" -gt 400 ]; then dip_w=400; fi
-  if [ "$rise_w" -gt 400 ]; then rise_w=400; fi
-  if [ "$dip_w" -lt "$user_w" ]; then dip_w=$user_w; fi
-  if [ "$rise_w" -lt "$user_w" ]; then rise_w=$user_w; fi
-
   u=$(units_get)
   case "$u" in
     "" | *[!0-9]*) u=$lo ;;
@@ -280,6 +285,43 @@ follow() {
     case "$tgt" in
       "" | *[!0-9]*) tgt=$last ;;
     esac
+    # The page's settings, taken up when they change.
+    tune=$(slurp tune "")
+    if [ "$tune" != "$tuned" ]; then
+      tuned=$tune
+      # shellcheck disable=SC2086
+      set -- $tune
+      case "${1:-}${2:-}${3:-}" in
+        "" | *[!0-9]*) set -- ;;
+      esac
+      if [ "$#" -eq 3 ]; then
+        damp_ms=$1
+        fade_out=$2
+        fade_in=$2
+        shape=$3
+      else
+        damp_ms=$((47400 / user_w))
+        fade_out=$out_ms
+        fade_in=$in_ms
+        shape=$shape_default
+      fi
+      if [ "$damp_ms" -lt 200 ]; then damp_ms=200; fi
+      if [ "$fade_out" -lt 60 ]; then fade_out=60; fi
+      if [ "$fade_in" -lt 60 ]; then fade_in=60; fi
+      if [ "$shape" -gt 100 ]; then shape=100; fi
+      w_user=$((47400 / damp_ms))
+      if [ "$w_user" -lt 5 ]; then w_user=5; fi
+      # The curve, as 51 values in thousandths.
+      mapfile -t curve < <(awk -v s="$shape" 'BEGIN {
+        a = 1 + s * 0.03
+        for (k = 0; k <= 50; k++) {
+          x = k / 50
+          if (x <= 0) y = 0; else if (x >= 1) y = 1; else y = x ^ a / (x ^ a + (1 - x) ^ a)
+          printf "%d\n", y * 1000 + 0.5
+        }
+      }')
+    fi
+
     now=$(clock_ms)
     dt=$((now - before))
     before=$now
@@ -293,6 +335,9 @@ follow() {
           mode=dip
           quiet=$(((pos + 500) / 1000 - span))
           if [ "$quiet" -lt "$lo" ]; then quiet=$lo; fi
+          t0=$now
+          from=$pos
+          dur=$fade_out
           ;;
         hush)
           mode=dip
@@ -300,28 +345,30 @@ follow() {
           pos=$((lo * 1000))
           vel=0
           ;;
-        *) mode=rise ;;
+        *)
+          mode=rise
+          t0=$now
+          from=$pos
+          dur=$fade_in
+          ;;
       esac
       seen=$gate
     fi
 
-    if [ "$mode" = dip ]; then
-      goal=$quiet
-      w=$dip_w
-    else
-      goal=$tgt
-      if [ "$mode" = rise ]; then w=$rise_w; else w=$user_w; fi
-    fi
+    if [ "$mode" = dip ]; then goal=$quiet; else goal=$tgt; fi
+    w=$w_user
     g=$((goal * 1000))
 
     if [ "$mode" != dip ] && [ "$g" -gt "$pos" ]; then
       if [ "$pos" -le $((lo * 1000)) ]; then
         # Up from muted: this is a rise, from 48 dB under the goal.
         mode=rise
-        w=$rise_w
         pos=$(((goal - span) * 1000))
         if [ "$pos" -lt $((lo * 1000)) ]; then pos=$((lo * 1000)); fi
         vel=0
+        t0=$now
+        from=$pos
+        dur=$fade_in
       elif [ "$mode" = user ] && [ "$pos" -lt $((floor * 1000)) ]; then
         # Up from under the floor: start at the floor, or at the goal
         # when that is under it too.
@@ -335,35 +382,46 @@ follow() {
       vel=0
     fi
 
-    d=$((g - pos))
-    acc=$((w * w * d / 100 - 2 * w * vel / 10))
     if [ "$mode" = user ]; then
+      d=$((g - pos))
+      acc=$((w * w * d / 100 - 2 * w * vel / 10))
       # A weight does not leap to speed. Gathering speed is held to
       # reaching the limit in half a second; slowing down is not held
       # at all, so the level can always stop where it is going.
       if [ "$acc" -gt 0 ] && [ "$vel" -ge 0 ] && [ "$acc" -gt $((up * 2)) ]; then acc=$((up * 2)); fi
       if [ "$acc" -lt 0 ] && [ "$vel" -le 0 ] && [ "$acc" -lt $((-down * 2)) ]; then acc=$((-down * 2)); fi
-    fi
-    vel=$((vel + acc * dt / 1000))
-    if [ "$mode" = user ]; then
+      vel=$((vel + acc * dt / 1000))
       if [ "$vel" -gt "$up" ]; then vel=$up; fi
       if [ "$vel" -lt $((-down)) ]; then vel=$((-down)); fi
-    fi
-    pos=$((pos + vel * dt / 1000))
-    if { [ "$d" -gt 0 ] && [ "$pos" -gt "$g" ]; } || { [ "$d" -lt 0 ] && [ "$pos" -lt "$g" ]; }; then
-      pos=$g
+      pos=$((pos + vel * dt / 1000))
+      if { [ "$d" -gt 0 ] && [ "$pos" -gt "$g" ]; } || { [ "$d" -lt 0 ] && [ "$pos" -lt "$g" ]; }; then
+        pos=$g
+        vel=0
+      fi
+    else
+      # A fade: so far along its time, so far along its curve.
+      x=$(((now - t0) * 1000 / dur))
+      if [ "$x" -ge 1000 ]; then
+        pos=$g
+      else
+        i=$((x / 20))
+        f=$((curve[i] + (curve[i + 1] - curve[i]) * (x % 20) / 20))
+        pos=$((from + (g - from) * f / 1000))
+      fi
       vel=0
     fi
     d=$((g - pos))
     if [ "$d" -lt 0 ]; then d=$((-d)); fi
     if [ "$mode" = dip ]; then
-      if [ "$d" -lt "$near" ]; then
+      if [ "$d" = 0 ]; then
         # Down far enough to be inaudible: mute, and stay there.
         quiet=$lo
         pos=$((lo * 1000))
         vel=0
         d=0
       fi
+    elif [ "$mode" = rise ]; then
+      if [ "$d" = 0 ]; then mode=user; fi
     elif [ "$d" -lt 300 ] && [ "$vel" -lt 1000 ] && [ "$vel" -gt -1000 ]; then
       pos=$g
       vel=0
@@ -407,7 +465,14 @@ calibrate
 # Ask for quiet and answer when it is: the page sends its command into
 # the silence, so the answer must not come before the level is down.
 dip() {
-  local n=0 most=$(((out_ms * 3 + 600) / 20))
+  local n=0 most fade
+  # shellcheck disable=SC2046
+  set -- "$1" $(slurp tune "")
+  fade=${3:-$out_ms}
+  case "$fade" in
+    "" | *[!0-9]*) fade=$out_ms ;;
+  esac
+  most=$(((fade + 1500) / 20))
   if ! locked want_quiet "$1"; then
     echo "err level unknown"
     return 0
@@ -460,8 +525,8 @@ while true; do
   else
     read -r verb value rest || break
   fi
-  if [ -n "$rest" ]; then
-    echo "err expected: set N, dip, hush or rise"
+  if [ -n "$rest" ] && [ "$verb" != tune ]; then
+    echo "err expected: set N, dip, hush, rise or tune"
     continue
   fi
   case "$verb" in
@@ -489,6 +554,26 @@ while true; do
       mine=0
       rise
       ;;
+    tune)
+      # tune DAMPER_MS FADE_MS SHAPE, or tune alone to go back to the
+      # settings this player was built with.
+      if [ -z "$value" ]; then
+        rm -f tune
+        echo "ok tune"
+        continue
+      fi
+      # shellcheck disable=SC2086
+      set -- $value $rest
+      case "$#:$value$rest" in
+        3:*[!0-9\ ]*) echo "err tune takes three numbers" ;;
+        3:*)
+          printf '%s %s %s\n' "$1" "$2" "$3" > tune.new
+          mv tune.new tune
+          echo "ok tune"
+          ;;
+        *) echo "err tune takes three numbers" ;;
+      esac
+      ;;
     set)
       case "$value" in
         "" | *[!0-9]*)
@@ -507,7 +592,7 @@ while true; do
       fi
       ;;
     *)
-      echo "err expected: set N, dip, hush or rise"
+      echo "err expected: set N, dip, hush, rise or tune"
       ;;
   esac
 done

@@ -99,7 +99,10 @@ import Types
   , arrived
   , browserRef
   , clearConfirmMs
-  , crossfadeChoices
+  , colSwapPx
+  , kissDamperMs
+  , kissFadeLeast
+  , kissFadeMost
   , columnsRef
   , holdDelayMs
   , holdEveryMs
@@ -135,6 +138,7 @@ import Web.HTML (window)
 import Web.HTML.HTMLDocument as HTMLDocument
 import Web.HTML.Window (document, innerHeight)
 import Web.HTML.Window as Window
+import Web.Socket.WebSocket as WS
 import Web.UIEvent.KeyboardEvent as KE
 import Web.UIEvent.MouseEvent as MouseEvent
 
@@ -168,7 +172,8 @@ handle = case _ of
         -- kept between visits.
         browser <- liftEffect (Layout.restore (emptyBrowser (toNumber height)))
         albumMode <- liftEffect Layout.loadAlbumMode
-        H.modify_ _ { caps = Just caps, role = role, nickname = nick, browser = browser, albumMode = albumMode }
+        kiss <- liftEffect Layout.loadKiss
+        H.modify_ _ { caps = Just caps, role = role, nickname = nick, browser = browser, albumMode = albumMode, kiss = kiss }
         connect Cmd
         connect Idle
         connect Lib
@@ -293,11 +298,19 @@ handle = case _ of
   -- Play, pause and anything else that changes what is audible: eased
   -- down, sent, eased back up (Net.softly).
   Transport c -> softly [ c ]
-  CycleCrossfade -> do
-    now <- H.gets _.status.xfade
-    let
-      next = fromMaybe 0 (Array.find (_ > now) crossfadeChoices)
-    send Cmd RFire ("crossfade " <> show next)
+  -- Kissaten mode's two knobs. A turn is sent to the player as it is
+  -- made, so the next fade already has it; it is stored, and MPD's own
+  -- crossfade set to the same length, when the knob is let go.
+  SetKissFade raw -> for_ (fromString raw) \v -> do
+    H.modify_ \s -> s { kiss = s.kiss { fade = clamp kissFadeLeast kissFadeMost v } }
+    sendTune
+  SetKissShape raw -> for_ (fromString raw) \v -> do
+    H.modify_ \s -> s { kiss = s.kiss { shape = clamp 0 100 v } }
+    sendTune
+  CommitKiss -> do
+    st <- H.get
+    liftEffect (Layout.saveKiss st.kiss)
+    sendCrossfade
   -- The helper said something. "ok dip" is what an ease is waiting for;
   -- an error from a dip means the level could not be read and was not
   -- moved, and the commands go ahead as they are.
@@ -423,7 +436,9 @@ handle = case _ of
           back = clamp volumeFloor (maxVolumeOf st) (fromMaybe unmuteFloor st.volBeforeMute)
         H.modify_ _ { volBeforeMute = Nothing }
         setVolume back
-  VolOpened -> H.modify_ \st -> st { volLink = map (_ { ready = true }) st.volLink }
+  VolOpened -> do
+    H.modify_ \st -> st { volLink = map (_ { ready = true }) st.volLink }
+    sendTune
   VolClosed -> do
     H.modify_ _ { volLink = Nothing }
     softAbandon
@@ -446,7 +461,51 @@ handle = case _ of
     case m of
       Folders -> browse st.path
       Tags -> showTags
-  ToggleColumn axis -> Tags.toggleColumn axis *> saveLayout
+  -- The press that ends a drag of the button is not a toggle.
+  ToggleColumn axis -> do
+    moved <- H.gets _.colMoved
+    unless moved (Tags.toggleColumn axis *> saveLayout)
+  -- A column button dragged along its row changes places with the
+  -- button it passes, and the columns follow.
+  GrabCol axis ev -> do
+    st <- H.get
+    for_ (MouseEvent.fromEvent ev) \me -> when (isNothing st.colDrag) do
+      doc <- liftEffect (window >>= document)
+      let
+        target = HTMLDocument.toEventTarget doc
+      move <- H.subscribe (HQE.eventListener (EventType "pointermove") target (Just <<< DragCol))
+      up <- H.subscribe (HQE.eventListener (EventType "pointerup") target (const (Just DropCol)))
+      off <- H.subscribe (HQE.eventListener (EventType "pointercancel") target (const (Just DropCol)))
+      H.modify_ _ { colDrag = Just { axis, start: toNumber (MouseEvent.clientX me), dx: 0.0, moved: false, subs: [ move, up, off ] } }
+  DragCol ev -> do
+    st <- H.get
+    for_ st.colDrag \d -> for_ (MouseEvent.fromEvent ev) \me -> do
+      let
+        dx = toNumber (MouseEvent.clientX me) - d.start
+        order = st.browser.order
+        at = fromMaybe 0 (Array.elemIndex d.axis order)
+        swapWith j = fromMaybe order do
+          other <- Array.index order j
+          Array.updateAt j d.axis order >>= Array.updateAt at other
+        moved = d.moved || dx > 6.0 || dx < -6.0
+      if dx > colSwapPx && at < Array.length order - 1 then do
+        Tags.modifyBrowser _ { order = swapWith (at + 1) }
+        H.modify_ _ { colDrag = Just d { start = d.start + colSwapPx, dx = dx - colSwapPx, moved = true } }
+      else if dx < negate colSwapPx && at > 0 then do
+        Tags.modifyBrowser _ { order = swapWith (at - 1) }
+        H.modify_ _ { colDrag = Just d { start = d.start - colSwapPx, dx = dx + colSwapPx, moved = true } }
+      else H.modify_ _ { colDrag = Just d { dx = dx, moved = moved } }
+  DropCol -> do
+    st <- H.get
+    for_ st.colDrag \d -> do
+      for_ d.subs H.unsubscribe
+      H.modify_ _ { colDrag = Nothing, colMoved = d.moved }
+      when d.moved do
+        Tags.reorderColumns
+        saveLayout
+        -- The browser sends a click after the release; by now it has.
+        H.liftAff (delay (Milliseconds 80.0))
+        H.modify_ _ { colMoved = false }
   ToggleLossless -> Tags.toggleLossless *> saveLayout
   ResetLibrary -> do
     H.modify_ \s -> s { query = "", queryTick = s.queryTick + 1 }
@@ -652,6 +711,8 @@ handle = case _ of
   ToggleAlbumMode -> do
     st <- H.modify \s -> s { albumMode = not s.albumMode }
     liftEffect (Layout.saveAlbumMode st.albumMode)
+    sendTune
+    when st.albumMode sendCrossfade
   SetDest raw -> H.modify_ _ { dest = if raw == "" then ToQueue else ToPlaylist raw, libNote = Nothing }
   RoomOpened name serial -> Rooms.opened name serial
   RoomClosed name serial -> Rooms.closed name serial
@@ -667,6 +728,25 @@ renumbered :: Array Mpd.Song -> Array Mpd.Song
 renumbered = Array.mapWithIndex \i s -> s { pos = Just i }
 
 -- | Write the library's layout to the browser's store.
+-- | Tell the player how the level should move: Kissaten mode's damper,
+-- | fade time and shape while the mode is on, and the settings the
+-- | player was built with while it is off. Sent when the mode or a knob
+-- | changes and whenever the connection to the helper opens.
+sendTune :: forall o m. MonadAff m => M o m Unit
+sendTune = do
+  st <- H.get
+  for_ st.volLink \k -> when k.ready $ liftEffect $ WS.sendString k.socket
+    ( if st.albumMode then "tune " <> show kissDamperMs <> " " <> show st.kiss.fade <> " " <> show st.kiss.shape
+      else "tune"
+    )
+
+-- | MPD's own crossfade, the overlap at the natural end of a track, set
+-- | to the fade knob's length in whole seconds.
+sendCrossfade :: forall o m. MonadAff m => M o m Unit
+sendCrossfade = do
+  st <- H.get
+  when st.albumMode $ send Cmd RFire ("crossfade " <> show (max 1 ((st.kiss.fade + 500) / 1000)))
+
 saveLayout :: forall o m. MonadAff m => M o m Unit
 saveLayout = H.gets _.browser >>= (liftEffect <<< Layout.save)
 

@@ -19,7 +19,6 @@ import Browse
   , isNarrowed
   , isPicked
   , isShown
-  , axisOrder
   , rowAlias
   , rowLabel
   , widthOf
@@ -43,7 +42,6 @@ import Data.Array as Array
 import Data.Int (toNumber)
 import Data.Maybe (Maybe(..), fromMaybe, isJust, maybe)
 import Data.String (Pattern(..), joinWith, split)
-import Data.String as String
 import Data.Tuple (Tuple(..))
 import Halogen as H
 import Halogen.HTML as HH
@@ -90,7 +88,7 @@ libraryView st =
   , scanBanner st
   ]
     <> case st.mode of
-      Tags -> tagBrowser st
+      Tags -> statusStrip st <> tagBrowser st
       Folders -> folderView st
 
 -- | How the library is being looked at.
@@ -117,7 +115,7 @@ modeSwitch st =
         <>
           ( case st.mode of
               Tags ->
-                [ HH.div [ cls "seg cols", HP.title "Show or hide each column" ] (map colToggle axisOrder) ]
+                [ HH.div [ cls "seg cols", HP.title "Show or hide each column" ] (map colToggle br.order) ]
                   <>
                     ( if br.regex then
                         [ HH.button
@@ -145,18 +143,26 @@ modeSwitch st =
     )
   where
   br = st.browser
+  held axis = map _.axis st.colDrag == Just axis
   seg m label =
     HH.button
       [ classes ([ "segbtn" ] <> (if st.mode == m then [ "on" ] else []))
       , HE.onClick \_ -> SetMode m
       ]
       [ HH.text label ]
+  -- A press shows or hides the column. A drag along the row moves the
+  -- button past its neighbours, and the columns take the same order.
   colToggle axis =
     HH.button
-      [ classes ([ "segbtn" ] <> (if isShown axis br then [ "on" ] else []))
-      , HP.title ((if isShown axis br then "Hide the " else "Show the ") <> pluralOf axis <> " column")
-      , HE.onClick \_ -> ToggleColumn axis
-      ]
+      ( [ classes ([ "segbtn" ] <> (if isShown axis br then [ "on" ] else []) <> (if held axis then [ "held" ] else []))
+        , HP.title ((if isShown axis br then "Hide the " else "Show the ") <> pluralOf axis <> " column. Drag to reorder the columns.")
+        , HE.handler (EventType "pointerdown") (GrabCol axis)
+        , HE.onClick \_ -> ToggleColumn axis
+        ]
+          <> case st.colDrag of
+            Just d | d.axis == axis -> [ HP.style ("transform:translateX(" <> show d.dx <> "px)") ]
+            _ -> []
+      )
       [ iconSized "sm" (tagOf axis) ]
 
 -- | The folder tree, which is what MPD indexes.
@@ -254,7 +260,12 @@ tagBrowser st =
                 [ HK.div
                     [ cls "columns"
                     , HP.ref columnsRef
-                    , HP.style ("flex-grow:" <> show (br.split * 100.0))
+                    -- --fit is the height the open column's rows come
+                    -- to. Where the columns are stacked the stylesheet
+                    -- stops the column there, so a column of three
+                    -- values is three rows tall and the track list has
+                    -- the rest.
+                    , HP.style ("flex-grow:" <> show (br.split * 100.0) <> ";--fit:" <> show fit <> "px")
                     ]
                     (Array.concat (Array.mapWithIndex column axes))
                 , HH.div
@@ -272,6 +283,7 @@ tagBrowser st =
   br = st.browser
   axes = shownAxes br
   dragging = isJust st.resize
+  fit = 38.0 + rowHeight * toNumber (1 + length (columnOf (activeAxis br) br).values)
   column i a =
     ( case Array.index axes (i - 1) of
         Just left ->
@@ -464,7 +476,7 @@ trackRow st t row s =
         [ HH.span [ cls "c-title" ] [ HH.text (Mpd.songTitle s) ]
         , HH.span [ cls "c-artist" ] [ HH.text (fromMaybe "" s.artist) ]
         , HH.span [ cls "c-album" ] [ HH.text (fromMaybe "" s.album) ]
-        , HH.span [ cls "c-year" ] [ HH.text (maybe "" (String.take 4) s.date) ]
+        , HH.span [ cls "c-year" ] [ HH.text (fromMaybe "" (Mpd.songYear s)) ]
         , HH.span [ cls "c-line" ] [ HH.text (Mpd.songLine s) ]
         ]
     , HH.span [ cls "c-fmt" ] [ gradeBadge s ]
@@ -501,48 +513,29 @@ destWords st = case st.dest of
   ToPlaylist n | st.role == Host -> "the playlist " <> n
   _ -> "the queue"
 
--- | The tracks the columns and the search narrow to. With nothing chosen
--- | that is the whole library, so this is a filter and never a gate: the
--- | list is always there and each choice only makes it smaller.
--- |
--- | Only the pages that have been scrolled to are held, and only the
--- | rows in view are drawn, so seventy thousand songs cost one request
--- | of two hundred and a screenful of elements.
--- |
--- | ADD TO. The host chooses where adds from this list go: the queue, or
--- | straight onto the end of a saved playlist. That is how a playlist is
--- | built without first filling the queue with it and then copying the
--- | queue across. Play is offered only for the queue, since a playlist
--- | is not a thing that plays until it is loaded.
-trackList :: forall m. State -> Array (H.ComponentHTML Action () m)
-trackList st =
-  [ HH.div [ cls "row-actions trackhead" ]
+-- | What the library is showing and what can be done with it, in one
+-- | strip above the columns: the filter in words, how many songs it
+-- | comes to, whether Kissaten mode is shaping adds, where adds go, the
+-- | two buttons that add or play the lot, and the last thing an add
+-- | reported. It stays in the same place whatever is chosen below it.
+statusStrip :: forall m. State -> Array (H.ComponentHTML Action () m)
+statusStrip st =
+  [ HH.div [ cls "row-actions trackhead status" ]
       ( [ HH.span [ cls "crumb-static" ] [ HH.text (trackScope br) ]
         , HH.span [ cls "count" ]
             [ HH.text (if picked > 0 then show picked <> " of " <> show total <> " selected" else show total <> " songs") ]
         , HH.div [ cls "grow-space" ] []
         ]
-          <> (if st.albumMode then [ HH.span [ cls "savedchip albumchip", HP.title "Album mode is on (the disc in the bar below): adds go in as whole albums, each track once, its best copy, in playing order" ] [ iconSized "sm" "album", HH.text "album mode" ] ] else [])
+          <> (if st.albumMode then [ HH.span [ cls "savedchip albumchip", HP.title "Kissaten mode is on (the disc in the bar below): adds go in as whole albums, each track once, its best copy, in playing order" ] [ iconSized "sm" "album", HH.text "kissaten mode" ] ] else [])
           <> destSelect
           <> bulk
       )
   ]
     <> maybe [] (\n -> [ HH.p [ cls "note libnote" ] [ HH.text n ] ]) st.libNote
-    <> (if br.wide then [ trackHead ] else [])
-    <>
-      [ HH.ul
-          [ classes ([ "list", "tracks" ] <> (if br.wide then [ "table" ] else []))
-          , HP.ref tracksRef
-          , HP.style (rowVar pitch <> ";flex-grow:" <> show ((1.0 - br.split) * 100.0))
-          , HE.handler (EventType "scroll") ScrolledTracks
-          ]
-          body
-      ]
   where
   br = st.browser
   t = br.tracks
   total = t.total
-  pitch = trackPitch br
   toQueue = case st.dest of
     ToPlaylist _ | st.role == Host -> false
     _ -> true
@@ -588,6 +581,36 @@ trackList st =
       [ HH.button [ cls "primary", HP.disabled st.albumBusy, HP.title "Replace the queue with these and play", HE.onClick \_ -> PlayFilter ] [ HH.text label ] ]
     else []
 
+-- | The tracks the columns and the search narrow to. With nothing chosen
+-- | that is the whole library, so this is a filter and never a gate: the
+-- | list is always there and each choice only makes it smaller.
+-- |
+-- | Only the pages that have been scrolled to are held, and only the
+-- | rows in view are drawn, so seventy thousand songs cost one request
+-- | of two hundred and a screenful of elements.
+-- |
+-- | ADD TO. The host chooses where adds from this list go: the queue, or
+-- | straight onto the end of a saved playlist. That is how a playlist is
+-- | built without first filling the queue with it and then copying the
+-- | queue across. Play is offered only for the queue, since a playlist
+-- | is not a thing that plays until it is loaded.
+trackList :: forall m. State -> Array (H.ComponentHTML Action () m)
+trackList st =
+  (if br.wide then [ trackHead ] else [])
+    <>
+      [ HH.ul
+          [ classes ([ "list", "tracks" ] <> (if br.wide then [ "table" ] else []))
+          , HP.ref tracksRef
+          , HP.style (rowVar pitch <> ";flex-grow:" <> show ((1.0 - br.split) * 100.0))
+          , HE.handler (EventType "scroll") ScrolledTracks
+          ]
+          body
+      ]
+  where
+  br = st.browser
+  t = br.tracks
+  total = t.total
+  pitch = trackPitch br
   -- The window of rows to draw, in the whole result's numbering, cut
   -- down to the run actually held. Anything outside it is spacing, so
   -- a scrollbar dragged ahead of the fetch shows empty space of the

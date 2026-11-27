@@ -3,3 +3,5 @@ result-*
 .spago
 output
 dist-newstyle*
+newfiles*
+.psc-ide-port

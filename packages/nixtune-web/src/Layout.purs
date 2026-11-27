@@ -13,6 +13,8 @@ module Layout
   , restore
   , saveAlbumMode
   , loadAlbumMode
+  , saveKiss
+  , loadKiss
   ) where
 
 import Prelude
@@ -24,16 +26,21 @@ import Data.Argonaut.Encode (encodeJson)
 import Data.Argonaut.Parser (jsonParser)
 import Data.Array as Array
 import Data.Either (Either(..), hush)
-import Data.Maybe (Maybe(..))
+import Data.Int as Int
+import Data.Maybe (Maybe(..), fromMaybe)
+import Data.String (Pattern(..), split)
 import Effect (Effect)
 import Effect.Exception (try)
-import Types (albumModeKey, layoutKey)
+import Types (Kiss, albumModeKey, kissDefault, kissFadeLeast, kissFadeMost, kissKey, layoutKey)
 import Web.HTML (window)
 import Web.HTML.Window (localStorage)
 import Web.Storage.Storage as Storage
 
+-- | `order` is absent from a layout stored before the columns could be
+-- | reordered, and such a layout is still read.
 type Saved =
-  { hidden :: Array String
+  { order :: Maybe (Array String)
+  , hidden :: Array String
   , widths :: Widths
   , split :: Number
   , lossless :: Boolean
@@ -53,7 +60,7 @@ save br = void $ attempt do
   s <- window >>= localStorage
   let
     saved :: Saved
-    saved = { hidden: map tagOf br.hidden, widths: br.widths, split: br.split, lossless: br.lossless }
+    saved = { order: Just (map tagOf br.order), hidden: map tagOf br.hidden, widths: br.widths, split: br.split, lossless: br.lossless }
   Storage.setItem layoutKey (stringify (encodeJson saved)) s
 
 -- | The browser with the stored layout applied, or as it was given.
@@ -67,13 +74,21 @@ restore br = do
   pure case join got >>= (hush <<< jsonParser) >>= (hush <<< decodeJson) of
     Just (saved :: Saved) ->
       br
-        { hidden = Array.filter (\a -> Array.elem (tagOf a) saved.hidden) axisOrder
+        { order = orderFrom (fromMaybe [] saved.order)
+        , hidden = Array.filter (\a -> Array.elem (tagOf a) saved.hidden) axisOrder
         , widths = sane saved.widths
         , split = clamp minShare (1.0 - minShare) saved.split
         , lossless = saved.lossless
         }
     Nothing -> br
   where
+  -- The stored order, with anything it does not name put back at the
+  -- end, so all three columns are always there exactly once.
+  orderFrom names =
+    let
+      known = Array.nubEq (Array.mapMaybe (\n -> Array.find (\a -> tagOf a == n) axisOrder) names)
+    in
+      known <> Array.filter (\a -> not (Array.elem a known)) axisOrder
   sane :: Widths -> Widths
   sane w = { genre: weight w.genre, artist: weight w.artist, album: weight w.album }
   weight n = if n > 0.05 && n < 100.0 then n else 1.0
@@ -89,3 +104,19 @@ loadAlbumMode = do
     s <- window >>= localStorage
     Storage.getItem albumModeKey s
   pure (join got == Just "1")
+
+-- | Kissaten mode's fade time and shape, as two numbers.
+saveKiss :: Kiss -> Effect Unit
+saveKiss k = void $ attempt do
+  s <- window >>= localStorage
+  Storage.setItem kissKey (show k.fade <> " " <> show k.shape) s
+
+loadKiss :: Effect Kiss
+loadKiss = do
+  got <- attempt do
+    s <- window >>= localStorage
+    Storage.getItem kissKey s
+  pure case map (Array.mapMaybe Int.fromString <<< split (Pattern " ")) (join got) of
+    Just [ fade, shape ] -> { fade: clamp kissFadeLeast kissFadeMost fade, shape: clamp 0 100 shape }
+    _ -> kissDefault
+

@@ -712,6 +712,67 @@
 --       to two rows; the tag column and the track list share the height
 --       there is, and the divider still sets the share.
 --
+--   P52. ALBUM MODE IS KISSATEN MODE, AND IT HAS A DRAWER. Renames the
+--       switch of P39 on every surface (the code still calls the flag
+--       albumMode). While it is on, in this browser:
+--         a. adds from the library are assembled as albums, as before;
+--         b. the level follows the fader over config.kiss_damper (the
+--            helper's weight, nixtune.allium decision 43);
+--         c. a change of what is playing fades down and back over the
+--            FADE knob's time, config.kiss_fade_least to
+--            config.kiss_fade_most, default 2.5 s, along the SHAPE
+--            knob's curve, 0 to 100, default 35;
+--         d. MPD's crossfade is set to the fade time in whole seconds
+--            when the mode is turned on and when the fade knob is let
+--            go;
+--         e. a drawer is open above the bar with the two knobs and a
+--            picture of the curve, level against time.
+--       The page sends "tune DAMPER FADE SHAPE" to the helper when the
+--       mode or a knob changes and each time the helper's connection
+--       opens, and "tune" alone when the mode is off. The waits of P43
+--       lengthen to the fade time plus a margin while the mode is on.
+--       The settings are this browser's (localStorage); two pages with
+--       different settings overwrite each other on the player, last
+--       one to speak.
+--         SUPERSEDES P45: the crossfade switch with notches is gone
+--       from the bar. With the mode off the page has no control over
+--       MPD's crossfade; it stays at whatever it was last set to.
+--
+--   P53. THE COLUMNS CAN BE REORDERED. The three column keys in the
+--       library's controls are dragged along their row; a key that
+--       passes its neighbour (config.col_swap_distance) changes places
+--       with it, and the columns take the same order on release. A
+--       column narrows the ones to its right, so the order is also the
+--       order of the chain, and every column is asked for again.
+--       Choices already made stay. A press without a drag still shows
+--       or hides the column. The order is stored with the layout.
+--
+--   P54. THE YEAR IS THE RECORDING'S. A track row prints OriginalDate
+--       where the file has it and Date where it does not; the album
+--       column in year order does the same. This is the year the
+--       recording first came out as the tagger wrote it. It is not a
+--       session date: the tags MPD reads have none.
+--
+--   P55. THE STATUS STRIP IS ABOVE THE COLUMNS. What the filter is in
+--       words, the count, the Kissaten chip, Add to, the two bulk
+--       buttons and the note from the last add were the heading of the
+--       track list. They are now one strip under the library's
+--       controls, on every width. Stacked (under 46rem), the open
+--       column is as tall as its rows and no taller.
+--
+--   P56. KEYS ARE RUBBER AND LIT FROM BEHIND. Amends P47 c and P50.
+--       Every key is a rectangle of matte rubber, black by night and
+--       cream by day, except the round play key and the knobs. No key
+--       has a lamp: one that is on has its legend lit in tungsten (red
+--       for mute) and does not stay down. The position's cap is lit
+--       too. The page follows the system's light or dark setting
+--       (amends P47 g); data-finish on the html element overrides it.
+--
+--   P57. THE FADER. The level's slot is 3.3rem tall and wider on a wide
+--       bar (24rem, 32rem from 76rem). Its cap is 1.75rem by 3.1rem of
+--       charred cedar, a crop of open-spro's shou sugi ban texture,
+--       with a lit line across it.
+--
 -- IMPLEMENTATION STATUS on the youtube branch, 2026-10-31:
 --
 --   BUILT      P2, P5, P6, P7 (with the regex probe), P8, P9, P17, P18,
@@ -1174,7 +1235,9 @@ entity Page {
     soft_waiting: List<List<String>>
     soft_level: Integer?
     -- P39, P40.
-    album_mode: Boolean = false
+    album_mode: Boolean = false         -- shown as Kissaten mode (P52)
+    kiss: { fade: Duration, shape: Integer }  -- P52; 2.5 s and 35 to begin
+    column_order: List<Axis>            -- P53; genre, artist, album to begin
     album_pending: Boolean = false
     dest: DestKind = to_queue
     dest_playlist: String?
@@ -1445,7 +1508,10 @@ config {
     soft_ack: Duration = 900.milliseconds             -- P43
     soft_rise: Duration = 1500.milliseconds
     soft_hold: Duration = 1400.milliseconds
-    crossfade_choices: List<Integer> = [0, 3, 6, 9, 12]  -- P45, seconds
+    kiss_damper: Duration = 2800.milliseconds         -- P52
+    kiss_fade_least: Duration = 500.milliseconds
+    kiss_fade_most: Duration = 8000.milliseconds
+    col_swap_distance: Number = 42.0                  -- P53, pixels
     table_width: Number = 700.0                       -- P46
     table_row_height: Number = 40.0
     phone_breakpoint: String = "40rem"
@@ -2618,12 +2684,21 @@ rule SoftRises {
         -- numbered, and one from an earlier request does nothing.
 }
 
--- P45.
-rule CrossfadeStepped {
-    when: CycleCrossfade()
+-- P52. Replaces P45's CrossfadeStepped.
+rule KissatenTuned {
+    when: KissFadeSet(ms) or KissShapeSet(n) or ToggleAlbumMode() or VolumeLinkOpened()
     requires: page.role = host
-    let next = config.crossfade_choices.first(c => c > page.status.crossfade) ?? 0
-    ensures: Sent(cmd, "crossfade " + next)
+    ensures:
+        if page.album_mode:
+            SentToHelper("tune " + config.kiss_damper + " " + page.kiss.fade + " " + page.kiss.shape)
+        else:
+            SentToHelper("tune")
+}
+
+rule KissatenCrossfade {
+    when: KissCommitted() or ToggleAlbumMode()
+    requires: page.role = host and page.album_mode
+    ensures: Sent(cmd, "crossfade " + Max(1, Round(page.kiss.fade / 1000)))
 }
 
 rule VolumeSet {

@@ -15,8 +15,9 @@
 -- |   seek       elapsed, the position, the length. Always drawn.
 -- |   transport  previous, play or pause, next. Always drawn. Previous
 -- |              and next skip on a press and scrub while held.
--- |   switches   shuffle, repeat, single, consume, album mode, and the
--- |              crossfade length.
+-- |   switches   shuffle, repeat, single, consume and Kissaten mode.
+-- |   drawer     Kissaten mode's two knobs, above the rest, only while
+-- |              the mode is on.
 -- |   level      mute and the slider; the typed field and the steppers
 -- |              join them where there is room.
 -- |
@@ -58,8 +59,11 @@ module Player
 import Prelude
 
 import Art (artUrl)
+import Data.Array as Array
 import Data.Int (toNumber)
 import Data.Int as Int
+import Data.Number as Number
+import Data.String (joinWith)
 import Data.Maybe (Maybe(..), fromMaybe, maybe)
 import Halogen as H
 import Halogen.HTML as HH
@@ -73,8 +77,12 @@ import Types
   , Role(..)
   , State
   , isStream
+  , kissDamperMs
+  , kissFadeLeast
+  , kissFadeMost
   , maxVolumeOf
   , shownVolume
+  , soundingVolume
   , volumeFloor
   , volumeStep
   )
@@ -85,12 +93,71 @@ import Web.UIEvent.KeyboardEvent as KE
 playerBar :: forall m. State -> H.ComponentHTML Action () m
 playerBar st =
   HH.div [ classes [ "playerbar", if st.barTab == TabModes then "tab-modes" else "tab-volume" ] ]
-    [ nowBlock st
+    [ if st.albumMode then drawer st else HH.text ""
+    , nowBlock st
     , seekRow st
     , tabs st
     , transport st
     , HH.div [ cls "pb-aux" ] [ switches st, level st ]
     ]
+
+-- | Kissaten mode's drawer, open above the bar while the mode is on. Two
+-- | knobs and a picture. FADE is how long the level takes to go down
+-- | before a change of what is playing and to come back after it, and
+-- | the overlap MPD gives two tracks at the natural end of one. SHAPE
+-- | is the curve the level follows through a fade, from a straight line
+-- | to a long soft start and finish; the picture beside it is that
+-- | curve, level against time, redrawn as the knob turns.
+-- |
+-- | A knob is a range input with a dial drawn under it, so a drag, a
+-- | tap and the arrow keys all work with no geometry arithmetic.
+drawer :: forall m. State -> H.ComponentHTML Action () m
+drawer st =
+  HH.div [ cls "drawer" ]
+    [ HH.span [ cls "drawer-name" ] [ HH.text "Kissaten" ]
+    , knob "Fade" (toNumber kissFadeLeast) (toNumber kissFadeMost) 100.0 (toNumber st.kiss.fade) (seconds st.kiss.fade) SetKissFade
+    , knob "Shape" 0.0 100.0 1.0 (toNumber st.kiss.shape) shapeWord SetKissShape
+    , HH.div [ cls "curve", HP.title "The level through a fade, against time" ]
+        [ HH.div [ cls "trace", HP.style ("clip-path:polygon(" <> outline <> ")") ] [] ]
+    , HH.span [ cls "drawer-note" ]
+        [ HH.text ("The level follows the fader over about " <> seconds kissDamperMs <> ". A change of track fades out and in.") ]
+    ]
+  where
+  seconds ms = show (ms / 1000) <> "." <> show ((ms `mod` 1000) / 100) <> " s"
+  shapeWord
+    | st.kiss.shape < 12 = "straight"
+    | st.kiss.shape < 60 = "eased"
+    | otherwise = "long ease"
+  -- The helper's curve (volume-helper.sh): x^a / (x^a + (1-x)^a), with
+  -- a running from 1 to 4 as the shape runs from 0 to 100.
+  a = 1.0 + toNumber st.kiss.shape * 0.03
+  curve x
+    | x <= 0.0 = 0.0
+    | x >= 1.0 = 1.0
+    | otherwise = Number.pow x a / (Number.pow x a + Number.pow (1.0 - x) a)
+  point i =
+    let
+      x = toNumber i / 24.0
+    in
+      show (x * 100.0) <> "% " <> show ((1.0 - curve x) * 100.0) <> "%"
+  outline = joinWith "," ([ "0% 100%" ] <> map point (Array.range 0 24) <> [ "100% 100%" ])
+  knob label lo hi step value reading act =
+    HH.label [ cls "knob" ]
+      [ HH.span [ cls "dial", HP.style ("--turn:" <> show (-135.0 + 270.0 * (value - lo) / (hi - lo)) <> "deg") ]
+          [ HH.span [ cls "tick" ] [] ]
+      , HH.input
+          [ HP.type_ HP.InputRange
+          , HP.min lo
+          , HP.max hi
+          , HP.step (HP.Step step)
+          , HP.value (show (Int.round value))
+          , HP.title label
+          , HE.onValueInput act
+          , HE.onValueChange \_ -> CommitKiss
+          ]
+      , HH.span [ cls "legend" ] [ HH.text label ]
+      , HH.span [ cls "reading" ] [ HH.text reading ]
+      ]
 
 -- | What is playing: the sleeve and its record, a plain black sleeve
 -- | when the library has no cover, so the text beside it never shifts;
@@ -149,7 +216,7 @@ tabs :: forall m. State -> H.ComponentHTML Action () m
 tabs st =
   HH.div [ cls "pb-tabs" ]
     [ tab TabVolume "level" "Show the level"
-    , tab TabModes "sliders" "Show shuffle, repeat, single, consume and album mode"
+    , tab TabModes "sliders" "Show shuffle, repeat, single, consume and Kissaten mode"
     ]
   where
   tab t glyph title =
@@ -204,8 +271,9 @@ transport st =
   playTitle = if st.status.state == Playing then "Pause" else "Play"
 
 -- | The playback switches. Four are MPD's own state, which every page
--- | sees and any page can change. The fifth, album mode, is this
--- | browser's: it changes what an add from the library sends (Album).
+-- | sees and any page can change. The fifth, Kissaten mode, is this
+-- | browser's: it changes what an add from the library sends (Album),
+-- | slows the level, lengthens the fades, and opens the drawer.
 -- |
 -- | Consume is the open mouth: each track is eaten off the queue as it
 -- | finishes.
@@ -218,23 +286,10 @@ switches st =
     , mpd "pacman" "Consume: each track leaves the queue once it has played" "consume" st.status.consume
     , HH.button
         [ classes ([ "sw" ] <> (if st.albumMode then [ "on" ] else []))
-        , HP.title "Album mode: adds from the library go in as whole albums, each track once, its best copy, in playing order"
+        , HP.title "Kissaten mode: adds from the library go in as whole albums, each track once, its best copy, in playing order; the level follows the fader slowly; and a change of track fades out and in. Its two knobs open above the bar."
         , HE.onClick \_ -> ToggleAlbumMode
         ]
         [ icon "album" ]
-    -- The crossfade length. One press steps to the next choice and
-    -- round to off. It is MPD's own setting, so every page shows it.
-    , HH.button
-        [ classes ([ "sw", "blend" ] <> (if st.status.xfade > 0 then [ "on" ] else []))
-        , HP.title
-            ( if st.status.xfade > 0 then "Crossfade: each track fades into the next over " <> show st.status.xfade <> " seconds. Press to change."
-              else "Crossfade is off: tracks follow one another with no overlap. Press to turn it on."
-            )
-        , HE.onClick \_ -> CycleCrossfade
-        ]
-        [ icon "blend"
-        , HH.span [ cls "secs" ] [ HH.text (if st.status.xfade > 0 then show st.status.xfade else "") ]
-        ]
     ]
   where
   mpd glyph title command on =
@@ -299,8 +354,12 @@ level st = case shownVolume st of
   Nothing -> HH.div [ cls "pb-level none" ] []
   Just v ->
     let
+      -- v is what was asked for and is where the cap sits. at is what
+      -- is sounding: the wedge is lit up to it and the figures count
+      -- it, so a change is seen creeping toward the cap.
+      at = fromMaybe v (soundingVolume st)
       pct =
-        if span > 0 then clamp 0.0 100.0 (toNumber (max volumeFloor v - volumeFloor) / toNumber span * 100.0)
+        if span > 0 then clamp 0.0 100.0 (toNumber (max volumeFloor at - volumeFloor) / toNumber span * 100.0)
         else 0.0
     in
       HH.div [ cls "pb-level" ]
@@ -333,7 +392,7 @@ level st = case shownVolume st of
             -- While the field has focus it shows what is being typed, so
             -- a report from MPD landing between keystrokes cannot
             -- rewrite it.
-            , HP.value (fromMaybe (show v) st.volText)
+            , HP.value (fromMaybe (show at) st.volText)
             , HP.title "Type a level"
             , HE.onFocus \_ -> VolumeFocus
             , HE.onValueInput VolumeText

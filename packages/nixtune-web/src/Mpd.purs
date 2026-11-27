@@ -27,6 +27,7 @@ module Mpd
   , parseSticker
   , parseStickers
   , quote
+  , songYear
   , songTitle
   , songLine
   , fileFormat
@@ -519,3 +520,11 @@ clock n =
   in
     if h > 0 then Int.toStringAs Int.decimal h <> ":" <> two m <> ":" <> two s
     else Int.toStringAs Int.decimal m <> ":" <> two s
+
+-- | The year to print for a track: when the recording first came out
+-- | where the file says (OriginalDate), and otherwise the date of the
+-- | release the file is from.
+songYear :: Song -> Maybe String
+songYear s = String.take 4 <$> case s.originalDate of
+  Just d | d /= "" -> Just d
+  _ -> s.date

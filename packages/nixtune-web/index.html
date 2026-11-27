@@ -6,7 +6,7 @@
      anything. Without it every inset is zero, and as a home-screen app
      the bottom of the player bar sat under the system's home indicator. -->
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="dark">
+<meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#131415">
 <title>nixtune</title>
 <!-- The tab icon, drawn here rather than shipped as a file: an SVG data
@@ -66,9 +66,26 @@
   --tui-sh-a: 0.55;
   --tui-grain: 0.35;
   --tui-focus: #e8e6e1;
+  --tui-rubber: #18191b;   /* a key: black rubber, cream by day */
+  --tui-lit: var(--tui-warm); /* a key's legend with its backlight on */
+}
+/* DAY. The page follows the system: aluminium with cream keys when the
+   system is set light, graphite otherwise. data-finish on the html
+   element overrides the system either way. */
+@media (prefers-color-scheme: light) {
+  :root:not([data-finish]) {
+    color-scheme: light;
+    --tui-desk: #d8d7d2; --tui-face: #e6e6e2; --tui-face-hi: #f2f2ef; --tui-well: #d3d4d0;
+    --tui-ink: #1b1c1e; --tui-ink-2: #4b4d51; --tui-ink-3: #6c6e72;
+    --tui-cap: #1e1f21; --tui-cap-ink: #efede8;
+    --tui-hl: rgb(255 255 255 / 0.9); --tui-sh: 24 25 28; --tui-sh-a: 0.24; --tui-grain: 0.5;
+    --tui-focus: #1b1c1e; --tui-rubber: #efe6d0; --tui-lit: #b3541a;
+  }
 }
 [data-finish="aluminium"] {
   color-scheme: light;
+  --tui-rubber: #efe6d0;
+  --tui-lit: #b3541a;
   --tui-desk: #d8d7d2;
   --tui-face: #e6e6e2;
   --tui-face-hi: #f2f2ef;
@@ -1005,6 +1022,119 @@ input::placeholder { color: var(--tui-ink-3); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0s !important; }
   .pane .list li.song, .error, .libnote, .dot.wait, .mode.clear.armed::after { animation: none; }
+}
+
+/* ============================================================
+   RUBBER KEYS, THE FADER, THE DRAWER
+   ============================================================
+   KEYS. Every key is a rectangle of matte rubber, black by night and
+   cream by day, except the ones whose shape says what they are: the
+   round play key and the knobs. A key has no lamp. A key that is on
+   has its legend lit from behind, and so does the position's cap.
+   A latched key does not stay down; the light is what says it is on. */
+button, .tab, .segbtn, .segbtn:not(.on), .sw, .pb-tab, .pb-level .mute, .playerbar .tr, .mode, .reset {
+  border-radius: 5px;
+  background: radial-gradient(120% 85% at 50% -10%, rgb(255 255 255 / .07), transparent 60%) var(--tui-rubber);
+  box-shadow: inset 0 1px 0 var(--tui-hl), inset 0 -2px 3px rgb(var(--tui-sh) / calc(var(--tui-sh-a) * .6)), 0 2px 0 color-mix(in oklab, var(--tui-rubber) 55%, rgb(var(--tui-sh))), 0 3px 5px -1px rgb(var(--tui-sh) / var(--tui-sh-a));
+}
+button.ghost, .grip, .crumb, .colclear, .val .grow, .tracks .cells, .list .grow, .list li .grow, .rail button, .veto:not(.mine) { background: transparent; box-shadow: none; }
+.mode.on, .segbtn.on, .tab.current, .sw.on, .pb-tab.on, .pb-level .mute.on, .mode.lossless.on, .reset.live {
+  transform: none;
+  background: radial-gradient(120% 85% at 50% -10%, rgb(255 255 255 / .07), transparent 60%) var(--tui-rubber);
+  box-shadow: inset 0 1px 0 var(--tui-hl), inset 0 -2px 3px rgb(var(--tui-sh) / calc(var(--tui-sh-a) * .6)), 0 2px 0 color-mix(in oklab, var(--tui-rubber) 55%, rgb(var(--tui-sh))), 0 3px 5px -1px rgb(var(--tui-sh) / var(--tui-sh-a));
+  color: var(--tui-lit); text-shadow: 0 0 8px rgb(var(--tui-warm-ch) / .7);
+}
+.mode.on svg, .segbtn.on svg, .sw.on svg, .pb-tab.on svg, .reset.live svg { filter: drop-shadow(0 0 4px rgb(var(--tui-warm-ch) / .85)); }
+.pb-level .mute.on { color: var(--tui-red); }
+.pb-level .mute.on svg { filter: drop-shadow(0 0 4px color-mix(in oklab, var(--tui-red) 80%, transparent)); }
+button:active:not(:disabled), .playerbar .tr.scrub { transform: translateY(2px); box-shadow: var(--tui-pressed); }
+button.ghost:active, .grip:active, .crumb:active, .colclear:active, .val .grow:active, .tracks .cells:active, .list .grow:active, .rail button:active { transform: none; box-shadow: none; }
+.sw::after, .pb-level .mute::after, .mode.on::after, .reset.live::after, .tab::before { content: none; display: none; }
+.sw, .pb-tab, .pb-level .mute { width: 2.9rem; height: 2.3rem; border-radius: 5px; }
+.playerbar .tr { width: 3rem; height: 2.5rem; border-radius: 5px; }
+.playerbar .tr.play { width: 3.1rem; height: 3.1rem; border-radius: 50%; background: var(--tui-cap); box-shadow: 0 2px 0 color-mix(in oklab, var(--tui-cap) 60%, rgb(var(--tui-sh))), var(--tui-raised); }
+button.primary { background: var(--tui-cap); color: var(--tui-cap-ink); }
+.pb-level .steps button { height: 1.1rem; }
+.progress input[type=range]::-webkit-slider-thumb { background: radial-gradient(circle at 50% 50%, var(--tui-warm) 0 28%, var(--tui-rubber) 34%); box-shadow: 0 0 9px rgb(var(--tui-warm-ch) / .6), var(--tui-raised); }
+.progress input[type=range]::-moz-range-thumb { background: radial-gradient(circle at 50% 50%, var(--tui-warm) 0 28%, var(--tui-rubber) 34%); box-shadow: 0 0 9px rgb(var(--tui-warm-ch) / .6), var(--tui-raised); }
+
+/* The three column keys can be dragged along their row. The one in
+   the hand follows it; the others step aside when it passes. */
+.seg.cols .segbtn { touch-action: none; transition: transform 160ms var(--settle); }
+.seg.cols .segbtn.held { position: relative; z-index: 2; transition: none; filter: brightness(1.25); cursor: grabbing; }
+
+/* THE FADER. A long slot with a wide cap of charred cedar, the shou
+   sugi ban of open-spro, with a lit line across its middle. Tall
+   enough to take hold of without aiming. The wedge behind it is lit
+   as far as the level has got. */
+.pb-level .slot, .pb-level .slot input[type=range] { height: 3.3rem; }
+.pb-level .wedge { height: 1.5rem; }
+.pb-level .slot::before { content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 4px; margin-top: -2px; border-radius: 2px; background: var(--tui-well); box-shadow: var(--tui-inset); }
+.pb-level .slot input[type=range]::-webkit-slider-runnable-track { height: 1.5rem; }
+.pb-level .slot input[type=range]::-moz-range-track { height: 1.5rem; }
+.pb-level .slot input[type=range]::-webkit-slider-thumb {
+  width: 1.75rem; height: 3.1rem; margin-top: -.8rem; border: 0; border-radius: 3px;
+  background: linear-gradient(90deg, transparent 0 46%, var(--tui-warm) 46% 54%, transparent 54%), linear-gradient(180deg, rgb(255 255 255 / .18), transparent 18%, transparent 80%, rgb(0 0 0 / .35)), url("data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBAUEBAYFBQUGBgYHCQ4JCQgICRINDQoOFRIWFhUSFBQXGiEcFxgfGRQUHScdHyIjJSUlFhwpLCgkKyEkJST/2wBDAQYGBgkICREJCREkGBQYJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCT/wAARCABYADQDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDgj4Ev3c/6bZ5+p5/Snj4dXr/N9vs8/Q086jqe/K2kwJ6fuzVhNR1B/mNpPu7/ACYrgcq38y/A91UcJ/K/xKn/AArrUck/arVwPQtz+lTH4Z37H/j+s06ZyTxT21jUchRa3bnp90DFKdT1M8Jp91j3ZR/Wk51v5l+A1Qwj+y/xLdh8LLZxm61oe4iUf1NdXoGjaP4ayto8jEnl3PJP1riYbvWix2abJn1Mqj+tWCfEEpI+wxoT033CY/nWFSNSekpfkdNJUIawg/uZ6SdWXPEq/hRXmRsPEf8Azy09fbzlorL6uv5ka+1X8j+4ofYXdSVu2yDyBEcilltJg4McsuRx9w8VoyXezC/ZouAB96Tj/wAe61CZWZcC0g49TJn/ANCr0eZnlKK/q5nmwlyMXD57/uzTDZTDOJZMj/pma0PPbBAtIM+zSZ/9CpjTSq2Ps8H/AH3J/wDFUuZlci/q5SWzulUlZZwT6RsP6UJDdo3zPdoM43bGP6AVeiuZAc/ZIScf89ZR/JqHvZHJAskx6C6mH/s1LmY+VLq/xIvssx/5er4+/kPRUn2r+9Z8/wDX3L/jRU3ZVo9/zNT5g2DbXX1+3xj+lDxs7c214Cf+n+P/AArLMdtwBN3/AOfhP/iKXZbdPNP/AIEx/wDxNTy/1/TNef8ArT/I0xuXK/Zr8f8Ab/H/AIUwlg+1re+H/cQj/wAKpRx2jZ+d/wALmH/4mmtaRuf3c6jngNLC2f5UuX+v6Y3N9L/h/kasHmZJFtcsR66lEP8A2WmlZw2Tbsin11VM/wDoNUY7eOLAMwPrmeBcfpUnkxYz5zAei3MH+FJxX9f8ONSb7/18i4qPj/Uv/wCDaP8A+JoqBbOBhnzJT/292/8A8TRU2X9f8OVzPz/r5Fb+1bc8/Z4/++P/ALGmjV7UdbaPj1QVjDVEJwY5z7bTSjUYweBcZPtW3szm9t5m1/bNkePskK++0/41YTWdOQcwxMBjnaQf1asAX0KDez3B9iOlQvqUBPyySgH1B/wo9mL23mjpP7X0xuX0+LjocH/4unpq+l7SfsSg/wC7/wDZ1zg1JGUAXEg/4Cf8KUantJxcSH6J/wDWqXTLVQ3jqemDpZp+Cn/4uisWPVsrn7VIPqv/ANailyD9oiql+ksgCWZ544jb/GrkaTlSP7JlYA5ysTH+tb0ltrTMUfTdCnX18oL/ACNRGzucnzfDOlynuUd1/lV86M/Zz6/l/wAOYgs9QlA2aFeYHTbC/wDjTH0zUFO46Ff+n+qfFbMlnMrD/imAOekV3KP6VL5U/CLoGoR45Ij1OQfzpc/9f0x8j2/r8jKitbuOPa3h++DHgfupCasR6JrLEtFoGqjP/TJl/nWjbm48wRDQ9Udicf8AIVkP8hW5DoN1Io3aDGc95tQnbFQ5pf1/wTRRl/X/AAxzQ0DxAoA/sTUB+VFdcvhq72groGjEH1upaKnnX9f8OPU8+Nn4SKnbc3G713EU06f4fHI1aVB12q7E0UV2ez82cLrr+RfcO+zaEMbdXu/qZGH9aja30lGyuvXQPf8AfEYooo5PNi9sv5V/XzHxJpAcF/Ed9tPbzG/xrdgbwZsVZ9R1KdiMFvNlxRRUSp+bNI1tPhRBNL4JZ/l1DUlAGMNJJmiiil7LzZXt/wC6vuP/2Q==") center / cover;
+  box-shadow: 0 0 0 1px rgb(0 0 0 / .55), 0 3px 0 #120b07, 0 6px 10px -2px rgb(var(--tui-sh) / .8), 0 0 10px rgb(var(--tui-warm-ch) / .25);
+}
+.pb-level .slot input[type=range]::-moz-range-thumb {
+  width: 1.75rem; height: 3.1rem; border: 0; border-radius: 3px;
+  background: linear-gradient(90deg, transparent 0 46%, var(--tui-warm) 46% 54%, transparent 54%), linear-gradient(180deg, rgb(255 255 255 / .18), transparent 18%, transparent 80%, rgb(0 0 0 / .35)), url("data:image/jpeg;base64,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") center / cover;
+  box-shadow: 0 0 0 1px rgb(0 0 0 / .55), 0 3px 0 #120b07, 0 6px 10px -2px rgb(var(--tui-sh) / .8), 0 0 10px rgb(var(--tui-warm-ch) / .25);
+}
+
+/* THE DRAWER. Kissaten mode's knobs, in a row above the bar while the
+   mode is on. A knob's cap does not turn its sheen, only its line. */
+.playerbar { grid-template-areas: "drawer drawer drawer" "tabs aux aux" "seek seek seek" "now now transport"; }
+.drawer { grid-area: drawer; display: flex; align-items: center; flex-wrap: wrap; gap: .6rem 1.4rem; padding: .35rem .25rem .7rem; margin-bottom: .45rem; border-bottom: 1px solid var(--tui-seam); box-shadow: 0 1px 0 var(--tui-hl); animation: arrive 320ms var(--ease) backwards; }
+.drawer-name, .knob .legend { font: 500 .68rem/1.4 var(--sans); letter-spacing: .09em; text-transform: uppercase; color: var(--tui-ink-2); }
+.drawer-name { color: var(--tui-lit); text-shadow: 0 0 8px rgb(var(--tui-warm-ch) / .6); }
+.drawer-note { flex: 1 1 12rem; min-width: 0; font-size: .8rem; color: var(--tui-ink-2); }
+.knob { position: relative; display: grid; grid-template-columns: 3rem auto; grid-template-rows: auto auto; column-gap: .65rem; align-items: center; cursor: ew-resize; }
+.knob .dial { grid-row: 1 / 3; position: relative; width: 3rem; height: 3rem; border-radius: 50%; background: radial-gradient(circle at 38% 30%, rgb(255 255 255 / .13), transparent 55%) var(--tui-rubber); box-shadow: inset 0 1px 0 var(--tui-hl), 0 0 0 3px var(--tui-well), 0 0 0 4px var(--tui-hl), 0 4px 0 color-mix(in oklab, var(--tui-rubber) 50%, rgb(var(--tui-sh))), 0 8px 12px -3px rgb(var(--tui-sh) / .7); }
+.knob .tick { position: absolute; left: 50%; top: .22rem; width: 3px; height: .8rem; margin-left: -1.5px; border-radius: 2px; background: var(--tui-warm); box-shadow: 0 0 6px rgb(var(--tui-warm-ch) / .8); transform-origin: 50% 1.28rem; transform: rotate(var(--turn)); }
+.knob .legend { align-self: end; }
+.knob .reading { align-self: start; font: .85rem var(--mono); color: var(--tui-ink); min-width: 4.6rem; }
+.knob input[type=range] { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; opacity: 0; cursor: ew-resize; touch-action: pan-y; }
+.knob:focus-within .dial { outline: 2px solid var(--tui-focus); outline-offset: 5px; }
+.curve { position: relative; flex: none; width: 5.6rem; height: 3rem; border-radius: 4px; background: var(--tui-vfd-bg); box-shadow: var(--tui-inset); }
+.curve .trace { position: absolute; inset: .35rem; background: linear-gradient(to top, rgb(var(--tui-warm-ch) / .25), var(--tui-warm)); filter: drop-shadow(0 0 4px rgb(var(--tui-warm-ch) / .6)); }
+
+/* THE STATUS STRIP: what the library is showing and what can be done
+   with it, above the columns. */
+.page > .trackhead.status, .page > .libnote { flex: none; width: 100%; max-width: none; margin-left: 0; margin-right: 0; }
+.trackhead.status { justify-content: flex-start; }
+.trackhead.status .grow-space { flex: 1 1 0; }
+.page > .libnote { margin-top: -.35rem; margin-bottom: 0; }
+.trackhead.status .crumb-static { color: var(--tui-ink); font-weight: 600; }
+
+@media (min-width: 56rem) {
+  .playerbar { grid-template-areas: "drawer drawer drawer" "now transport aux" "seek seek seek"; }
+  .pb-level, .playerbar.tab-modes .pb-level { flex: 0 1 24rem; }
+}
+@media (min-width: 76rem) { .pb-level, .playerbar.tab-modes .pb-level { flex-basis: 32rem; } }
+@media (max-width: 46rem) {
+  /* Stacked, the open column is as tall as its rows and no taller, up
+     to the share the divider gives it. */
+  .columns { max-height: var(--fit); }
+}
+@media (max-width: 40rem) {
+  .sw, .pb-tab, .pb-level .mute { width: 2.6rem; height: 2.15rem; }
+  .playerbar .tr { width: 2.7rem; height: 2.3rem; }
+  .playerbar .tr.play { width: 2.8rem; height: 2.8rem; }
+  .pb-level .slot, .pb-level .slot input[type=range] { height: 3rem; }
+  .pb-level .slot input[type=range]::-webkit-slider-thumb { width: 2rem; height: 2.8rem; margin-top: -.65rem; }
+  .pb-level .slot input[type=range]::-moz-range-thumb { width: 2rem; height: 2.8rem; }
+  .trackhead.status .albumchip { display: none; }
+  .trackhead.status .grow-space { display: none; }
+  .trackhead.status button { padding: .4rem .55rem; }
+  .trackhead .dest { flex: 1 1 4rem; }
+  .drawer { gap: .5rem .9rem; padding-bottom: .5rem; }
+  .drawer-note, .drawer-name { display: none; }
+  .knob { grid-template-columns: 2.5rem auto; }
+  .knob .dial { width: 2.5rem; height: 2.5rem; }
+  .knob .tick { transform-origin: 50% 1.03rem; }
+  .curve { width: 4.2rem; height: 2.5rem; }
 }
 </style>
 <script defer src="index.js"></script>

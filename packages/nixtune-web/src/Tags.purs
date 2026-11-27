@@ -198,6 +198,15 @@ toggleColumn axis = do
   reload
   sync
 
+-- | The columns in a new order. A column narrows the ones to its right,
+-- | so every column is asked for again; what was chosen in each stays
+-- | chosen.
+reorderColumns :: forall o m. MonadAff m => M o m Unit
+reorderColumns = do
+  cancelLibrary
+  reload
+  sync
+
 -- | The lossless switch. It is a term of every filter, so everything is
 -- | asked for again.
 toggleLossless :: forall o m. MonadAff m => M o m Unit

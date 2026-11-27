@@ -10,6 +10,7 @@ import Prelude
 import Browse (Axis, Browser, Widths, emptyBrowser, tagOf)
 import Caps (Caps, Station)
 import Data.Array as Array
+import Data.Int as Int
 import Data.Maybe (Maybe(..), isJust, maybe)
 import Data.Foldable (lookup)
 import Data.String (Pattern(..), indexOf, split, trim)
@@ -99,6 +100,22 @@ data Divider = BetweenColumns Axis Axis | UnderColumns
 -- |   widths   the columns' weights and
 -- |   split    the columns' share of the height, both as they were at
 -- |            the grab, so the drag is reckoned from a fixed start
+-- | A column button being dragged along its row to change the order of
+-- | the columns: where the pointer went down, how far it has moved since
+-- | the last swap, and whether it has moved far enough to be a drag and
+-- | not a press.
+type ColDrag =
+  { axis :: Axis
+  , start :: Number
+  , dx :: Number
+  , moved :: Boolean
+  , subs :: Array H.SubscriptionId
+  }
+
+-- | Kissaten mode's two settings: how long a fade takes, in
+-- | milliseconds, and its shape, 0 (a straight line) to 100.
+type Kiss = { fade :: Int, shape :: Int }
+
 type Resize =
   { divider :: Divider
   , start :: Number
@@ -388,6 +405,12 @@ type State =
   , libNote :: Maybe String
   -- A divider being dragged.
   , resize :: Maybe Resize
+  -- A column button being dragged to reorder the columns, and whether
+  -- the press that ends a drag is still to be ignored as a toggle.
+  , colDrag :: Maybe ColDrag
+  , colMoved :: Boolean
+  -- Kissaten mode's fade time and shape. This browser's, like the mode.
+  , kiss :: Kiss
   -- The Rooms view: one socket per declared room while it is open, a
   -- "bring it here" waiting for this room to join before the other one
   -- is silenced, and a Silence waiting for its second press.
@@ -459,6 +482,9 @@ initial =
   , dest: ToQueue
   , libNote: Nothing
   , resize: Nothing
+  , colDrag: Nothing
+  , colMoved: false
+  , kiss: kissDefault
   , rooms: []
   , soft: { phase: Level, waiting: [], token: 0, level: Nothing }
   , roomBring: Nothing
@@ -572,7 +598,12 @@ data Action
   -- sent through the ease. Command is for the ones that do not.
   | Transport String
   -- The crossfade length, stepped round its choices.
-  | CycleCrossfade
+  | SetKissFade String
+  | SetKissShape String
+  | CommitKiss
+  | GrabCol Axis Event
+  | DragCol Event
+  | DropCol
   -- A line from the volume helper.
   | VolChunk String
   | ToggleAlbumMode
@@ -678,10 +709,6 @@ unmuteFloor = 20
 volumeSendMs :: Number
 volumeSendMs = 60.0
 
--- | The crossfade lengths the bar's control steps round, in seconds.
-crossfadeChoices :: Array Int
-crossfadeChoices = [ 0, 3, 6, 9, 12 ]
-
 -- | How long the page waits for the helper to say the level is down
 -- | before sending the commands anyway, how long it waits for MPD to
 -- | report the player changed before asking for the rise anyway, and how
@@ -695,6 +722,38 @@ softRiseMs = 1500.0
 
 softHoldMs :: Number
 softHoldMs = 1400.0
+
+-- | The same two waits in Kissaten mode, where the fade is as long as
+-- | its knob says: long enough for the fade to finish, and a little.
+softAckFor :: State -> Number
+softAckFor st = if st.albumMode then Int.toNumber st.kiss.fade + 900.0 else softAckMs
+
+softHoldFor :: State -> Number
+softHoldFor st = if st.albumMode then Int.toNumber st.kiss.fade + 500.0 else softHoldMs
+
+-- | Kissaten mode. The damper is how long the level takes to follow the
+-- | fader, in milliseconds; the fade is how long the level takes to go
+-- | down before a change of what is playing and to come back after it,
+-- | and the length MPD overlaps one track's end with the next's start.
+kissDamperMs :: Int
+kissDamperMs = 2800
+
+kissDefault :: Kiss
+kissDefault = { fade: 2500, shape: 35 }
+
+kissFadeLeast :: Int
+kissFadeLeast = 500
+
+kissFadeMost :: Int
+kissFadeMost = 8000
+
+kissKey :: String
+kissKey = "nixtune.kissaten"
+
+-- | How far a column button is dragged before it changes places with
+-- | its neighbour, in pixels: about one button.
+colSwapPx :: Number
+colSwapPx = 42.0
 
 maxVolumeOf :: State -> Int
 maxVolumeOf st = maybe 100 _.maxVolume st.caps

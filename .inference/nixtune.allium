@@ -724,6 +724,24 @@
 --      the real card, the cget control name on other cards, the systemd
 --      path unit, shellcheck.
 --
+--  43. THE PAGE CAN TUNE THE MOTION, AND A FADE HAS A SHAPE. Amends 42
+--      d and e. A fifth request, `tune DAMPER_MS FADE_MS SHAPE`, writes
+--      the file `tune`; `tune` alone removes it. The follower reads it
+--      and takes up a change at once.
+--        a. DAMPER_MS is the time the weight takes to cover 95% of a
+--           person's move (stiffness 4.74 / seconds). Without `tune` it
+--           is about 1.4 s.
+--        b. Going quiet and coming back are no longer the spring. Each
+--           is a fade of FADE_MS (without `tune`: transitions.fadeOutMs
+--           and fadeInMs) from where the level is to where it is going,
+--           along x^a / (x^a + (1-x)^a), a = 1 + 0.03 * SHAPE. SHAPE 0
+--           is a straight line in decibels; 35 is the default. The 48
+--           dB span, the mute at the bottom and "ok dip" at the mute
+--           stand.
+--        c. `dip` waits for the level for the fade time plus 1.5 s.
+--      nixtune-page.allium P52 says when the page sends it. Tested
+--      against the mock card only.
+--
 -- Earlier decisions still in force: AirPlay on, UPnP off until upmpdcli
 -- builds, hardware facts from the datasheet and the kernel source. "SD
 -- card on oracle's boot path" holds for the fleet's row until it moves to
