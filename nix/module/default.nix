@@ -20,8 +20,9 @@
 #   library.nix    the NFS export, mounted read-only at /srv/music
 #   database.nix   what MPD indexes, and dropping its database when the
 #                  export changes
-#   volume.nix     writing the hardware volume, which MPD cannot do on the
-#                  DAC2 HD
+#   volume.nix     nixtune-deck: the sound between MPD and the card, the
+#                  level, every fade and crossfade, and the front door
+#                  every MPD client goes through
 #   art.nix        pulling cover art out of the files into a served cache
 #   ui.nix         nginx, websocat, capabilities.json, the page
 #   youtube.nix    fetching a YouTube track into the library and queueing it
@@ -130,11 +131,31 @@ in
       port = mkOption {
         type = types.port;
         default = 6600;
+        description = ''
+          The port MPD clients connect to: the page's MPD bridge, Home
+          Assistant, mpc, upmpdcli. On a host with a sound output and the
+          page, this is nixtune-deck's front door, which fades every
+          change of what is audible and says what the room is hearing;
+          MPD itself then listens on mpd.backendPort.
+        '';
+      };
+      backendPort = mkOption {
+        type = types.port;
+        default = 6599;
+        description = ''
+          Where MPD itself listens, on loopback only, while nixtune-deck
+          stands in front of it on mpd.port. Only the deck connects here.
+          Unused on a host without the deck.
+        '';
       };
       exposeOnLan = mkOption {
         type = types.bool;
         default = false;
-        description = "Let MPD clients on the LAN connect directly, in addition to the page.";
+        description = ''
+          Let MPD clients on the LAN (Home Assistant, a phone app) connect
+          on mpd.port, in addition to the page. With nixtune-deck running
+          they connect to its front door and MPD stays on loopback.
+        '';
       };
       maxVolume = mkOption {
         type = types.ints.between 0 100;
@@ -187,10 +208,17 @@ in
           happens: the device never reopens between tracks, and any two
           tracks can be crossfaded.
 
+          It is also what lets nixtune-deck carry the sound: with one
+          format, MPD's output is a stream into the deck, and the deck
+          fades and crossfades every skip, pause, seek and new queue from
+          the track's own sound, including a crossfade from the middle of
+          one track into another.
+
           The cost is that playback is no longer bit-perfect: a track
           whose rate is not the fixed one is resampled, by soxr at its
-          highest quality. Set this to false to get the bit-perfect path
-          back, and the clicks with it.
+          highest quality, and the deck applies the level to the samples.
+          Set this to false to get the bit-perfect path back, and with it
+          the clicks, and skips that cut instead of fading.
         '';
       };
       format = mkOption {
@@ -207,9 +235,12 @@ in
         type = types.nullOr (types.ints.between 0 30);
         default = 6;
         description = ''
-          Seconds of crossfade between one track and the next, set at
-          every MPD start, or null to leave whatever the page last chose.
-          The page's control changes it until the next start.
+          Seconds of crossfade between one track and the next when a
+          track reaches its end, outside Kissaten mode, or null to leave
+          MPD's setting alone. nixtune-deck holds MPD to this number: it
+          is set at every MPD start, and the deck sets it back whenever
+          anything else changes it. In Kissaten mode the deck sets it to
+          the Kissaten fade, in whole seconds, instead.
         '';
       };
       replayGain = mkOption {
@@ -234,14 +265,20 @@ in
         type = types.ints.between 60 5000;
         default = 320;
         description = ''
-          How long the level takes to ease down before the page changes
-          what is playing: a skip, a pause, a seek, a new queue.
+          Outside Kissaten mode: how long what is playing takes to fade
+          out when something changes what plays (a skip, a pause, a seek,
+          a new queue), from its own sound. Only with seamless on, where
+          the deck carries the sound.
         '';
       };
       fadeInMs = mkOption {
         type = types.ints.between 60 10000;
         default = 900;
-        description = "How long the level takes to ease back up afterwards.";
+        description = ''
+          Outside Kissaten mode: how long the new sound takes to fade in.
+          It starts the moment MPD sends it, while what was playing is
+          still fading out, so the two overlap.
+        '';
       };
     };
 

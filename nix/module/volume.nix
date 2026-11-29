@@ -1,4 +1,5 @@
-# The level, and every change of what is audible: nixtune-deck.
+# The audio path, the level, and every change of what is audible:
+# nixtune-deck.
 #
 # ============================================================================
 # WHY THERE IS A PROCESS HERE AT ALL
@@ -8,55 +9,73 @@
 # through snd_mixer_selem_set_playback_dB_all whenever the control's range
 # is wider than 24 dB, and on this card every such write lands on raw 0,
 # the TLV mute, and stays there (measured 2026-10-30; nixtune.allium
-# decision 14). amixer writes the same card correctly. MPD still READS the
-# control correctly and reports every change through its "mixer" idle
-# event.
+# decision 14). amixer writes the same card correctly.
 #
 # MPD also has no fade for a skip, a pause, a seek or a replaced queue:
 # each one is a cut, mid-waveform, and the next sound starts at full level.
+# And MPD cannot crossfade on request at all. Its crossfade only happens
+# at the natural end of a track, its range command refuses the song that
+# is playing, and it has one decoder.
 #
 # ============================================================================
-# ONE AUTHORITY, ON THE PLAYER (nixtune-deck.allium)
+# THE DECK CARRIES THE SOUND (nixtune-deck.allium)
 # ============================================================================
 #
-# nixtune-deck is the only thing that moves the level and the only thing
-# that sends MPD a command that changes what is audible. A page says what
-# it wants on a websocket at /volume and the deck decides when it happens:
+# With seamless on (the default), MPD's one output is a pipe output: MPD
+# runs `nixtune-deck feed`, which hands the deck the read end of MPD's
+# pipe and exits, and the deck reads MPD's samples directly, 32-bit float
+# at the seamless rate. The deck mixes them and writes the card through
+# aplay.
 #
-#   level N            the level wanted; the deck moves the card there in
-#                      its own decibel steps, like a weight on a spring
-#   cut K + K lines    MPD commands that change what is audible; the deck
-#                      fades the level down, runs them on its own MPD
-#                      connection, waits until MPD is seen playing the new
-#                      sound, and fades back up
-#   hold / release     a scrub: stay down until it is over
+# MPD's pipe output has no clock of its own and writes as fast as it is
+# read, so the deck keeps the next stretch of the track in hand: as long
+# as the fade out, plus 200 ms. A skip, a pause, a seek or a new queue
+# then fades the track out using that stretch of its own sound, while the
+# new sound fades in over it the moment MPD sends it. In Kissaten mode the
+# two fades have the same length and shape and are equal-power, so a skip
+# is a crossfade from the middle of one track into the next, from one
+# decoder. The level is applied to the samples, in double precision, on a
+# weighted spring; the card's own control is set to 0 dB once and left.
+#
+# With seamless off (bit-perfect), nothing may touch the samples. The deck
+# then owns the level only, writing the card's control through one
+# long-running `amixer -s`, and a skip is MPD's own cut.
+#
+# ============================================================================
+# THE FRONT DOOR
+# ============================================================================
+#
+# The deck also takes MPD's port. MPD itself moves to mpd.backendPort on
+# loopback, where only the deck connects, and every MPD client goes
+# through the deck: the page's MPD bridge, Home Assistant, mpc in the
+# AirPlay hooks and the library timer, upmpdcli, the multiroom coordinator.
+# Almost everything passes through byte for byte. A skip, a pause, a seek
+# or a clear from any of them fades exactly as one from the page does;
+# setvol, volume and getvol are the deck's level (so Home Assistant no
+# longer mutes the DAC2 HD); and status and currentsong say the song the
+# room is hearing and how far into it, not MPD's, which runs ahead by the
+# stretch the deck holds. A pause is answered once the fade is over and
+# the card is free, which is what lets the AirPlay hook pause MPD and hand
+# the card to AirPlay.
+#
+# ============================================================================
+# THE PAGES' SIDE DOOR
+# ============================================================================
+#
+# A page also talks to the deck directly, on a websocket at /volume:
+#
+#   level N            the level wanted
+#   cut K + K lines    MPD commands that change what is audible, run as one
+#                      change (a new queue: clear, add, play, in one fade)
+#   hold / release     a scrub: what comes after the cuts stays silent
+#                      until release
 #   kissaten, fade,    Kissaten mode and its fade, held by the deck, the
 #   curve              same for every page, kept across restarts
 #
-# This replaces the shell helper and the page's own dip and rise (the
-# `soft` machinery). That design had two state machines with their own
-# timers, one in the browser and one in the shell, controlling one level,
-# and it let the level come back before MPD had carried the skip out:
-# the fade out, a moment of the old track at level, then the new one.
-#
-# The deck runs on the player, so a phone that locks, a tab that closes or
-# a wifi that roams half way through a change cannot leave the room silent
-# or half way: every wait in the deck has an end (nixtune-deck.allium,
-# config).
-#
-# The card is written through one long-running `amixer -s` (one process
-# for the life of the deck, not one per step). A host with no control of
-# its own (HDMI) gets MPD's software mixer through setvol instead.
-#
-# ============================================================================
-# WHO CAN USE IT
-# ============================================================================
-#
-# Anyone who can reach the page. That is the same reach the MPD websocket
-# already has, where a guest can queue and skip tracks, so this adds no
-# access that was not there. It is not a credential boundary and it is not
-# meant to be one. A cut may only carry the commands listed in the deck's
-# src/proto.rs, so a page cannot disturb the deck's own MPD connection.
+# Anyone who can reach the page can use it. That is the same reach the MPD
+# bridge already has, where a guest can queue and skip tracks, so it adds
+# no access that was not there. A cut may only carry the commands listed
+# in the deck's Requests module.
 {
   config,
   lib,
@@ -66,29 +85,48 @@
 let
   cfg = config.services.nixtune;
   out = cfg.output;
+  sm = cfg.seamless;
 
   # Whenever sound leaves the machine. The null output has nothing to ease.
   enabled = cfg.enable && cfg.ui.enable && out.kind == "alsa";
+  streaming = enabled && sm.enable;
   hardware = out.mixer != null;
 
   deck = pkgs.callPackage ../../packages/nixtune-deck { };
 
   stateDir = "/var/lib/nixtune-deck";
+  runtimeDir = "/run/nixtune-deck";
+  feedSocket = "${runtimeDir}/feed.sock";
 
-  deckPort = 8601;
+  pagesPort = 8601;
   bridgePort = 8602;
+
+  # The card's buffer: how far behind the deck's writes the room hears.
+  # Long enough that a garbage collection or a busy core never starves
+  # the card, short enough that a press is heard at once.
+  bufferMs = 150;
+
+  # services.nixtune.seamless.format, as rate:bits:channels.
+  formatParts = lib.splitString ":" sm.format;
+  rate = lib.elemAt formatParts 0;
+  bits = lib.elemAt formatParts 1;
+  channels = lib.elemAt formatParts 2;
 
   # The crossfade at the natural end of a track outside Kissaten mode. The
   # deck sets MPD's crossfade to it whenever MPD reports anything else, and
-  # to Kissaten mode's fade while that mode is on; nixtune-mpd-defaults sets
-  # the same number at each MPD start.
-  crossfadeOff = if cfg.seamless.enable then cfg.seamless.crossfade else null;
+  # to Kissaten mode's fade while that mode is on.
+  crossfadeOff = if sm.enable then sm.crossfade else null;
+
+  frontHost = if cfg.mpd.exposeOnLan then "0.0.0.0" else "127.0.0.1";
 
   deckArgs = [
-    "--listen"
-    "127.0.0.1:${toString deckPort}"
+    "run"
+    "--pages"
+    "127.0.0.1:${toString pagesPort}"
+    "--front"
+    "${frontHost}:${toString cfg.mpd.port}"
     "--mpd"
-    "127.0.0.1:${toString cfg.mpd.port}"
+    "127.0.0.1:${toString cfg.mpd.backendPort}"
     "--state-dir"
     stateDir
     "--fade-out-ms"
@@ -100,30 +138,73 @@ let
     "--crossfade-off"
     (toString crossfadeOff)
   ]
-  ++ (
-    if hardware then
-      [
-        "--amixer"
-        "${pkgs.alsa-utils}/bin/amixer"
-        "--card"
-        out.card
-        "--control"
-        out.mixer
-      ]
-    else
-      [ "--software" ]
-  );
+  ++ lib.optionals streaming [
+    "--feed"
+    feedSocket
+    "--rate"
+    rate
+    "--channels"
+    channels
+    "--sample"
+    (if bits == "16" then "s16" else "s32")
+    "--device"
+    out.device
+    "--aplay"
+    "${pkgs.alsa-utils}/bin/aplay"
+    "--buffer-ms"
+    (toString bufferMs)
+  ]
+  ++ lib.optionals hardware [
+    "--amixer"
+    "${pkgs.alsa-utils}/bin/amixer"
+    "--card"
+    out.card
+    "--control"
+    out.mixer
+  ];
 in
 {
-  options.services.nixtune.volume.path = lib.mkOption {
-    type = lib.types.nullOr lib.types.str;
-    readOnly = true;
-    internal = true;
-    default = if enabled then "/volume" else null;
-    description = ''
-      Where the page reaches nixtune-deck, or null on a host with no sound
-      output. Read by ui.nix for capabilities.json.
-    '';
+  options.services.nixtune = {
+    volume.path = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      readOnly = true;
+      internal = true;
+      default = if enabled then "/volume" else null;
+      description = ''
+        Where the page reaches nixtune-deck, or null on a host with no
+        sound output. Read by ui.nix for capabilities.json.
+      '';
+    };
+
+    deck = {
+      active = lib.mkOption {
+        type = lib.types.bool;
+        readOnly = true;
+        internal = true;
+        default = enabled;
+        description = ''
+          Whether nixtune-deck runs, and so stands in front of MPD on
+          mpd.port. Read by mpd.nix.
+        '';
+      };
+      streaming = lib.mkOption {
+        type = lib.types.bool;
+        readOnly = true;
+        internal = true;
+        default = streaming;
+        description = ''
+          Whether the deck carries the samples: MPD's output is a pipe
+          into the deck, and the deck writes the card. Read by mpd.nix.
+        '';
+      };
+      feedCommand = lib.mkOption {
+        type = lib.types.str;
+        readOnly = true;
+        internal = true;
+        default = "${lib.getExe deck} feed --socket ${feedSocket}";
+        description = "What MPD's pipe output runs. Read by mpd.nix.";
+      };
+    };
   };
 
   config = lib.mkMerge [
@@ -138,8 +219,14 @@ in
       };
       users.groups.nixtune-deck = { };
 
+      # MPD's pipe output runs `nixtune-deck feed` as MPD's user, which
+      # connects to the feed socket in the deck's runtime directory.
+      users.users.${config.services.mpd.user}.extraGroups = lib.mkIf streaming [ "nixtune-deck" ];
+
+      networking.firewall.allowedTCPPorts = lib.mkIf cfg.mpd.exposeOnLan [ cfg.mpd.port ];
+
       systemd.services.nixtune-deck = {
-        description = "nixtune: the level and every change of what is audible";
+        description = "nixtune: the audio path, the level and every change of what is audible";
         wantedBy = [ "multi-user.target" ];
         after = [
           "mpd.service"
@@ -153,14 +240,19 @@ in
           User = "nixtune-deck";
           Group = "nixtune-deck";
           StateDirectory = "nixtune-deck";
-          # The control device is owned by the audio group, and a system
-          # service has no seat for logind to grant an ACL to.
+          RuntimeDirectory = "nixtune-deck";
+          RuntimeDirectoryMode = "0750";
+          # The feed socket is made 0770, so MPD's user (in the group) can
+          # connect to it.
+          UMask = "0007";
+          # The card and its control are owned by the audio group, and a
+          # system service has no seat for logind to grant an ACL to.
           SupplementaryGroups = [ "audio" ];
           DeviceAllow = [ "char-alsa rw" ];
-          # The level is stepped every 10 ms while it moves. A library scan
-          # or an art extraction on the same four cores should not make it
-          # stutter.
-          Nice = -5;
+          # The deck writes the card every 10 ms while there is sound, and
+          # aplay, its child, inherits this. A library scan or an art
+          # extraction on the same four cores should not make it stutter.
+          Nice = -10;
           NoNewPrivileges = true;
           ProtectSystem = "strict";
           ProtectHome = true;
@@ -173,8 +265,21 @@ in
           RestrictAddressFamilies = [
             "AF_UNIX"
             "AF_INET"
+            "AF_INET6"
           ];
         };
+      };
+
+      # What reaches MPD as it starts reaches it through the deck's front
+      # door, so it starts after the deck. nixtune-mpd-defaults is ordered
+      # in mpd.nix, beside its own definition.
+      systemd.services.upmpdcli = lib.mkIf cfg.renderers.upnp.enable {
+        after = [ "nixtune-deck.service" ];
+        wants = [ "nixtune-deck.service" ];
+      };
+      systemd.services.nixtune-room = lib.mkIf cfg.multiroom.enable {
+        after = [ "nixtune-deck.service" ];
+        wants = [ "nixtune-deck.service" ];
       };
 
       # One browser websocket to one TCP connection to the deck.
@@ -184,7 +289,7 @@ in
         after = [ "nixtune-deck.service" ];
         wants = [ "nixtune-deck.service" ];
         serviceConfig = {
-          ExecStart = "${lib.getExe pkgs.websocat} -t -E ws-l:127.0.0.1:${toString bridgePort} tcp:127.0.0.1:${toString deckPort}";
+          ExecStart = "${lib.getExe pkgs.websocat} -t -E ws-l:127.0.0.1:${toString bridgePort} tcp:127.0.0.1:${toString pagesPort}";
           Restart = "always";
           RestartSec = 2;
           DynamicUser = true;

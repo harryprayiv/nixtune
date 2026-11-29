@@ -1,0 +1,246 @@
+-- | The samples: each source's buffered sound, the mix of a block from
+-- the engine's plan, and the card.
+--
+-- MPD sends 32-bit float samples, interleaved, at one fixed rate and
+-- channel count (services.nixtune.seamless). A block is mixed in double
+-- precision: each source's samples times an amplitude that moves in a
+-- straight line across the block from the plan's start to its end, which
+-- at 10 ms a block follows the engine's curves without a step anyone
+-- could hear. The sum is written to the card as 32-bit integers, or for
+-- a 16-bit output as 16-bit integers with triangular dither.
+--
+-- The card is written through aplay, one process for as long as there
+-- is sound, reading raw samples on its standard input. aplay owns the
+-- card's buffer, recovers from an underrun by itself, and lets go of the
+-- card when its input ends, which is how the deck hands the card to
+-- AirPlay or to a multiroom player.
+module Nixtune.Deck.Mixer
+  ( Sample (..)
+  , sampleBytes
+  , Buffers
+  , newBuffers
+  , addChunk
+  , dropSource
+  , takeFrames
+  , mixFrames
+  , Card (..)
+  , CardOut
+  , newCardOut
+  , cardOpen
+  , cardIsOpen
+  , cardWrite
+  , cardClose
+  ) where
+
+import Control.Concurrent (forkIO)
+import Control.Exception (SomeException, try)
+import Control.Monad (forM_, void, when)
+import Data.Bits (shiftL, shiftR, xor)
+import Data.ByteString qualified as BS
+import Data.ByteString.Internal qualified as BI
+import Data.ByteString.Unsafe qualified as BU
+import Data.Int (Int16, Int32)
+import Data.IORef
+import Data.Map.Strict qualified as M
+import Data.Sequence (Seq, ViewL (..), viewl, (|>))
+import Data.Sequence qualified as Seq
+import Data.Word (Word32)
+import Foreign.Marshal.Array (allocaArray)
+import Foreign.Marshal.Utils (fillBytes)
+import Foreign.Ptr (Ptr, castPtr)
+import Foreign.Storable (peekElemOff, pokeByteOff, pokeElemOff)
+import GHC.IO.FD (fdFD)
+import GHC.IO.Handle.FD (handleToFd)
+import Nixtune.Deck.Engine (SrcId)
+import System.Exit (ExitCode)
+import System.IO (BufferMode (..), Handle, hClose, hSetBinaryMode, hSetBuffering)
+import System.Posix.Internals (c_fcntl_write)
+import System.Process
+
+-- | What the card is written as.
+data Sample = S32 | S16
+  deriving stock (Eq, Show)
+
+sampleBytes :: Sample -> Int
+sampleBytes S32 = 4
+sampleBytes S16 = 2
+
+-- ---------------------------------------------------------------------
+-- Buffers
+-- ---------------------------------------------------------------------
+
+-- | Each source's sound not yet played, as the chunks it arrived in; the
+-- first may have been partly played already.
+newtype Buffers = Buffers (IORef (M.Map SrcId (Seq BS.ByteString)))
+
+newBuffers :: IO Buffers
+newBuffers = Buffers <$> newIORef M.empty
+
+addChunk :: Buffers -> SrcId -> BS.ByteString -> IO ()
+addChunk (Buffers r) sid bs = modifyIORef' r (M.alter (Just . maybe (Seq.singleton bs) (|> bs)) sid)
+
+dropSource :: Buffers -> SrcId -> IO ()
+dropSource (Buffers r) sid = modifyIORef' r (M.delete sid)
+
+-- | Take up to n bytes from a source, as slices of its chunks.
+takeFrames :: Buffers -> SrcId -> Int -> IO [BS.ByteString]
+takeFrames (Buffers r) sid n = do
+  m <- readIORef r
+  let go want q acc
+        | want <= 0 = (reverse acc, q)
+        | otherwise = case viewl q of
+            EmptyL -> (reverse acc, q)
+            c :< rest
+              | BS.length c <= want -> go (want - BS.length c) rest (c : acc)
+              | otherwise -> (reverse (BS.take want c : acc), BS.drop want c Seq.<| rest)
+  case M.lookup sid m of
+    Nothing -> pure []
+    Just q -> do
+      let (got, left) = go n q []
+      writeIORef r (M.insert sid left m)
+      pure got
+
+-- ---------------------------------------------------------------------
+-- Mixing
+-- ---------------------------------------------------------------------
+
+-- | Mix n frames of ch channels: for each part, its float samples (as
+-- slices) and the amplitude at the start and the end of the block. A part
+-- shorter than the block leaves silence after it. Returns the block in
+-- the card's sample format.
+mixFrames :: Sample -> IORef Word32 -> Int -> Int -> [([BS.ByteString], Double, Double)] -> IO BS.ByteString
+mixFrames fmt seed ch n parts =
+  allocaArray (n * ch) $ \(acc :: Ptr Double) -> do
+    fillBytes acc 0 (n * ch * 8)
+    forM_ parts $ \(slices, a0, a1) -> do
+      let slope = (a1 - a0) / fromIntegral n
+      frameRef <- newIORef (0 :: Int)
+      forM_ slices $ \slice -> do
+        base <- readIORef frameRef
+        let frames = min (n - base) (BS.length slice `div` (4 * ch))
+        BU.unsafeUseAsCString slice $ \p -> do
+          let src = castPtr p :: Ptr Float
+              total = frames * ch
+              -- k runs over the slice's samples; the gain moves once a
+              -- frame, at each frame's first channel.
+              loop !k !c !g
+                | k >= total = pure ()
+                | otherwise = do
+                    x <- peekElemOff src k
+                    let dst = base * ch + k
+                    old <- peekElemOff acc dst
+                    pokeElemOff acc dst (old + g * realToFrac x)
+                    if c + 1 == ch then loop (k + 1) 0 (g + slope) else loop (k + 1) (c + 1) g
+          loop 0 0 (a0 + slope * fromIntegral base)
+        writeIORef frameRef (base + frames)
+    BI.create (n * ch * sampleBytes fmt) $ \out -> do
+      let total = n * ch
+          loop k = when (k < total) $ do
+            v <- peekElemOff acc k
+            case fmt of
+              S32 -> pokeByteOff out (k * 4) (toS32 v)
+              S16 -> do
+                d <- dither seed
+                pokeByteOff out (k * 2) (toS16 v d)
+            loop (k + 1)
+      loop 0
+
+toS32 :: Double -> Int32
+toS32 v = fromIntegral (round (max (-1) (min 1 v) * 2147483647) :: Int)
+
+toS16 :: Double -> Double -> Int16
+toS16 v d = fromIntegral (max (-32768) (min 32767 (round (v * 32767 + d) :: Int)))
+
+-- | Triangular dither of one 16-bit step, from two uniform draws.
+dither :: IORef Word32 -> IO Double
+dither seed = do
+  a <- next
+  b <- next
+  pure (a - b)
+  where
+    next = do
+      x0 <- readIORef seed
+      let x1 = x0 `xor` (x0 `shiftL` 13)
+          x2 = x1 `xor` (x1 `shiftR` 17)
+          x3 = x2 `xor` (x2 `shiftL` 5)
+      writeIORef seed x3
+      pure (fromIntegral x3 / 4294967296)
+
+-- ---------------------------------------------------------------------
+-- The card
+-- ---------------------------------------------------------------------
+
+-- | How to reach the card: aplay, the ALSA device, the sample format,
+-- the rate, the channels, and the card's buffer in microseconds.
+data Card = Card
+  { cardAplay :: FilePath
+  , cardDevice :: String
+  , cardSample :: Sample
+  , cardRate :: Int
+  , cardChannels :: Int
+  , cardBufferUs :: Int
+  }
+
+data CardOut = CardOut Card (IORef (Maybe (Handle, ProcessHandle)))
+
+newCardOut :: Card -> IO CardOut
+newCardOut card = CardOut card <$> newIORef Nothing
+
+-- | Start aplay. False if it could not be started.
+cardOpen :: CardOut -> IO Bool
+cardOpen (CardOut Card {..} ref) = do
+  let args =
+        [ "-q"
+        , "-D"
+        , cardDevice
+        , "-t"
+        , "raw"
+        , "-f"
+        , case cardSample of S32 -> "S32_LE"; S16 -> "S16_LE"
+        , "-c"
+        , show cardChannels
+        , "-r"
+        , show cardRate
+        , "--buffer-time=" <> show cardBufferUs
+        , "--period-time=" <> show (cardBufferUs `div` 4)
+        ]
+  r <- try $ do
+    (Just h, _, _, ph) <- createProcess (proc cardAplay args) {std_in = CreatePipe}
+    hSetBinaryMode h True
+    hSetBuffering h NoBuffering
+    -- Keep little waiting in the pipe to aplay, so what the engine
+    -- decides is heard a card's buffer later and not more.
+    fd <- handleToFd h
+    _ <- c_fcntl_write (fdFD fd) 1031 16384
+    pure (h, ph)
+  case r of
+    Right hp -> writeIORef ref (Just hp) >> pure True
+    Left (_ :: SomeException) -> pure False
+
+cardIsOpen :: CardOut -> IO Bool
+cardIsOpen (CardOut _ ref) = maybe False (const True) <$> readIORef ref
+
+-- | Write a block. False if aplay has gone; it is then closed.
+cardWrite :: CardOut -> BS.ByteString -> IO Bool
+cardWrite out@(CardOut _ ref) bs = do
+  m <- readIORef ref
+  case m of
+    Nothing -> pure False
+    Just (h, _) -> do
+      r <- try (BS.hPut h bs)
+      case r of
+        Right () -> pure True
+        Left (_ :: SomeException) -> cardClose out (pure ()) >> pure False
+
+-- | End aplay's input; aplay plays what it has and exits, and then the
+-- card is free and the action runs.
+cardClose :: CardOut -> IO () -> IO ()
+cardClose (CardOut _ ref) after = do
+  m <- readIORef ref
+  writeIORef ref Nothing
+  case m of
+    Nothing -> after
+    Just (h, ph) -> void $ forkIO $ do
+      _ <- try (hClose h) :: IO (Either SomeException ())
+      _ <- try (waitForProcess ph) :: IO (Either SomeException ExitCode)
+      after

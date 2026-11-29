@@ -290,6 +290,7 @@
 
       packages = forAllSystems (pkgs: {
         nixtune-web = pkgs.callPackage ./packages/nixtune-web { };
+        nixtune-deck = pkgs.callPackage ./packages/nixtune-deck { };
         nixtune-room = pkgs.callPackage ./packages/nixtune-room { };
         sendspin = pkgs.callPackage ./packages/sendspin { };
         shairport-sync = pkgs.callPackage ./packages/shairport-sync { };
@@ -316,6 +317,7 @@
         {
           inherit (own)
             nixtune-web
+            nixtune-deck
             nixtune-room
             sendspin
             shairport-sync
@@ -346,8 +348,9 @@
       # (stdenv.isDarwin); it is theirs, and it does not reach any consumer
       # of the module.
       #
-      # room is for working on packages/nixtune-room with cabal: GHC and
-      # cabal, plus the C libraries its Hackage dependencies link against.
+      # room is for working on packages/nixtune-room and packages/nixtune-deck
+      # with cabal: GHC and cabal, plus the C libraries their Hackage
+      # dependencies link against.
       # websockets depends on the Haskell zlib package, which needs libz
       # and finds it through pkg-config; mkShell puts both where cabal
       # looks, which a bare `nix shell` does not.

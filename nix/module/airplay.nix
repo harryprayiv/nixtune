@@ -49,9 +49,18 @@
 # shairport-sync runs a hook before its first audio frame and another after
 # its last. The first pauses MPD if it was playing and leaves a marker; the
 # second resumes MPD only if the marker is there and
-# arbitration.resumeAfterRenderer is set. MPD closes the ALSA device on
-# pause (close_on_pause in mpd.nix), so the card is free when AirPlay opens
-# it.
+# arbitration.resumeAfterRenderer is set.
+#
+# The hooks' mpc reaches MPD through nixtune-deck's front door (volume.nix).
+# With seamless on the deck holds the card, so the pause is a cut like any
+# other: what was playing fades out, and mpc gets MPD's answer only once the
+# fade is over and the deck has let go of the card, so the card is free
+# when AirPlay opens it. The resume fades back in. With seamless off MPD
+# holds the card itself and closes it on pause (close_on_pause in mpd.nix).
+#
+# AirPlay sets its volume on the card's own control. The deck puts that
+# control back to 0 dB each time it opens the card again, since its own
+# level is applied to the samples.
 #
 # The marker lives in shairport-sync's own RuntimeDirectory, which the unit
 # owns, so no extra tmpfiles rule and nothing survives a reboot.

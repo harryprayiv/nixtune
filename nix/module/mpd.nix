@@ -13,8 +13,8 @@
 # boundaries between a rip, a download and a high-resolution album.
 #
 # With seamless on (the default) MPD converts everything to one format
-# before the output, so the device is opened once and stays open from the
-# first track to the last. Two more things follow from the tracks sharing a
+# before the output, so the stream never changes format from the first
+# track to the last. Two more things follow from the tracks sharing a
 # format: MPD's crossfade works between any two of them, where it silently
 # does nothing across a format change, and gapless playback holds across
 # codecs.
@@ -22,9 +22,23 @@
 # The resampler is soxr at "very high", which a Pi 4 or 5 runs with room to
 # spare. A track already at the fixed rate is not resampled.
 #
-# What this does not cover, because it is not MPD's doing: the cut when a
-# person skips, pauses, seeks or replaces the queue. volume.nix eases the
-# level down and up around those.
+# ============================================================================
+# WHERE THE SOUND GOES
+# ============================================================================
+#
+# With seamless on and a sound output, MPD's one output is a pipe into
+# nixtune-deck (volume.nix), as 32-bit float at the seamless rate, and the
+# deck writes the card. That is what lets a skip, a pause, a seek or a new
+# queue crossfade instead of cutting: the deck holds the next stretch of
+# the track and fades it out under the new sound. The output keeps the
+# card's name, which is the name the multiroom coordinator turns it on and
+# off by. MPD has no mixer on it: the level is the deck's.
+#
+# With seamless off, MPD writes the card directly, bit-perfect, and the
+# deck owns only the level.
+#
+# With the deck running, MPD listens on mpd.backendPort on loopback and the
+# deck stands on mpd.port in front of it.
 {
   config,
   lib,
@@ -34,6 +48,7 @@
 let
   cfg = config.services.nixtune;
   out = cfg.output;
+  deck = cfg.deck;
 
   # The NFS library mounts at /srv/music, outside MPD's StateDirectory. The
   # mpd module turns a music_directory under /var/lib/mpd into a systemd
@@ -57,6 +72,9 @@ let
       }
     ];
   };
+
+  # Where MPD itself listens: behind the deck when the deck runs.
+  mpdPort = if deck.active then cfg.mpd.backendPort else cfg.mpd.port;
 
   # The modes this host sets at every MPD start, as mpc arguments.
   defaults =
@@ -91,11 +109,31 @@ let
     close_on_pause = "yes";
   };
 
+  # MPD's samples into the deck: float at the seamless rate and channels,
+  # which the deck mixes and writes to the card. MPD's own pipe output
+  # closes on pause, which ends the stream the deck is reading.
+  formatParts = lib.splitString ":" sm.format;
+  pipeOutput = {
+    type = "pipe";
+    name = out.card;
+    command = deck.feedCommand;
+    format = "${lib.elemAt formatParts 0}:f:${lib.elemAt formatParts 2}";
+    mixer_type = "none";
+  };
+
   nullOutput = {
     type = "null";
     name = "null";
     mixer_type = "software";
   };
+
+  output =
+    if out.kind != "alsa" then
+      nullOutput
+    else if deck.streaming then
+      pipeOutput
+    else
+      alsaOutput;
 in
 {
   config = lib.mkMerge [
@@ -108,10 +146,12 @@ in
     (lib.mkIf cfg.enable {
       services.mpd = {
         enable = true;
-        openFirewall = cfg.mpd.exposeOnLan;
+        # With the deck in front, the deck's port is the one opened
+        # (volume.nix) and MPD's own stays on loopback.
+        openFirewall = cfg.mpd.exposeOnLan && !deck.active;
         settings = {
-          bind_to_address = if cfg.mpd.exposeOnLan then "any" else "127.0.0.1";
-          port = cfg.mpd.port;
+          bind_to_address = if cfg.mpd.exposeOnLan && !deck.active then "any" else "127.0.0.1";
+          port = mpdPort;
           music_directory = musicDirectory;
           # NOT auto_update. With it on, MPD walks the whole music tree
           # installing an inotify watch per directory, on its main thread,
@@ -134,7 +174,7 @@ in
           # page clamps changes to maxVolume. Software volume only on an
           # output with no control of its own.
           replaygain = if sm.enable then sm.replayGain else "off";
-          audio_output = [ (if out.kind == "alsa" then alsaOutput else nullOutput) ];
+          audio_output = [ output ];
         }
         // seamless;
       };
@@ -147,7 +187,8 @@ in
       # defaults at every start, for the ones the host states an opinion
       # about: consume, and the crossfade length. MPD has no config
       # setting for either: they live in its state file, so the only way
-      # to express a default is to set it once MPD is listening.
+      # to express a default is to set it once MPD is listening. Set on
+      # MPD's own port, which needs no deck in front of it.
       systemd.services.nixtune-mpd-defaults = lib.mkIf (defaults != [ ]) {
         description = "nixtune: MPD playback modes this host defaults to";
         wantedBy = [ "mpd.service" ];
@@ -163,9 +204,9 @@ in
           # five seconds, then stop and say so in the journal rather than
           # failing the unit and with it the boot.
           for _ in 1 2 3 4 5; do
-            if mpc --host 127.0.0.1 --port ${toString cfg.mpd.port} status >/dev/null; then
+            if mpc --host 127.0.0.1 --port ${toString mpdPort} status >/dev/null; then
               ${lib.concatMapStringsSep "\n              " (
-                d: "mpc --host 127.0.0.1 --port ${toString cfg.mpd.port} ${d} >/dev/null"
+                d: "mpc --host 127.0.0.1 --port ${toString mpdPort} ${d} >/dev/null"
               ) defaults}
               exit 0
             fi

@@ -1,0 +1,342 @@
+-- | The deck stands in front of MPD on the MPD port. Every MPD client
+-- reaches MPD through it: the page's MPD bridge, Home Assistant, mpc in
+-- the AirPlay hooks and the library timer, upmpdcli, the multiroom
+-- coordinator. MPD itself listens only on loopback, on another port,
+-- where only the deck connects.
+--
+-- Almost everything passes straight through, one request and its reply
+-- at a time, byte for byte. The front door steps in for five things:
+--
+-- * A command that changes what the room hears while MPD is playing (a
+--   skip, a pause, a seek, a clear, removing the playing track) is
+--   handed to the engine as a cut, so it fades like one from the page.
+--   The client's answer is MPD's own answer, sent once the change has
+--   settled; for a pause that means once the card is free, which is what
+--   the AirPlay hook needs before AirPlay opens the card.
+-- * @setvol@, @volume@ and @getvol@ are the deck's level. MPD's own
+--   volume would mute the DAC2 HD.
+-- * @status@ says the level the deck holds and, while the deck streams,
+--   the song the room is hearing and how far into it, not MPD's, which
+--   runs a few seconds ahead.
+-- * @currentsong@, in the few seconds when MPD has moved on and the room
+--   still hears the end of the last song, is that last song.
+-- * @idle@ also wakes when the song the room hears changes, or the level
+--   does, since MPD's own idle cannot know either.
+module Nixtune.Deck.FrontDoor
+  ( Door (..)
+  , serveFrontDoor
+  , answerClient
+  , isCut
+  , rewriteStatus
+  , heardCurrent
+  ) where
+
+import Control.Concurrent (forkIO)
+import Control.Concurrent.STM
+import Control.Exception (SomeException, finally, try)
+import Control.Monad (forever, void, when)
+import Data.ByteString.Char8 qualified as B
+import Data.Map.Strict qualified as M
+import Data.Maybe (fromMaybe, isNothing)
+import Network.Socket
+import Nixtune.Deck.Engine
+import Nixtune.Deck.Lines
+import Nixtune.Deck.MpdLink (Addr (..), Reply (..), connectTcp, lineMost, readReply)
+import Nixtune.Deck.MpdText
+import Nixtune.Deck.Requests (Request (..), readInt, verbOf)
+
+data Door = Door
+  { doorBackend :: Addr
+  , doorPost :: Event -> IO ()
+  , doorAudible :: TVar (Maybe Audible)
+  , doorReplies :: TVar (M.Map ClientId (TMVar B.ByteString))
+  , -- | The level, as the deck last published it or a client last set
+    -- it, whichever came last, so a getvol right after a setvol says
+    -- what was set.
+    doorTarget :: TVar Int
+  , doorNow :: IO Int
+  }
+
+-- | Hand a client the answer to its cut.
+answerClient :: Door -> ClientId -> B.ByteString -> IO ()
+answerClient door c bytes = atomically $ do
+  m <- readTVar (doorReplies door)
+  case M.lookup c m of
+    Just box -> void (tryPutTMVar box bytes)
+    Nothing -> pure ()
+
+-- | The longest a client's command list may be, as MPD's own default.
+listMost :: Int
+listMost = 2048 * 1024
+
+-- | How long a client waits for its cut before it is told MPD did not
+-- answer.
+cutWaitMicros :: Int
+cutWaitMicros = (mpdPatience + waiterPatience) * 1000
+
+serveFrontDoor :: Addr -> Door -> IO ()
+serveFrontDoor (Addr host port) door = do
+  next <- newTVarIO (1 :: Int)
+  let hints = defaultHints {addrFlags = [AI_PASSIVE], addrSocketType = Stream}
+  infos <- getAddrInfo (Just hints) (Just host) (Just (show port))
+  ai <- case infos of
+    (a : _) -> pure a
+    [] -> ioError (userError ("cannot listen on " <> host))
+  s <- socket (addrFamily ai) Stream defaultProtocol
+  setSocketOption s ReuseAddr 1
+  bind s (addrAddress ai)
+  listen s 64
+  void $ forkIO $ forever $ do
+    (cs, _) <- accept s
+    cid <- atomically $ do
+      n <- readTVar next
+      writeTVar next (n + 1)
+      pure (ClientId n)
+    void $ forkIO $ do
+      client <- wrap cs
+      r <- try (connectTcp (doorBackend door) >>= wrap)
+      case r of
+        Left (_ :: SomeException) -> closeConn client
+        Right backend ->
+          serveClient door cid client backend
+            `finally` do
+              _ <- try (closeConn backend) :: IO (Either SomeException ())
+              _ <- try (closeConn client) :: IO (Either SomeException ())
+              atomically $ modifyTVar' (doorReplies door) (M.delete cid)
+              doorPost door (ClientGone cid)
+
+data FromClient = Line B.ByteString | Gone
+
+serveClient :: Door -> ClientId -> Conn -> Conn -> IO ()
+serveClient door cid client backend = do
+  greeting <- recvLine lineMost backend
+  case greeting of
+    Nothing -> pure ()
+    Just g -> do
+      sendLines client [g]
+      lines' <- newTQueueIO
+      -- The client's lines, read ahead so idle can wait for a noidle.
+      void $ forkIO $ do
+        let loop = do
+              r <- try (recvLine lineMost client)
+              case r of
+                Right (Just l) -> atomically (writeTQueue lines' (Line l)) >> loop
+                Right Nothing -> atomically (writeTQueue lines' Gone)
+                Left (_ :: SomeException) -> atomically (writeTQueue lines' Gone)
+        loop
+      let nextLine = atomically (readTQueue lines')
+          loop = do
+            m <- nextLine
+            case m of
+              Gone -> pure ()
+              Line l -> do
+                continue <- request door cid client backend nextLine lines' l
+                when continue loop
+      loop
+
+-- | One request and its answer. False when the connection is over.
+request :: Door -> ClientId -> Conn -> Conn -> IO FromClient -> TQueue FromClient -> B.ByteString -> IO Bool
+request door cid client backend nextLine lines' l = do
+  au <- readTVarIO (doorAudible door)
+  let verb = verbOf l
+      args = drop 1 (B.words l)
+      relay = do
+        sendLines backend [l]
+        reply
+      reply = do
+        r <- readReply backend
+        case r of
+          Nothing -> pure False
+          Just rp -> sendBytes client (replyRaw rp) >> pure True
+      say bytes = sendBytes client bytes >> pure True
+  case verb of
+    "command_list_begin" -> list False
+    "command_list_ok_begin" -> list True
+    "idle" -> idle door client backend lines' l
+    -- Outside idle MPD ignores noidle and sends nothing.
+    "noidle" -> pure True
+    "close" -> sendLines backend [l] >> pure False
+    "setvol" | [v] <- args, Just n <- readInt v -> level (const (min 100 n))
+    "volume" | [v] <- args, Just d <- readDelta v -> level (\t -> max 0 (min 100 (t + d)))
+    "getvol" -> do
+      t <- readTVarIO (doorTarget door)
+      say ("volume: " <> B.pack (show t) <> "\nOK\n")
+    "status" -> do
+      sendLines backend [l]
+      r <- readReply backend
+      case r of
+        Nothing -> pure False
+        Just rp
+          | isNothing (replyAck rp) -> do
+              now <- doorNow door
+              t <- readTVarIO (doorTarget door)
+              let au' = fmap (\a -> a {auTarget = t}) au
+              say (B.concat [x <> "\n" | x <- maybe id (rewriteStatus now) au' (replyLines rp)] <> "OK\n")
+          | otherwise -> say (replyRaw rp)
+    "currentsong" | Just block <- au >>= heardCurrent -> say (block <> "OK\n")
+    _
+      | maybe False (`isCut` l) au -> cutWith Bare [l]
+      | otherwise -> relay
+  where
+    level f = do
+      t <- atomically $ do
+        t <- f <$> readTVar (doorTarget door)
+        writeTVar (doorTarget door) t
+        pure t
+      doorPost door (Asked (FromClient cid) (Level t))
+      sendBytes client "OK\n"
+      pure True
+    list ok = do
+      body <- collect []
+      case body of
+        Nothing -> pure False
+        Just ls -> do
+          au <- readTVarIO (doorAudible door)
+          if maybe False (\a -> any (isCut a) ls) au
+            then cutWith (Listed ok) ls
+            else do
+              sendLines backend ((if ok then "command_list_ok_begin" else "command_list_begin") : ls <> ["command_list_end"])
+              r <- readReply backend
+              case r of
+                Nothing -> pure False
+                Just rp -> sendBytes client (replyRaw rp) >> pure True
+    collect acc = do
+      m <- nextLine
+      case m of
+        Gone -> pure Nothing
+        Line x
+          | x == "command_list_end" -> pure (Just (reverse acc))
+          | sum (map B.length acc) > listMost -> pure Nothing
+          | otherwise -> collect (x : acc)
+    cutWith framing ls = do
+      box <- newEmptyTMVarIO
+      atomically $ modifyTVar' (doorReplies door) (M.insert cid box)
+      doorPost door (ClientCut cid framing ls)
+      timeout <- registerDelay cutWaitMicros
+      answer <- atomically $ (Just <$> takeTMVar box) `orElse` (readTVar timeout >>= check >> pure Nothing)
+      atomically $ modifyTVar' (doorReplies door) (M.delete cid)
+      sendBytes client (fromMaybe "ACK [5@0] {} MPD did not answer\n" answer)
+      pure True
+
+readDelta :: B.ByteString -> Maybe Int
+readDelta v = case B.uncons v of
+  Just ('+', n) -> readInt n
+  Just ('-', n) -> negate <$> readInt n
+  _ -> readInt v
+
+-- | Idle, woken also by the deck's own changes. The client may send only
+-- noidle meanwhile.
+idle :: Door -> Conn -> Conn -> TQueue FromClient -> B.ByteString -> IO Bool
+idle door client backend lines' l = do
+  start <- readTVarIO (doorAudible door)
+  let mask = drop 1 (B.words l)
+      wants sub = null mask || sub `elem` mask
+      streaming = maybe False auStreaming start
+      pv0 = maybe 0 auPlayerVer start
+      mv0 = maybe 0 auMixerVer start
+      ours :: Maybe Audible -> [B.ByteString]
+      ours a =
+        [ "changed: player" | streaming, wants "player", maybe 0 auPlayerVer a > pv0 ]
+          <> [ "changed: mixer" | streaming, wants "mixer", maybe 0 auMixerVer a > mv0 ]
+  sendLines backend [l]
+  box <- newEmptyTMVarIO
+  void $ forkIO $ readReply backend >>= atomically . putTMVar box
+  let finish r = do
+        now' <- readTVarIO (doorAudible door)
+        case r of
+          Nothing -> pure False
+          Just rp -> do
+            let theirs = replyLines rp
+                extra = filter (`notElem` theirs) (ours now')
+            case replyAck rp of
+              Just _ -> sendBytes client (replyRaw rp)
+              Nothing -> sendBytes client (B.concat [x <> "\n" | x <- theirs <> extra] <> "OK\n")
+            pure True
+      wait = do
+        ev <-
+          atomically $
+            (Left <$> takeTMVar box)
+              `orElse` (Right . Left <$> readTQueue lines')
+              `orElse` ( do
+                          a <- readTVar (doorAudible door)
+                          check (not (null (ours a)))
+                          pure (Right (Right ()))
+                       )
+        case ev of
+          Left r -> finish r
+          Right (Left Gone) -> pure False
+          Right (Left (Line x)) -> do
+            -- noidle, or anything else, which MPD answers by ending the
+            -- idle (and, for anything but noidle, the connection).
+            sendLines backend [x]
+            r <- atomically (takeTMVar box)
+            if x == "noidle" then finish r else pure False
+          Right (Right ()) -> do
+            sendLines backend ["noidle"]
+            r <- atomically (takeTMVar box)
+            finish r
+  wait
+
+-- | Whether a command, while MPD is playing, changes what the room hears
+-- and so is a cut. Only while the deck streams: without it there is no
+-- fade to give.
+isCut :: Audible -> B.ByteString -> Bool
+isCut au l = auStreaming au && playing && cutting'
+  where
+    st = fromMaybe emptyStatus (auStatus au)
+    playing = stState st == Playing
+    args = drop 1 (B.words l)
+    cutting' = case (verbOf l, args) of
+      ("play", []) -> False
+      ("pause", ["0"]) -> False
+      ("play", _) -> True
+      ("playid", _) -> True
+      ("pause", _) -> True
+      ("stop", _) -> True
+      ("next", _) -> True
+      ("previous", _) -> True
+      ("seek", _) -> True
+      ("seekid", _) -> True
+      ("seekcur", _) -> True
+      ("clear", _) -> True
+      ("deleteid", [i]) -> (unquote i >>= readInt) == stSongId st
+      ("delete", [p]) -> covers (unquote p) (stSong st)
+      _ -> False
+    covers (Just p) (Just cur) = case B.split ':' p of
+      [one] -> readInt one == Just cur
+      [a, b] -> case (readInt a, readInt b) of
+        (Just x, Just y) -> cur >= x && cur < y
+        (Just x, Nothing) | B.null b -> cur >= x
+        _ -> False
+      _ -> False
+    covers _ _ = False
+
+unquote :: B.ByteString -> Maybe B.ByteString
+unquote s = Just (B.filter (/= '"') s)
+
+-- | MPD's status as the room hears it: the deck's level, and while the
+-- deck streams and MPD plays, the song the room hears and its position.
+rewriteStatus :: Int -> Audible -> [B.ByteString] -> [B.ByteString]
+rewriteStatus now au ls =
+  ("volume: " <> B.pack (show (auTarget au))) : concatMap one (filter (not . B.isPrefixOf "volume: ") ls)
+  where
+    st = fromMaybe emptyStatus (auStatus au)
+    heard = if auStreaming au && stState st == Playing then auHeard au else Nothing
+    one x = case (heard, fst (B.break (== ':') x)) of
+      (Just h, "elapsed") -> ["elapsed: " <> showSeconds (at h)]
+      (Just h, "time") -> ["time: " <> B.pack (show (floor (at h) :: Int)) <> ":" <> B.pack (show (maybe 0 round (hsDuration h) :: Int))]
+      (Just h, "songid") -> ["songid: " <> B.pack (show (hsId h))]
+      (Just h, "song") -> maybe [] (\p -> ["song: " <> B.pack (show p)]) (hsPos h)
+      (Just h, "duration") -> maybe [x] (\d -> ["duration: " <> showSeconds d]) (hsDuration h)
+      _ -> [x]
+    at h =
+      let e = hsElapsed h + fromIntegral (max 0 (now - auAt au)) / 1000
+       in maybe e (min e) (hsDuration h)
+
+-- | The current song to give instead of MPD's: only while the room hears
+-- a song MPD has already left.
+heardCurrent :: Audible -> Maybe B.ByteString
+heardCurrent au = do
+  h <- auHeard au
+  st <- auStatus au
+  if auStreaming au && stState st == Playing && stSongId st /= Just (hsId h) then hsSong h else Nothing

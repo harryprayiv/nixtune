@@ -1,0 +1,92 @@
+cabal-version:      3.0
+name:               nixtune-deck
+version:            0.2.0.0
+synopsis:           The nixtune deck: one authority over what the room hears
+description:
+  One process per player. It owns the audio path between MPD and the
+  card, the level, and every change of what is audible. MPD streams its
+  output to the deck through a pipe; the deck keeps the next few seconds
+  of it, so a skip, a pause or a new queue crossfades from the sound that
+  was playing into the sound that replaces it. The deck also stands in
+  front of MPD on the MPD port, so every client gets the same fades and
+  sees the position the room is actually hearing. Specified in
+  .inference/nixtune-deck.allium.
+license:            AGPL-3.0-or-later
+author:             Harry Pray IV
+maintainer:         harry@harryprayiv.com
+category:           Sound
+build-type:         Simple
+
+common warnings
+  default-extensions: DerivingStrategies LambdaCase OverloadedStrings RecordWildCards
+  ghc-options:
+    -Wall -Wcompat -Widentities -Wincomplete-record-updates
+    -Wincomplete-uni-patterns -Wmissing-export-lists
+    -Wpartial-fields -Wredundant-constraints -Wunused-packages
+
+library
+  import:           warnings
+  hs-source-dirs:   src
+  default-language: GHC2021
+  -- The mixing loop runs a few hundred thousand samples a second.
+  ghc-options:      -O2
+  exposed-modules:
+    Nixtune.Deck.Card
+    Nixtune.Deck.Engine
+    Nixtune.Deck.Feed
+    Nixtune.Deck.FrontDoor
+    Nixtune.Deck.Lines
+    Nixtune.Deck.Mixer
+    Nixtune.Deck.MpdLink
+    Nixtune.Deck.MpdText
+    Nixtune.Deck.Pages
+    Nixtune.Deck.Requests
+    Nixtune.Deck.Run
+    Nixtune.Deck.Shape
+    Nixtune.Deck.Store
+    Nixtune.Deck.Translate
+    Nixtune.Deck.Vocabulary
+  build-depends:
+    , base        >=4.17 && <5
+    , bytestring  >=0.11 && <0.13
+    , containers  >=0.6  && <0.8
+    , directory   >=1.3  && <1.4
+    , filepath    >=1.4  && <1.6
+    , network     >=3.1.2 && <3.3
+    , process     >=1.6  && <1.7
+    , stm         >=2.5  && <2.6
+
+executable nixtune-deck
+  import:           warnings
+  hs-source-dirs:   app
+  default-language: GHC2021
+  main-is:          DeckMain.hs
+  ghc-options:      -threaded -rtsopts "-with-rtsopts=-N2 -A16m -qg"
+  build-depends:
+    , base          >=4.17 && <5
+    , nixtune-deck
+
+test-suite deck-tests
+  import:           warnings
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   test
+  default-language: GHC2021
+  main-is:          DeckTests.hs
+  other-modules:
+    EngineSpec
+    FrontDoorSpec
+    MixerSpec
+    RequestsSpec
+    ShapeSpec
+    TranslateSpec
+    World
+  ghc-options:      -threaded -rtsopts
+  build-depends:
+    , base          >=4.17 && <5
+    , bytestring    >=0.11 && <0.13
+    , containers    >=0.6  && <0.8
+    , hspec         >=2.10 && <2.12
+    , network       >=3.1.2 && <3.3
+    , nixtune-deck
+    , QuickCheck    >=2.14 && <2.16
+    , stm           >=2.5  && <2.6
