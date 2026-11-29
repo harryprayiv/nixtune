@@ -333,6 +333,10 @@
 --      KnownIssue mpd_setvol_mutes_dac2hd closes. HA is an
 --      unauthenticated client on the LAN with full MPD rights, which is
 --      decision 8's trust model.
+--        AMENDED BY 46: HA still speaks the MPD protocol on 6600, which is
+--      now nixtune-deck's front door. Its skips, pauses and seeks fade
+--      like the page's, and its volume is the deck's level, so it no
+--      longer mutes the DAC2 HD. The trust model stands.
 --
 --  21. DSP IS A CONFIG-TIME CHOICE. MPD's filter plugins are declared in
 --      mpd.conf, so a parametric EQ or a room correction curve is a
@@ -667,7 +671,9 @@
 --      with mpc. UNTESTED ON HARDWARE as of this writing: the script was
 --      exercised against a mock mixer only.
 --
---  41. NOT YET: A CROSSFADE AT WILL, AND DSP. MPD overlaps two tracks
+--  41. NOT YET: A CROSSFADE AT WILL, AND DSP. (The crossfade at will is
+--      built by decision 46, from one decoder, and not as described here.
+--      DSP is still not built.) MPD overlaps two tracks
 --      only at the natural end of one. Blending from the middle of one
 --      track into another on request needs two decoders running at once
 --      and a mixer after them, which is a second deck. The intended
@@ -754,6 +760,103 @@
 --      would be taken, because a level that passes its target and
 --      comes back is a jump in loudness. Tested against the mock card.
 --
+-- Decision taken 2026-11-29, after the redesign branch failed in use
+-- (nixtune-asbuilt-redesign.allium):
+--
+--  45. ONE PROCESS OWNS THE LEVEL AND EVERY CHANGE OF WHAT IS AUDIBLE:
+--      NIXTUNE-DECK. Replaces the mechanics of decisions 40, 42 a, b, e,
+--      f and g, and 43's `tune`; their purposes stand, and so do 42 c
+--      and d (decibel steps, the weight) and 44's curve. The shell
+--      helper, its follower, its path unit and its files under /run are
+--      gone. packages/nixtune-deck is a Rust program with no dependency
+--      beyond the standard library (so nothing outside it is fetched or
+--      trusted), run as nixtune-deck.service by volume.nix, a fixed
+--      system user in the audio group with its settings in
+--      /var/lib/nixtune-deck (published in persistPaths). The page
+--      reaches it on /volume through websocat as before.
+--        a. It writes the card through one `amixer -s` for its whole life,
+--           or MPD's software mixer through setvol where there is no
+--           control.
+--        b. It has its own two MPD connections: one that runs what it
+--           asks, with nothing else in front of it, and one in idle that
+--           tells it whether MPD plays, where the level is when somebody
+--           else moves it, and what the crossfade is.
+--        c. A cut (a skip, a pause, a seek, a new queue) is faded down,
+--           run once the card is muted, and faded back only once MPD has
+--           answered AND its elapsed time is seen advancing. MPD drops the
+--           old sound before it answers a skip or a seek
+--           (Player::SeekDecoder), so nothing old can be heard after the
+--           answer. Every wait has an end (nixtune-deck.allium config).
+--        d. Kissaten mode, the fade, the curve order and the pivot are
+--           the deck's: one set for the player, the same on every page,
+--           kept across restarts. MPD's crossfade follows them, and the
+--           deck sets it back whenever MPD reports anything else.
+--        e. The state machine is pure and tested on every build against
+--           a pretend MPD with random delays (nixtune-deck.allium, Test
+--           obligations). UNTESTED ON HARDWARE as of this writing
+--           (nixtune-deck.allium KnownIssue deck_unheard).
+--      This is decision 41's "small coordinator on the player" in its
+--      first form: one deck. A crossfade at will still needs a second.
+--      It does not reverse decision 3: the deck serves no page and no
+--      application; it is the helper of decision 14 with the transitions
+--      moved into it from the browser.
+--
+-- Decision taken 2026-11-29, the same day, after the first deck was
+-- reviewed: it still dipped the card around MPD's hard cut, a skip was
+-- fade out, silence, fade in, and Home Assistant's skips still cut.
+--
+--  46. THE DECK CARRIES THE SOUND, AND EVERY CLIENT GOES THROUGH IT.
+--      Replaces the mechanics of 45 a and c and the Rust program; 45 b,
+--      d and e stand, and so does the purpose of every decision it
+--      replaced. packages/nixtune-deck is now Haskell, built from
+--      nixpkgs' Haskell set like nixtune-room, for one language across
+--      the player's own programs. nixtune-deck.allium is its spec.
+--        a. With seamless on (the default), MPD's one output is a pipe
+--           output into the deck, 32-bit float at the seamless rate,
+--           named after the card as the ALSA output was (the multiroom
+--           coordinator switches it by that name). MPD runs `nixtune-deck
+--           feed`, which hands the deck the read end of MPD's pipe over
+--           a Unix socket and exits. The deck mixes and writes the card
+--           through aplay with a 150 ms buffer.
+--        b. MPD's pipe output writes as fast as it is read, so the deck
+--           holds the next fade out plus 200 ms of the track. A skip, a
+--           pause, a seek or a new queue fades the track out using that
+--           sound, while the new sound fades in over it as soon as MPD
+--           sends it. In Kissaten mode both fades are the Kissaten fade
+--           and curve, equal-power: a crossfade at will from the middle
+--           of one track into another, from one decoder (41's two-deck
+--           shape is not needed for this). Nothing of the old sound comes
+--           back: what MPD sends while the cut is with it is discarded,
+--           and the pipe is drained when MPD answers.
+--        c. The level is applied to the samples on the weight of 42 d,
+--           smoothly between blocks. The card's own control is set to 0
+--           dB each time the deck opens the card and left there.
+--        d. The deck stands on mpd.port in front of MPD, which moves to
+--           mpd.backendPort (6599) on loopback. Every MPD client goes
+--           through it: the page's MPD bridge, Home Assistant, mpc in the
+--           hooks and the timers, upmpdcli, the multiroom coordinator.
+--           Requests pass byte for byte except: a change of what is heard
+--           while MPD plays is a cut (the same fade as the page's); setvol,
+--           volume and getvol are the deck's level; status and currentsong
+--           say what the room hears; idle also wakes when that changes.
+--           This answers the open question of a filtering proxy on 6600,
+--           for the volume half; decision 8's enforcement point would be
+--           here too, and is not built.
+--        e. MPD runs ahead of the room by the lookahead, so a command is
+--           read against the song the room hears: next while MPD is
+--           already on the following track restarts that track; a seek
+--           is in the song heard; a pause puts MPD back where the room
+--           was, so play resumes from what was last heard.
+--        f. A pause from a client is answered once the fade is over and
+--           the card is free, which is what the AirPlay hook needs before
+--           AirPlay opens the card.
+--        g. With seamless off the deck carries nothing: MPD writes the
+--           card bit-perfect, the deck owns the level through amixer -s,
+--           and a skip is MPD's own cut. Choosing bit-perfect is choosing
+--           that.
+--      UNTESTED ON HARDWARE as of this writing (nixtune-deck.allium
+--      KnownIssue deck_unheard).
+
 -- Earlier decisions still in force: AirPlay on, UPnP off until upmpdcli
 -- builds, hardware facts from the datasheet and the kernel source. "SD
 -- card on oracle's boot path" holds for the fleet's row until it moves to
@@ -796,9 +899,10 @@ external entity Nas {
     allows: Set<String>
 }
 
--- Anything on the LAN speaking the MPD protocol to port 6600 directly:
--- Home Assistant, mpc, a phone client. It has no page and no nickname,
--- and the player cannot tell it from any other client.
+-- Anything on the LAN speaking the MPD protocol to port 6600: Home
+-- Assistant, mpc, a phone client. Since decision 46 port 6600 is
+-- nixtune-deck's front door. It has no page and no nickname, and the
+-- player cannot tell it from any other client.
 external entity ProtocolClient {
     kind: home_assistant | mpc | other
     address: String
@@ -921,7 +1025,10 @@ contract PlayerModule {
         --   library.export              "host:/path" or null
         --   wifi.ssid, wifi.pskFile     pskFile is a runtime path to an
         --                               environment file, PSK=<value>
-        --   mpd.port                    6600
+        --   mpd.port                    6600 (the deck's front door
+        --                               when the deck runs)
+        --   mpd.backendPort             6599 (MPD itself, loopback,
+        --                               behind the deck)
         --   mpd.exposeOnLan             false
         --   mpd.maxVolume               100
         --   mpd.maxOutputBuffer         "32768" (KB)
@@ -963,16 +1070,22 @@ contract PlayerModule {
 
 contract MpdService {
     @invariant LoopbackUnlessExposed
+        -- With the deck (decision 46): MPD on 127.0.0.1:<mpd.backendPort>
+        -- always, and the deck's front door on <mpd.port>, on 0.0.0.0
+        -- with the firewall port open when mpd.exposeOnLan. Without it:
         -- bind_to_address 127.0.0.1, or "any" with the firewall port open
         -- when mpd.exposeOnLan.
 
     @invariant BitPerfectPath
-        -- One ALSA output on the output's device. On an output that does
-        -- not convert (a DAC, and a usb or hat card unless card.convert),
-        -- auto_resample, auto_channels and auto_format are all "no", so
-        -- MPD hands the card what the file is. On one that converts
-        -- (headphones, hdmi) all three are "yes", because with them off
-        -- MPD fails to open the output for most of a library.
+        -- With seamless on and the deck: one pipe output into the deck,
+        -- named after the card, format <rate>:f:<channels>, no mixer
+        -- (decision 46). Otherwise: one ALSA output on the output's
+        -- device. On an output that does not convert (a DAC, and a usb or
+        -- hat card unless card.convert), auto_resample, auto_channels and
+        -- auto_format are all "no", so MPD hands the card what the file
+        -- is. On one that converts (headphones, hdmi) all three are
+        -- "yes", because with them off MPD fails to open the output for
+        -- most of a library.
 
     @invariant MixerWhereTheCardHasOne
         -- mixer_type hardware on the output's control when it has one,
@@ -980,8 +1093,10 @@ contract MpdService {
         -- card declared with no mixer, and the null output).
 
     @invariant ReleasesTheCardOnPause
-        -- close_on_pause = "yes", so a renderer can open the card while
-        -- MPD is paused. AirPlay arbitration depends on it.
+        -- close_on_pause = "yes" on the ALSA output, so a renderer can
+        -- open the card while MPD is paused. With the deck streaming the
+        -- deck holds the card and lets it go once a pause has faded out
+        -- (decision 46 f). AirPlay arbitration depends on it.
 
     @invariant NoAutoUpdate
         -- auto_update false; library.nix's timer runs `mpc update`.
@@ -1021,7 +1136,9 @@ contract MpdBridge {
     @invariant LanOnly
         -- nginx on 0.0.0.0:<ui.port>; websocat on 127.0.0.1:8600, the
         -- volume bridge on 127.0.0.1:8602 and the YouTube bridge on
-        -- 127.0.0.1:8604; MPD on loopback unless mpd.exposeOnLan.
+        -- 127.0.0.1:8604; the deck's page side door on 127.0.0.1:8601
+        -- and MPD on loopback; the front door on loopback unless
+        -- mpd.exposeOnLan.
 
     @invariant NoRoleEnforcement
         -- The bridge does not know which page a socket came from.
@@ -1039,38 +1156,33 @@ contract MpdBridge {
         -- MPD client.
 }
 
-contract VolumeWriter {
-    set: (level: Integer) -> Result
+-- Decision 45, amended by 46. Replaces contract VolumeWriter.
+contract Deck {
+    level: (percent: Integer) -> Result
+    cut: (lines: List<String>) -> Result
+    front_door: the MPD protocol on mpd.port (nixtune-deck.allium FrontDoor)
 
     @invariant NeverMpdSetvol
         -- On a host where volume.path is non-null, the page never sends
-        -- setvol. A host with the helper configured and no connection to
-        -- it reports that and writes nothing, because falling back to
-        -- setvol would mute the card (decision 14).
+        -- setvol: MPD's write path mutes the DAC2 HD (decision 14).
 
     @invariant SameScaleAsMpd
-        -- amixer -M, ALSA's normalized mapping, which is the scale MPD
-        -- reports.
+        -- The page and the deck speak MPD's 0 to 100, ALSA's normalized
+        -- mapping. The deck moves the card in its own raw steps where
+        -- the control has a decibel scale wider than 24 dB.
 
-    @invariant RejectsWhatItDoesNotUnderstand
-        -- One line per request, "set N", N an integer 0 to 100. Anything
-        -- else is answered with "err ..." and moves nothing.
+    @invariant OneAuthority
+        -- Only the deck writes the level and only the deck sends a
+        -- command that changes what is audible (nixtune-deck.allium).
 
     @guidance
-        -- nixtune-volume.socket on 127.0.0.1:8601 with Accept=yes; the
-        -- templated nixtune-volume@ unit runs the helper with stdin and
-        -- stdout on the socket, DynamicUser in the audio group with
-        -- DeviceAllow char-alsa; nixtune-volume-ws bridges 8602 to the
-        -- socket; nginx serves /volume. The helper resolves the card
-        -- index from /proc/asound/cards because alsa-lib reports a
-        -- missing control device as an invalid card number. The glide
-        -- between levels is the page's (nixtune-page.allium).
-        -- Built for every output with a hardware control, not only the
-        -- DAC2 HD: the headphone jack's PCM control (-102.39 dB to
-        -- +4 dB) and most USB controls are wider than 24 dB, so MPD
-        -- takes its dB write path on them too, and amixer's mapped
-        -- write is right on any card. Only the DAC2 HD's mute is
-        -- measured.
+        -- nixtune-deck.service listens on 127.0.0.1:8601 for pages and on
+        -- <mpd.port> for every MPD client, talks to MPD on
+        -- 127.0.0.1:<mpd.backendPort>, and takes MPD's pipe on
+        -- /run/nixtune-deck/feed.sock; nixtune-volume-ws bridges
+        -- websockets on 8602 to 8601; nginx serves /volume. amixer is
+        -- given the card as -D hw:CARD=<id>. nixtune-deck.allium
+        -- contracts DeckProtocol and FrontDoor are the protocols.
 }
 
 -- The YouTube helper (decision 27). The page's side of the line
@@ -1427,7 +1539,7 @@ entity OutputDevice {
     profile: HardwareProfile
     owner: ModuleDeclaration?
     volume: Integer
-    written_by: mpd | helper | airplay
+    written_by: mpd | deck | airplay
 
     invariant VolumeInRange {
         volume >= 0 and volume <= 100
@@ -1544,6 +1656,7 @@ entity KnownIssue {
 
 config {
     mpd_port: Integer = 6600
+    mpd_backend_port: Integer = 6599
     ui_port: Integer = 80
     websocket_port: Integer = 8600
     volume_socket_port: Integer = 8601
@@ -1898,8 +2011,8 @@ default KnownIssue mpd_setvol_mutes_dac2hd = {
     repo: nixtune,
     name: "MPD's dB write path hard-mutes the HiFiBerry DAC2 HD",
     status: open,
-    effect: "every setvol on this card lands on raw 0; worked around by volume.nix, which means any OTHER MPD client on the LAN, Home Assistant included, still mutes the room when it sets volume",
-    closes_when: "MPD is patched or configured to take the raw write path on a control with a wide dB range, or the helper is reachable to every client, which it is not"
+    effect: "every setvol MPD makes on this card lands on raw 0. Since decision 46 no client can make MPD do it on a host with the deck: the front door answers setvol, volume and getvol with the deck's level, and while the deck streams MPD has no mixer at all. A host without the deck (no page) is still exposed",
+    closes_when: "MPD is patched or configured to take the raw write path on a control with a wide dB range"
 }
 
 default KnownIssue hardware_unverified = {
@@ -2247,33 +2360,36 @@ rule DownloadTagged {
 
 -- Volume ------------------------------------------------------------------
 
-rule HelperWritesVolume {
-    when: VolumeLine(line)
+-- Decision 45: the deck writes the level; nixtune-deck.allium has the
+-- rules for how it moves.
+rule DeckWritesVolume {
+    when: DeckLine(page, line)
     requires: host.needs_volume_helper
     ensures:
-        if line matches "set N" and N in 0..100:
-            output.volume = N
-            output.written_by = helper
-            Replied("ok N")
-        else:
-            Replied("err ...")
+        if line matches "level N" and N in 0..100:
+            DeckTarget(N)                -- nixtune-deck.allium LevelAsked
+            output.written_by = deck
+        else if line is not a request of DeckProtocol:
+            Replied(page, "err ...")
 }
 
 rule ProtocolClientSetsVolume {
     when: ProtocolClientCommands(protocol_client, "setvol", level)
     requires: host.expose_mpd_on_lan
     ensures:
-        MpdProtocol.apply(player, "setvol " + level)
-        if host.hardware.output.kind = dac2hd:
-            OutputMuted(output: output)
+        if host.volume_path != null:
+            -- decision 46: the front door
+            DeckTarget(level)             -- nixtune-deck.allium ClientLevel
+        else:
+            MpdProtocol.apply(player, "setvol " + level)
+            if host.hardware.output.kind = dac2hd:
+                OutputMuted(output: output)
 
     @guidance
-        -- A real consequence and not a hypothetical: Home Assistant's
-        -- media_player.volume_set sends setvol, and on the DAC2 HD that
-        -- silences the room. Use HA for transport until KnownIssue
-        -- mpd_setvol_mutes_dac2hd closes. On the other outputs with a
-        -- control, what MPD's write does is not measured; on an output
-        -- without one (HDMI) setvol is MPD's software level and works.
+        -- Home Assistant's media_player.volume_set sends setvol. With the
+        -- deck it moves the deck's level like the page's fader. Without
+        -- the deck (no page) it is MPD's own write, which on the DAC2 HD
+        -- silences the room (KnownIssue mpd_setvol_mutes_dac2hd).
 }
 
 -- Output arbitration ------------------------------------------------------
@@ -2487,10 +2603,10 @@ surface Automation {
         demands MpdBridge
 
     @guarantee NothingIsAdded
-        -- Home Assistant speaks the MPD protocol on port 6600. The
-        -- module contributes one boolean, mpd.exposeOnLan, and a
-        -- firewall port. There is no nixtune-specific integration, no
-        -- API and no second protocol.
+        -- Home Assistant speaks the MPD protocol on port 6600, which is
+        -- the deck's front door (decision 46). The module contributes one
+        -- boolean, mpd.exposeOnLan, and a firewall port. There is no
+        -- nixtune-specific integration, no API and no second protocol.
 
     @guarantee SameTrustAsTheRoom
         -- An unauthenticated client on the LAN with full MPD rights,
@@ -2499,9 +2615,9 @@ surface Automation {
 
     @guidance
         -- Transport, queue and playlist control work, loading stored
-        -- playlists included since decision 29. Volume does not: see
-        -- KnownIssue mpd_setvol_mutes_dac2hd and rule
-        -- ProtocolClientSetsVolume.
+        -- playlists included since decision 29. Since decision 46 its
+        -- skips fade and its volume is the deck's level (rule
+        -- ProtocolClientSetsVolume).
 }
 
 surface FleetDeployment {
@@ -2641,8 +2757,7 @@ deferred Fleet.rows                 -- see: neoblade-config.allium
 -- Open Questions
 ------------------------------------------------------------
 
-open question "Whether page-side role limits (decision 8) stay acceptable once the player is used by people outside the household; the upgrade is a filtering proxy between websocat and MPD, which is the backend the decision avoided."
-open question "How a protocol client such as Home Assistant should set volume on a card MPD cannot write. A filtering proxy on 6600 that rewrites setvol into a call to the helper would fix it and would also give decision 8 its enforcement point, which suggests both problems have one answer."
+open question "Whether page-side role limits (decision 8) stay acceptable once the player is used by people outside the household. The filtering proxy the upgrade needs now exists as the deck's front door (decision 46); it enforces nothing about roles yet."
 open question "Whether shairport-sync's own mixer writes hold on the DAC2 HD, or hit the same dB-path mute MPD's do. airplay.nix gives it the hardware mixer today and nobody has moved the volume from an AirPlay sender and read the control back."
 open question "Whether DSP should be a declared option with a rebuild to change it, or a declared option plus a coefficient file in a persisted path that something on the Pi can write. The second is better to use and is the first crack in decision 1."
 open question "Whether the DJ console is built beside nixtune sharing its library and hardware layer, or whether nixtune's page grows a second mode and the no-backend decision is dropped. The spec assumes the first; nothing has been built either way."

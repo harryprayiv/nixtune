@@ -1,0 +1,720 @@
+-- allium: 3
+--
+-- nixtune-deck: the one process on the player that carries the sound
+-- from MPD to the card, moves the level, and changes what is audible.
+-- packages/nixtune-deck (Haskell, nixpkgs' Haskell set), run by
+-- nix/module/volume.nix as nixtune-deck.service. Pages reach it on the
+-- websocket at /volume; every MPD client reaches MPD through it on
+-- mpd.port.
+--
+-- WHY. nixtune-asbuilt-redesign.allium traces the redesign branch's
+-- failures to two state machines with their own timers deciding one
+-- level, with the browser in the middle of every transition. The first
+-- deck (decision 45, written in Rust) made one authority of them, but it
+-- could still only dip the card's level around MPD's own hard cut, so a
+-- skip was a fade out, a moment of silence and a fade in, and MPD could
+-- not crossfade on request at all. This deck carries the sound itself:
+-- MPD streams into it, it holds the next stretch of the track, and a
+-- change of what plays is a crossfade from the old track's own sound
+-- into the new one, from one MPD decoder. It is written in Haskell like
+-- nixtune-room, for one language across the player's own programs.
+--
+-- RELATION TO THE OTHER SPECS. Supersedes the first deck's spec (this
+-- file's previous version) entirely, and with it the mechanics of
+-- nixtune.allium decision 45 c; and decision 41's "not yet" for the
+-- crossfade at will. nixtune.allium decision 46 and nixtune-page.allium
+-- P67 record the change. The page's side of the line protocol is
+-- unchanged from P66.
+--
+-- FACTS THIS SPEC IS WRITTEN AGAINST, read 2026-11-29:
+--   - MPD (8711644, src/queue/PlaylistEdit.cxx SetSongIdRange) refuses
+--     `rangeid` on the song that is playing ("Cannot edit the current
+--     song"), and its crossfade begins only when the decoder has finished
+--     the current song (src/player/Thread.cxx). So MPD alone cannot end a
+--     song early into a crossfade.
+--   - MPD's pipe output (src/output/plugins/PipeOutputPlugin.cxx) popens
+--     its command at Open and pcloses it at Close; Play is a blocking
+--     fwrite with no timer, so it writes as fast as it is read. It has no
+--     Pause and no Cancel of its own: MPD closes it on pause
+--     (src/output/Thread.cxx InternalPause, IteratePause false), and on a
+--     seek what is already in the OS pipe stays there.
+--   - MPD's fifo output, by contrast, paces itself by a timer and drains
+--     the fifo itself when it is full (FifoOutputPlugin.cxx). It cannot
+--     run ahead, so it cannot be the deck's input.
+--   - Player::SeekDecoder cancels the outputs and waits for every one of
+--     them (MultipleOutputs::Cancel, WaitAll) before the command
+--     finishes, and a seek while paused leaves MPD paused. An output
+--     blocked in a write cannot take the cancel, so whoever reads MPD's
+--     pipe must keep reading while MPD carries out a command.
+--   - MPD's `status` elapsed is the time of the last chunk every output
+--     has played: for the pipe output, the last chunk written into the
+--     pipe.
+--   - The DAC2 HD's control is written correctly by amixer and not by
+--     MPD (nixtune.allium decision 14).
+
+------------------------------------------------------------
+-- Entities
+------------------------------------------------------------
+
+value Settings {
+    kissaten: Boolean = false
+    fade: Duration = 2500.milliseconds     -- 500 ms to 12 s
+    order: Integer = 3                     -- 1 linear .. 5 quintic
+    pivot: Integer = 50                    -- 0 ease out .. 100 ease in
+}
+
+-- STREAMING: seamless on (the default). MPD's one output is a pipe into
+-- the deck; the deck writes the card through aplay.
+-- LEVELING: seamless off (bit-perfect). MPD writes the card; the deck
+-- owns the level only.
+value Mode = streaming(rate, channels, sample: s32 | s16) | leveling(sink: card | mpd)
+
+entity Deck {
+    mode: Mode
+    settings: Settings                     -- kept in /var/lib/nixtune-deck/settings
+    target: Integer                        -- the level asked for, 0 to 100
+    level: { pos: Decibels, vel: Decibels per second }  -- the weight
+    phase: open | running(job, origin, since) | draining(since)
+    queue: List<CutRequest>                -- cuts waiting their turn, in order
+    holders: Map<Page, Timestamp>          -- pages holding new sound silent, last heard
+    mpd: Status?                           -- MPD's last status
+    link: Boolean                          -- the watcher's connection to MPD is up
+    crossfade_out: Job?
+
+    -- Streaming only:
+    sources: Map<SourceId, Source>
+    intake: into(SourceId) | discarding | awaiting_drain
+    feed_open: Boolean                     -- MPD's pipe output is open
+    output: closed | opened | closing      -- aplay, and with it the card
+    clock: Frames                          -- frames written to the card
+    waiters: List<{client, answer, since}> -- front door clients owed an answer
+}
+
+-- A stretch of MPD's sound with no break in it.
+entity Source {
+    avail: Frames                          -- held, not yet played
+    arrived: Frames
+    played: Frames
+    envelope: poised | hushed | ramp(from: Power, to: Power, start: Frames, length: Frames, curve: Curve)
+    ended: Boolean                         -- no more sound will come into it
+    marks: List<Mark>                      -- where its songs begin
+
+    -- poised: no sound yet; it rises from silence the moment its first
+    -- sound is played. hushed: held silent by a scrub; it is still played
+    -- (at nothing) so MPD keeps moving. A TAIL is a source that is not
+    -- the intake's and ramps to power 0.
+}
+
+-- From MPD's status: the song began this many frames into the source.
+value Mark {
+    start: Frames                          -- arrived - elapsed * rate; may be negative
+    songid: Integer
+    pos: Integer?
+    duration: Duration?
+}
+
+value CutRequest {
+    origin: page(Page) | client(Client)
+    framing: bare | listed(ok: Boolean)
+    lines: List<String>
+}
+
+------------------------------------------------------------
+-- Config
+------------------------------------------------------------
+
+config {
+    block: Duration = 10.milliseconds        -- one mix, while the card is open
+    tick: Duration = 10.milliseconds         -- the leveling spring's step while it moves
+    card_buffer: Duration = 150.milliseconds -- aplay's buffer (volume.nix bufferMs)
+    pipe: Integer = 16384                    -- bytes the pipe from MPD is shrunk to
+    margin: Duration = 200.milliseconds      -- lookahead beyond the fade out
+    mpd_patience: Duration = 10.seconds      -- for MPD to answer a cut, and for a drain
+    hold_patience: Duration = 3.seconds      -- a hold lapses this long after its page's last line
+    waiter_patience: Duration = 15.seconds   -- the longest a client's answer waits to settle
+    poll_every: Duration = 2.seconds         -- MPD's position read while it streams
+    publish_every: Duration = 1.second       -- the front door's view refreshed at least this often
+    level_every: Duration = 100.milliseconds -- the least time between two level reports
+    settle: Duration = 300.milliseconds      -- leveling: still this long before a reported level is somebody else's
+    save_after: Duration = 1.second
+    damper_plain: Duration = 1354.milliseconds
+    damper_kissaten: Duration = 2800.milliseconds
+    max_step: Duration = 50.milliseconds     -- the leveling spring's longest step after a stall
+    natural_end_slack: Duration = 500.milliseconds
+    fade_out: Duration = 320.milliseconds    -- transitions.fadeOutMs, outside Kissaten mode
+    fade_in: Duration = 900.milliseconds     -- transitions.fadeInMs, outside Kissaten mode
+    crossfade_off: Integer? = 6              -- seamless.crossfade, outside Kissaten mode
+    cut_most: Integer = 10000                -- lines in one page cut
+    page_line_most: Integer = 65536
+    client_line_most: Integer = 1048576
+    client_list_most: Integer = 2097152      -- bytes in one client command list, as MPD's default
+    outbox: Integer = 256                    -- lines waiting to go to one page
+}
+
+------------------------------------------------------------
+-- The level and the shapes (Shape.hs)
+------------------------------------------------------------
+
+-- Percent and decibels: dB = 60 log10(percent / 100), ALSA's normalized
+-- mapping for a control wider than 24 dB; 0% is silence. The weight is a
+-- critically damped spring in decibels, stiffness 4.74 / damper seconds,
+-- climbing at most 24 dB/s and falling at most 60 dB/s; going down past
+-- 72 dB under full it jumps to the target, and coming up from under that
+-- it starts there. It arrives exactly and never passes its goal.
+--
+-- A fade's curve: order n from 1 to 5 and pivot p, p*(x/p)^n before p and
+-- 1 - (1-p)*((1-x)/(1-p))^n after; only rises; plain is order 3, pivot
+-- 0.5. A fade moves POWER along its curve and the samples are scaled by
+-- the square root, so a fade out and a fade in of the same length and
+-- curve always sum to full power: an equal-power crossfade.
+
+------------------------------------------------------------
+-- Protocols
+------------------------------------------------------------
+
+contract DeckProtocol {
+    -- The pages' side door, one line per websocket message. Unchanged
+    -- from the first deck (nixtune-page.allium P66).
+    level: (percent: 0..100)
+    cut: (k: 1..config.cut_most) then k lines, each an MPD command whose
+         verb is one of play, playid, pause, stop, next, previous, seek,
+         seekid, seekcur, clear, add, addid, findadd, searchadd, load,
+         delete, deleteid
+    hold
+    release
+    kissaten: (0 | 1)
+    fade: (ms: 500..12000)
+    curve: (order: 1..5, pivot: 0..100)
+
+    -- Deck to page:
+    settings: (kissaten, fade, order, pivot)   -- on connect, and to every page on a change
+    level: (target, sounding, cutting)         -- on connect, and on a change, at most every level_every
+    err: (reason)                              -- to the page whose request failed
+
+    @invariant RefusesWhatItDoesNotUnderstand
+        -- Anything else is answered with err and changes nothing. A cut
+        -- with a verb outside the list is refused whole.
+}
+
+contract FrontDoor {
+    -- The MPD protocol on mpd.port, for every client. MPD itself is on
+    -- mpd.backendPort on loopback; one backend connection per client.
+
+    @invariant PassThrough
+        -- A request and its reply pass byte for byte, binary replies
+        -- included, one request at a time in the order the client sent
+        -- them, except as below.
+
+    @invariant CutsFade
+        -- While the deck streams and MPD plays, a request that changes
+        -- what is heard is a cut (rule ClientCut). A command list holding
+        -- one is one cut. The answer is MPD's own reply to the commands.
+
+    @invariant TheLevelIsTheDecks
+        -- setvol N, volume +-N and getvol are the deck's level, answered
+        -- by the deck; MPD never sees them. A getvol after a setvol says
+        -- what was set.
+
+    @invariant StatusIsWhatTheRoomHears
+        -- status says the deck's level as volume, and while the deck
+        -- streams and MPD plays, the song the room hears (songid, song,
+        -- duration) and how far into it (elapsed, time), from the marks,
+        -- moving with the clock between the deck's reports.
+
+    @invariant CurrentSongIsTheOneHeard
+        -- While MPD has moved on and the room still hears the end of the
+        -- song before, currentsong is that song, as MPD last reported it.
+
+    @invariant IdleWakesForTheRoom
+        -- An idle wanting player (or everything) also ends when the song
+        -- the room hears changes; one wanting mixer also ends when the
+        -- deck's level does. The deck sends MPD noidle, and the client gets
+        -- MPD's changes and the deck's together.
+}
+
+------------------------------------------------------------
+-- Rules: streaming
+------------------------------------------------------------
+
+rule Lookahead {
+    -- The reader takes MPD's sound into the intake's source until it
+    -- holds fade_out + margin (Kissaten: the fade + margin), then only
+    -- as fast as it is played. MPD's pipe output has no clock, so MPD
+    -- runs ahead by that much and no more.
+    when: every step
+    ensures:
+        if deck.intake = into(s): Grant(Bytes(Max(0, Lookahead() - s.avail) * frame_bytes))
+        else: Grant(Paced)        -- real time, no faster: MPD keeps moving and does not race ahead into sound that will be thrown away
+}
+
+rule CutAsked {
+    when: Asked(origin, cut(lines)) or ClientCut(client, framing, lines)
+    ensures:
+        if not deck.link:
+            Refuse(origin, "MPD is not connected")
+        else:
+            deck.queue = deck.queue + [{origin, framing, lines}]
+            if deck.phase = open: RunNext()
+}
+
+rule RunNext {
+    when: RunNext()
+    requires: deck.queue != []
+    let c = deck.queue.first
+    -- What the commands mean is read against what the room hears NOW,
+    -- before the source it hears becomes a tail (Translate).
+    let t = if c.framing = listed(ok: true) then {lines: c.lines, resume: null}
+            else Translate(Heard(), deck.mpd, c.lines)
+    ensures:
+        deck.queue = deck.queue.rest
+        if deck.feed_open:
+            -- MPD is streaming: what it sends until it answers is old
+            if deck.intake = into(s): Detach(s)
+            deck.intake = discarding
+        -- with nothing streaming there is no old sound: the source
+        -- waiting for sound keeps waiting, so a track started from
+        -- silence keeps its first frame
+        deck.phase = running(job: NewJob(), origin: c.origin, since: now)
+        Mpd(job, Cut(t.lines, c.framing, resume: t.resume))
+        Journal("cut " + verbs of t.lines)
+}
+
+rule Detach {
+    -- The source the room hears becomes a tail: it keeps playing from
+    -- its own lookahead and fades out from the power it is at, over the
+    -- fade out or what it holds, whichever is shorter. With nothing to
+    -- fade (no sound held, already silent, the card closed) it is
+    -- forgotten.
+    when: Detach(s)
+    let p0 = PowerAt(s.envelope, deck.clock)
+    let len = Min(FadeOut(), s.avail)
+    ensures:
+        if p0 = 0 or len = 0 or deck.output != opened: Forget(s)
+        else: s.envelope = ramp(p0, 0, deck.clock, len, Curve()); s.ended = true
+}
+
+rule CutAnswered {
+    when: Finished(job, result)
+    requires: deck.phase = running(job, origin)
+    ensures:
+        deck.mpd = result.status
+        if origin = page(p) and result is error: Said(p, "err " + result)
+        if origin = client(c): deck.waiters = deck.waiters + [{c, result.reply, now}]
+        if deck.queue != []: RunNext()
+        else if deck.intake = into(_): deck.phase = open    -- nothing was streaming; nothing to drain
+        else:
+            deck.phase = draining(since: now)
+            deck.intake = awaiting_drain
+            Drain()
+
+    @guidance
+        -- MPD cancelled its outputs before it answered (FACTS), so what
+        -- is in the pipe now is old sound: at most the 16 KiB pipe and
+        -- the 4 KiB of MPD's stdio buffer. Drain reads and discards what
+        -- is in the pipe at once. The stdio leftover can follow it, ahead
+        -- of the new sound, and lands at the very start of the new source,
+        -- which is still all but silent there.
+}
+
+rule Drained {
+    when: Drained()
+    requires: deck.intake = awaiting_drain
+    ensures:
+        deck.phase = open
+        if deck.queue != []: RunNext()
+        else:
+            deck.intake = into(NewSource(if deck.holders = {} then poised else hushed))
+            PollNow()                             -- marks for the new source
+}
+
+rule FirstSoundRises {
+    when: a block is mixed
+    requires: s.envelope = poised and s.avail > 0
+    ensures: s.envelope = ramp(0, 1, deck.clock, FadeIn(), Curve())
+
+    @guidance
+        -- In Kissaten mode the old track's fall and the new one's rise
+        -- have the same length and curve, offset only by the time MPD
+        -- took to answer, so they cross as an equal-power crossfade.
+        -- Outside it they are 320 ms out and 900 ms in, overlapping.
+}
+
+rule TailEnds {
+    when: a block is mixed
+    requires: s is a tail and (envelope reaches power 0 at its end, or s.ended and s.avail = 0)
+    ensures: Forget(s)                            -- what it still held is never played
+}
+
+rule FeedOpened {
+    -- MPD opened its pipe output again. If the intake's source already
+    -- has sound, nobody cut to this: MPD reopened by itself. The old
+    -- stream fades out from its lookahead and the new one fades in.
+    when: FeedOpened()
+    ensures:
+        deck.feed_open = true
+        if deck.intake = into(s) and s.arrived > 0:
+            Detach(s)
+            deck.intake = into(NewSource(poised))
+}
+
+rule FeedEnded {
+    -- MPD closed its pipe output.
+    when: FeedEnded()
+    ensures:
+        deck.feed_open = false
+        if deck.intake = into(s) and s.arrived > 0:
+            if the song at s's end is within natural_end_slack of its duration:
+                s.ended = true                    -- the end of the queue: played out to the last frame
+            else:
+                Detach(s)                         -- an output switched off, or MPD paused by something else: faded out
+            deck.intake = into(NewSource(poised))
+}
+
+rule CardOpensAndCloses {
+    when: every step
+    let wanted = (any source has avail > 0) or (deck.feed_open and deck.mpd.state = play)
+    ensures:
+        if deck.output = closed and wanted: deck.output = opened; PinControl(0 dB); StartAplay()
+        if deck.output = opened and not wanted: deck.output = closing; EndAplay()   -- OutputClosed when aplay has exited
+}
+
+rule ClientAnswered {
+    -- A cut that leaves MPD playing is answered as soon as the new sound
+    -- is being taken in. One that leaves MPD paused or stopped is
+    -- answered once nothing is fading and the card is free, so the
+    -- AirPlay hook's pause is answered when AirPlay can open the card.
+    when: every step
+    requires: deck.phase = open
+    ensures:
+        for w in deck.waiters:
+            if deck.mpd.state = play or (no tail is fading and deck.output = closed) or now >= w.since + config.waiter_patience:
+                Answer(w.client, w.answer)
+}
+
+rule MarksTaken {
+    when: Report(status, currentsong) or Polled(job, status)
+    requires: deck.intake = into(s) and status.state = play and status.songid != null
+    ensures:
+        s.marks = s.marks with {start: s.arrived - status.elapsed * rate, songid, pos, duration}
+                  replacing the mark for the same song, keeping every mark
+                  still ahead and the newest one already reached
+}
+
+rule Heard {
+    -- The song the room hears: from the intake's source once its first
+    -- sound has come out of the card, at played - card_buffer, the
+    -- newest mark that begins at or before that point. Null otherwise,
+    -- and the front door then gives MPD's own status.
+    when: every step
+    ensures: Publish({mpd, heard, at: now, target, streaming, player_version, mixer_version})
+
+    @guidance
+        -- player_version moves when the heard song changes; mixer_version
+        -- when the target does. Published on any change of those, of
+        -- MPD's status or of the heard song, and at least every
+        -- publish_every. MPD's elapsed runs ahead of what the deck has
+        -- read by whatever waits in the pipe, so a song's start is placed
+        -- up to 21 ms early.
+}
+
+------------------------------------------------------------
+-- Rules: what a command means (Translate.hs)
+------------------------------------------------------------
+
+rule Translate {
+    -- MPD runs ahead of the room by the lookahead, so near the end of a
+    -- track MPD can already be on the next one while the room hears the
+    -- last seconds of this one. A person means the track they hear.
+    when: Translate(heard, mpd, lines)
+    let ahead = heard != null and mpd.state = play and heard.songid != mpd.songid
+    ensures:
+        "next"         -> if ahead: "seekid <mpd.songid> 0" else "next"
+        "previous"     -> if ahead: "previous", "previous" else "previous"
+        "seekcur T"    -> if ahead: "seekid <heard.songid> T" else "seekcur T"
+        "seekcur +D|-D"-> from heard.elapsed, then as "seekcur T"
+        "pause", "pause 1" while playing -> resume = (heard.songid, heard.elapsed)
+        anything else  -> unchanged
+
+    @guidance
+        -- With a resume, the worker reads MPD's status after the lines,
+        -- and if MPD is paused sends "seekid SONGID ELAPSED", so play
+        -- resumes from what the room last heard and not from where MPD
+        -- had read ahead to. A client's command_list_ok_begin list is not
+        -- translated, since the number of list_OK it expects would change.
+}
+
+------------------------------------------------------------
+-- Rules: the level, holds, patience, settings
+------------------------------------------------------------
+
+rule LevelAsked {
+    when: Asked(origin, level(percent))
+    ensures:
+        deck.target = percent
+        deck.mixer_version += 1
+        SaveAfter(config.save_after)
+        -- streaming: the weight moves a step each block toward
+        -- dB(percent), and the samples are scaled by its amplitude,
+        -- interpolated across the block; with the card closed nothing is
+        -- heard and it is simply there.
+        -- leveling: the weight moves each tick and the card is written
+        -- through amixer -s in its own 0.5 dB steps (or MPD's setvol with
+        -- no control), and at start it is put at the stored level.
+}
+
+rule Holds {
+    when: Asked(page, hold) or Asked(page, release) or Closed(page) or now >= holders[page] + config.hold_patience
+    ensures:
+        hold: deck.holders[page] = now     -- new sources start hushed
+        release, close, lapse: deck.holders = deck.holders - page
+            if deck.holders = {}: every hushed source rises from silence (or waits poised for sound)
+
+    @guidance
+        -- Any line from a holding page renews its hold; a scrub sends a
+        -- cut every 220 ms, so only a page that has gone quiet lapses.
+}
+
+rule EveryWaitEnds {
+    when: now >= running.since + config.mpd_patience
+    requires: deck.phase = running(origin)
+    ensures:
+        Refuse(origin, "MPD did not answer"); every queued cut refused alike
+        streaming: deck.phase = draining; Drain()    -- the deck takes the stream again
+        leveling: deck.phase = open
+    -- A drain not confirmed within mpd_patience is taken as done.
+}
+
+rule LinkLost {
+    when: Link(false)
+    ensures:
+        deck.mpd = null
+        the running cut and the queue are refused "MPD went away"
+        deck.phase = open
+        streaming: if deck.intake != into(_): deck.intake = into(NewSource(poised))
+}
+
+rule Tuned {
+    when: Asked(page, kissaten(on)) or Asked(page, fade(ms)) or Asked(page, curve(order, pivot))
+    requires: the new settings differ
+    ensures:
+        deck.settings = new settings
+        SaveAfter(config.save_after)
+        Broadcast("settings ...")
+        EnforceCrossfade()
+
+    @guidance
+        -- A fade under way keeps its shape; the next one takes the new
+        -- settings. A longer fade makes the lookahead grow at once (the
+        -- reader runs ahead to it); a shorter one lets it shrink as it is
+        -- played.
+}
+
+rule EnforceCrossfade {
+    when: EnforceCrossfade()
+    let want = if deck.settings.kissaten then Max(1, Round(deck.settings.fade / 1 second)) else config.crossfade_off
+    requires: want != null and deck.link and deck.crossfade_out = null and crossfade_seen != want
+    ensures: Mpd(NewJob(), "crossfade " + want); crossfade_seen = want
+
+    @guidance
+        -- MPD's own crossfade still makes the overlap at the natural end
+        -- of a track, inside MPD, before the stream reaches the deck.
+}
+
+rule LevelingAdopts {
+    -- Leveling only: a level somebody else set on the card (alsamixer,
+    -- AirPlay) is taken as the target once the weight has been still for
+    -- settle, and not written back.
+    when: Report(status)
+    requires: deck.mode = leveling and deck.phase = open and the weight is still since settle
+              and Abs(status.volume - Percent(deck.level.pos)) > 1
+    ensures: deck.target = status.volume; the weight is put there
+}
+
+------------------------------------------------------------
+-- The front door's rules (FrontDoor.hs)
+------------------------------------------------------------
+
+rule ClientCut {
+    when: ClientSent(client, line or command list)
+    requires: deck.mode = streaming and deck.mpd.state = play
+    requires: some line is a cut:
+        play N, playid, pause (but not "pause 0"), stop, next, previous,
+        seek, seekid, seekcur, clear, deleteid of MPD's current song,
+        delete of a position or range holding it.
+        ("play" alone and "pause 0" while playing change nothing.)
+    ensures: CutAsked(client, framing, lines); the client waits for its answer (ClientAnswered), at most mpd_patience + waiter_patience
+}
+
+rule ClientLevel {
+    when: ClientSent(client, "setvol N" | "volume D" | "getvol")
+    ensures: setvol and volume set the door's level at once and ask the deck for it; getvol says it
+}
+
+------------------------------------------------------------
+-- Invariants (checked on every build by test/EngineSpec.hs, in a
+-- pretend room: an MPD that decodes instantly into a 21 ms pipe and keeps
+-- 0 to 25 frames of old sound in its stdio buffer after a jump, a reader,
+-- a worker answering after 1 ms to 2.5 s, a card that plays the plan,
+-- every frame labelled with its song, its position and how many jumps
+-- MPD had made when it wrote it)
+------------------------------------------------------------
+
+invariant NoJumps {
+    -- R1. A source's amplitude at the start of a block is where it ended
+    -- the block before, and a source starts from silence. The level's
+    -- weight is in the amplitude, so it is held to this too.
+    true
+}
+
+invariant WhatFadesOutNeverComesBack {
+    -- R2. Once a newer source has been heard, an older one only falls.
+    true
+}
+
+invariant OldSoundNeverReturns {
+    -- R3. Every frame a source plays was written by MPD after the last
+    -- jump before that source began, except the stdio leftover, which
+    -- only comes first and only while the source is under 0.05 in
+    -- amplitude.
+    true
+}
+
+invariant OneContinuousStretch {
+    -- R4. Within a source each frame follows the one before, or starts
+    -- the next song.
+    true
+}
+
+invariant ToldIsHeard {
+    -- R5. What the deck tells clients the room hears is what it hears,
+    -- within 80 ms, outside the first 60 ms of a song.
+    true
+}
+
+invariant OneAuthority {
+    -- Only the deck writes the card and the level, and every command a
+    -- client sends that changes what is heard goes through the deck,
+    -- except for the second a page's side door is down
+    -- (KnownIssue deck_fallback_cut).
+    true
+}
+
+invariant SettingsAreTheDecks {
+    -- Kissaten mode, the fade and the curve are the deck's: every page
+    -- shows the same ones, they survive a restart, and MPD's crossfade
+    -- follows them.
+    true
+}
+
+invariant BoundedWaits {
+    -- A cut is answered or refused within mpd_patience; a client's
+    -- answer waits at most waiter_patience more; a hold lapses
+    -- hold_patience after its page's last line. Nothing the deck does
+    -- leaves the room silent: the level is never lowered for a cut, and
+    -- a source that gets sound plays it.
+    true
+}
+
+------------------------------------------------------------
+-- What the deck writes to the journal
+------------------------------------------------------------
+
+-- At start: "streaming at 96000 Hz to hw:CARD=...", or "leveling only:
+-- the samples go from MPD to the card untouched". Then every change of
+-- phase ("open -> running", "running -> draining", "draining -> open"),
+-- every cut as it goes to MPD ("cut next"; after translation, "cut
+-- seekid"), "MPD opened a new stream", "MPD stopped streaming", "MPD did
+-- not answer a cut", and any failure to start aplay or set the card's
+-- control. `journalctl -u nixtune-deck -f -o short-precise` shows each.
+
+------------------------------------------------------------
+-- Test obligations (test/, run in the package build)
+------------------------------------------------------------
+
+-- EngineSpec, every scenario held to R1 to R5:
+--   a skip crossfades in Kissaten mode: both tracks are heard together
+--   a skip fades the old track out using its own sound, never silence first
+--   a skip never lets the old track come back, however slow MPD is
+--   a skip means the track after the one the room hears, even when MPD has moved on
+--   a track started from silence keeps its first frame and rises from nothing
+--   a pause resumes from what the room last heard
+--   a pause releases the card once the fade is done
+--   a front door client gets a skip answered as soon as the new sound is coming
+--   a front door client gets a pause answered once the sound has faded and the card is free
+--   a scrub stays silent while held and fades in on release
+--   a scrub lapses when the page goes quiet
+--   MPD that never answers is given up on, the page told, and the stream taken again
+--   the level moves without a jump however it is pushed
+--   the end of the queue plays the last track out to its end
+--   MPD opening its output again by itself fades from the old stream into the new
+--   leveling: the card is put at the stored level at start; it moves in half-decibel
+--     steps and arrives; a cut runs at once and a client is answered when MPD has;
+--     a level set elsewhere is adopted once the weight is still
+--   random sessions keep every rule: 1000 per build of 3 to 14 random actions
+--     (waits, skips both ways, absolute and relative seeks, pauses, plays,
+--     scrubs, fade changes, Kissaten on and off) against MPD answering in
+--     1 ms to 2.5 s and leaving 0 to 25 frames of leftover
+-- Eight deliberate faults were each caught when the tests were written:
+-- no drain after a cut, a tail fading from full power, no translation,
+-- no lookahead, a tail never forgotten, new sound starting loud, the
+-- heard position ignoring the card's buffer, and never discarding while
+-- MPD streams.
+-- FrontDoorSpec, against a pretend MPD on loopback: status and
+-- currentsong as the room hears them; setvol, volume, getvol; a skip
+-- handed to the deck and answered when it is; a skip passed straight to
+-- MPD while paused; command lists; a binary reply byte for byte; idle
+-- woken by the heard song, by noidle, and by MPD's own change; what
+-- counts as a cut. ShapeSpec, RequestsSpec, TranslateSpec, MixerSpec:
+-- their own.
+
+------------------------------------------------------------
+-- Known issues
+------------------------------------------------------------
+
+default KnownIssue deck_unheard = {
+    repo: nixtune,
+    name: "the streaming deck has not yet played through the DAC2 HD",
+    status: open,
+    effect: "everything above is tested in a pretend room and end to end against a pretend MPD that streams through `nixtune-deck feed` into a pretend card; the real pipe output, aplay on the DAC2 HD at 96 kHz, the control pinned at 0 dB, and the timing on a Pi 5 under a library scan are not yet measured",
+    closes_when: "a skip, a pause and resume, a scrub, a new queue, a Home Assistant skip and a volume sweep have been heard on the kitchen Pi with Kissaten mode off and on"
+}
+
+default KnownIssue deck_fallback_cut = {
+    repo: nixtune,
+    name: "a page whose side door to the deck is down sends cuts to MPD itself",
+    status: open,
+    effect: "for the second or two systemd takes to restart a deck that stopped, a skip from a page goes to the front door, which is the same deck and is down too; the page's MPD connection is down with it",
+    closes_when: "a deck that never stops"
+}
+
+default KnownIssue deck_is_the_audio_path = {
+    repo: nixtune,
+    name: "while the deck streams, a deck that stops stops the sound",
+    status: open,
+    effect: "MPD's pipe output fails when the deck goes, MPD stops playing with an output error, and every MPD client loses its connection; systemd restarts the deck within a second and play has to be pressed again",
+    closes_when: "accepted, or MPD is given a second output to fall back to"
+}
+
+default KnownIssue multiroom_handoff_waits_for_fade = {
+    repo: nixtune,
+    name: "the multiroom coordinator's switch from the direct output to the stream waits for the deck's fade",
+    status: open,
+    effect: "when the coordinator turns MPD's direct output off, the deck fades out what it holds and then lets go of the card; a Sendspin player opening the card inside that fade (up to transitions.fadeOutMs) finds it busy",
+    closes_when: "the coordinator's switch is measured on two rooms, and it waits for the card or the deck hands over explicitly"
+}
+
+default KnownIssue front_door_ipv4_only = {
+    repo: nixtune,
+    name: "the front door listens on IPv4 only",
+    status: open,
+    effect: "with exposeOnLan, MPD used to bind every address; the front door binds 0.0.0.0, so a client reaching the player over IPv6 alone is refused",
+    closes_when: "the front door listens on both"
+}
+
+------------------------------------------------------------
+-- Open questions
+------------------------------------------------------------
+
+open question "Whether the lookahead should be longer than the fade out, so a pause in Kissaten mode could fade over more than the fade, or shorter outside Kissaten mode, where 520 ms of lookahead is more than a 320 ms fade needs."
+open question "Whether a client's idle should be woken when the song the room hears changes even outside streaming, or whether MPD's own change, which is then right, is enough. Today only streaming wakes it."
+open question "Whether the bar should show a cut's fade, now that the level never dips and only the sources fade."

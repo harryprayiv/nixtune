@@ -32,6 +32,13 @@
 -- amend P2, P6, P20, P25 and P27 where they say so. The second
 -- IMPLEMENTATION STATUS block, after P42, is the current one.
 -- Revised again the same day, from listening: P43 to P47, after it.
+-- Revised 2026-11-29 against redesign at b2ba52e, after the redesign
+-- stopped answering and its fades went wrong: P66, after P65, which
+-- moves every change of what is audible, the level and Kissaten mode to
+-- nixtune-deck (nixtune-deck.allium). nixtune-asbuilt-redesign.allium
+-- says what was wrong and why. Revised again the same day: P67, after
+-- P66, when the deck came to carry the sound and to stand in front of
+-- MPD (nixtune.allium decision 46). The page's code did not change.
 --
 -- FACTS THIS SPEC IS WRITTEN AGAINST, checked 2026-10-31:
 --   - nixpkgs 6510408d builds mpd 0.24.15 with features = null, which
@@ -853,6 +860,75 @@
 --            a press of the key stores at once.
 --         e. The light behind the fader (P59) has this curve's outline.
 --
+-- Decision taken 2026-11-29, from the redesign failing in use. Built.
+--
+--   P66. THE DECK OWNS EVERY TRANSITION; THE PAGE ASKS AND SHOWS. The
+--       page no longer dips, waits, sends and rises. The shell helper's
+--       requests (set, dip, hush, rise, tune) are gone with it. On a host
+--       with a sound output the page opens a fourth websocket, /volume,
+--       to nixtune-deck (nixtune-deck.allium contract DeckProtocol).
+--       SUPERSEDES P43's sequence and rule SoftChange, SoftGoes and
+--       SoftRises; P44 a and b; P52 b, c, d and its sentence about this
+--       browser's settings; P58 d; P65 d; rules KissatenTuned,
+--       KissatenCrossfade and VolumeSet. P43's list of what changes what
+--       is audible stands, and so do P44 c, P52 a and e, P58 a to c and
+--       P65 a to c and e.
+--         a. A command that changes what is audible (P43's list) goes to
+--            the deck as `cut K` and K lines, one websocket message per
+--            line, because websocat joins the lines of one message into
+--            one. The page runs no timer for it. Rule Cut.
+--         b. A level is `level N`, at most every
+--            config.volume_send_interval and the last always. The cap
+--            stays where the hand put it until the deck reports that
+--            target; the lit wedge and the figures are the deck's
+--            `sounding`, except while it says a cut is under way, when
+--            they show the target (P43's choice, kept). On a host with
+--            no deck (the null output) `setvol N` goes to MPD as before.
+--         c. Kissaten mode and its fade, curve order and pivot are the
+--            deck's, the same on every page, kept on the player across
+--            restarts; nothing about them is kept in localStorage. The
+--            switch and the knobs send `kissaten`, `fade` and `curve`;
+--            the bar shows what the deck says, except the curve's window
+--            while a drag is in it. The deck sets MPD's crossfade.
+--         d. A scrub (P32) sends `hold` with its first step and `release`
+--            with the seek that ends it. It ends by itself, as though
+--            released, when it reaches the end it is heading for or
+--            after config.hold_most_steps, so a release the button never
+--            saw cannot leave it running.
+--         e. With a deck the idle connection does not wait for "mixer":
+--            every step of every fade is a mixer change, and the page
+--            read status for each one (nixtune-asbuilt-redesign.allium
+--            F5). The deck reports the level instead. AMENDS rule
+--            IdleReports: `status` and `currentsong` are each one read in
+--            flight (Coalesced), and currentsong is asked for only on
+--            "player" or "playlist".
+--         f. A page whose deck link is down sends a cut to MPD as it is,
+--            and says nothing; systemd restarts the deck within a second
+--            (nixtune-deck.allium KnownIssue deck_fallback_cut).
+--
+-- Decision taken 2026-11-29, with nixtune.allium decision 46. Built, by
+-- the module alone.
+--
+--   P67. THE PAGE'S MPD CONNECTION GOES THROUGH THE DECK. The MPD bridge
+--       (websocat on 8600) reaches <mpd.port> as before, and on a host
+--       with the deck that is the deck's front door (nixtune-deck.allium
+--       contract FrontDoor), not MPD. Nothing in the page changed for it.
+--         a. `status` says the song the room hears and how far into it.
+--            MPD runs a few seconds ahead of the room while the deck
+--            holds the next stretch of the track; without this the
+--            playhead would run ahead and the title would change before
+--            the song did. The page's once-a-second clock counts on from
+--            there.
+--         b. The idle connection is woken with "changed: player" when the
+--            song the room hears changes, so the title changes when the
+--            room hears the new song.
+--         c. P66 a stands: a change of what is audible still goes to the
+--            deck's side door as `cut K`, so `clear`, `add`, `play` is one
+--            crossfade. A transport command sent to MPD over the bridge
+--            would be faded by the front door too, one command at a time.
+--         d. The level shown is still the deck's report (P66 b); `status`
+--            says the deck's target as volume.
+--
 -- IMPLEMENTATION STATUS on the youtube branch, 2026-10-31:
 --
 --   BUILT      P2, P5, P6, P7 (with the regex probe), P8, P9, P17, P18,
@@ -1037,6 +1113,8 @@ contract MpdBridge {
     @invariant LoopbackOnly
         -- websocat and MPD listen on loopback; nginx proxies /ws. 6600
         -- on the LAN is mpd.exposeOnLan's business and not the page's.
+        -- With the deck, websocat's <mpd.port> is the deck's front door
+        -- and MPD is behind it (P67).
 
     @invariant NoRoleEnforcement
         -- The bridge cannot tell the host page from the guest page.
@@ -1048,33 +1126,34 @@ contract MpdBridge {
         -- nixtune-websocket.service.
 }
 
-contract VolumeWriter {
-    set: (level: Integer) -> Unit
+-- P66. Replaces contract VolumeWriter (the shell helper's set, dip,
+-- hush, rise and tune).
+contract Deck {
+    level: (percent: Integer) -> Unit
+    cut: (lines: List<String>) -> Unit
+    hold: () -> Unit
+    release: () -> Unit
+    kissaten: (on: Boolean) -> Unit
+    fade: (ms: Integer) -> Unit
+    curve: (order: Integer, pivot: Integer) -> Unit
 
-    @invariant NeverSetvolOnAHelperHost
+    @invariant NeverSetvolOnADeckHost
         -- When caps.volume_path is non-null the page never sends setvol.
-        -- With the helper unreachable it says so and writes nothing.
+        -- With the deck unreachable it says so and writes nothing.
 
     @invariant SameScaleAsMpd
-        -- amixer -M, ALSA's normalized mapping, which is what MPD's
-        -- `status` reports as volume.
+        -- `level N` and the deck's reports are on MPD's 0 to 100, ALSA's
+        -- normalized mapping.
 
-    @invariant Glides
-        -- P44, P49. The page sends the level wanted and nothing in
-        -- between; the helper moves the card there in equal steps of
-        -- loudness and never at once. The last value named is always
-        -- sent.
-
-    @invariant EasesRunOnThePlayer
-        -- P43. dip, hush and rise are carried out by the helper, which
-        -- brings the level back by itself when the page that dipped
-        -- goes quiet or goes away.
+    @invariant ThePageRunsNoTransitionTimer
+        -- P66 a. The page sends a cut and is done with it. When the
+        -- level goes down, when MPD runs the cut and when the level comes
+        -- back are the deck's to decide.
 
     @guidance
-        -- One line per request over the /volume websocket: "set N",
-        -- "dip", "hush", "rise". The helper answers "ok N", "ok dip",
-        -- "ok rise" or "err ...". Only "ok dip" and an error are acted
-        -- on, by SoftChange.
+        -- nixtune-deck.allium contract DeckProtocol is the line protocol.
+        -- Since P67 the page's MPD bridge also reaches the deck, at its
+        -- front door; this contract is the side door.
 }
 
 contract ArtCache {
@@ -1310,13 +1389,15 @@ entity Page {
     -- P34: at most one read of each kind in flight.
     queue_read: Coalesced
     playlist_read: Coalesced
-    -- P43: an eased change of what is playing.
-    soft: SoftPhase = level
-    soft_waiting: List<List<String>>
-    soft_level: Integer?
-    -- P39, P40.
-    album_mode: Boolean = false         -- shown as Kissaten mode (P52)
-    kiss: { fade: Duration, order: Integer, pivot: Integer }  -- P65; 2.5 s, 3 and 50 to begin
+    -- P34, P66 e: the two reads every idle report asks for.
+    status_read: Coalesced
+    current_read: Coalesced
+    -- P66: the deck's link and what it last said.
+    deck_link: Boolean = false
+    deck_level: { target: Integer, sounding: Integer, cutting: Boolean }?
+    -- P39, P40, P66 c.
+    album_mode: Boolean = false         -- shown as Kissaten mode (P52); the deck's
+    kiss: { fade: Duration, order: Integer, pivot: Integer }  -- P65; the deck's
     column_order: List<Axis>            -- P53; genre, artist, album to begin
     album_pending: Boolean = false
     dest: DestKind = to_queue
@@ -1585,12 +1666,7 @@ config {
     volume_step: Integer = 5
     unmute_floor: Integer = 20
     volume_send_interval: Duration = 60.milliseconds  -- P49
-    soft_ack: Duration = 900.milliseconds             -- P43
-    soft_rise: Duration = 1500.milliseconds
-    soft_hold: Duration = 1400.milliseconds
-    kiss_damper: Duration = 2800.milliseconds         -- P52
-    kiss_fade_least: Duration = 500.milliseconds
-    kiss_fade_most: Duration = 12000.milliseconds
+    hold_most_steps: Integer = 300                    -- P66 d
     kiss_fades: List<Integer> = [500, 750, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000, 10000, 12000]  -- P58, ms
     kiss_orders: List<String> = ["linear", "quad", "cubic", "quart", "quint"]  -- P65
     curve_stop_distance: Number = 16.0                -- P65, pixels
@@ -1601,6 +1677,7 @@ config {
     bar_extras_breakpoint: String = "76rem"
     cache_version: String = "v2"
     idle_subsystems: String = "player mixer playlist options database update sticker stored_playlist"
+    idle_subsystems_with_deck: String = "player playlist stored_playlist options database update sticker"  -- P66 e
 }
 
 ------------------------------------------------------------
@@ -1620,7 +1697,7 @@ rule PageStarts {
         LinkOpened(conn: idle)
         LinkOpened(conn: lib)
         if caps.volume_path != null:
-            VolumeLinkOpened()
+            DeckLinkOpened()
         if caps.youtube_path != null:
             YoutubeLinkOpened()
 
@@ -1644,7 +1721,7 @@ rule LinkGreeted {
             Sent(link, Request{kind: stats})
             Sent(link, Request{kind: regex_probe})
         if link.conn = idle:
-            Sent(link, "idle " + config.idle_subsystems)
+            Sent(link, "idle " + (if caps.volume_path != null then config.idle_subsystems_with_deck else config.idle_subsystems))
         if link.conn = lib and page.view = library:
             LibraryReloaded()
 
@@ -1743,9 +1820,9 @@ rule ReplyRead {
 rule IdleReports {
     when: IdleChanged(subsystems)
     ensures:
-        Sent(cmd, Request{kind: status})
-        if "player" in subsystems:
-            Sent(cmd, Request{kind: current})
+        Coalesced(page.status_read, Request{kind: status})
+        if "player" in subsystems or "playlist" in subsystems:
+            Coalesced(page.current_read, Request{kind: current})
         if "playlist" in subsystems and page.view = queue:
             QueueChangesRequested()
         if "sticker" in subsystems and page.view = queue:
@@ -1754,12 +1831,13 @@ rule IdleReports {
             Sent(cmd, Request{kind: stats})
         if "stored_playlist" in subsystems and page.view = queue and page.role = host:
             PlaylistsRefreshed()
-        Sent(idle, "idle " + config.idle_subsystems)
+        Sent(idle, "idle " + (if caps.volume_path != null then config.idle_subsystems_with_deck else config.idle_subsystems))
 
     @guidance
-        -- currentsong only on "player": today it goes out on every idle
-        -- event, which on a busy queue is one wasted round trip per
-        -- change. The volume comes back in `status` on "mixer".
+        -- P66 e. Coalesced: a report while a read is out marks it stale,
+        -- and one more read follows its reply. With a deck the level
+        -- comes from the deck; without one it comes back in `status` on
+        -- "mixer".
 }
 
 rule StatsArrive {
@@ -2294,20 +2372,35 @@ rule Scrubbed {
     requires: page.hold != null and page.hold.press = press
     requires: page.status.duration > 0 and page.status.state != stopped
     let by = if page.hold.steps >= config.hold_fast_after then config.hold_step_fast else config.hold_step
-    let to = Clamp(page.status.elapsed + by * page.hold.direction, 0, page.status.duration - 1)
+    let last = Max(0, page.status.duration - 1)
+    let to = Clamp(page.status.elapsed + by * page.hold.direction, 0, last)
+    let at_end = if page.hold.direction > 0 then page.status.elapsed >= last else page.status.elapsed <= 0
     ensures:
-        page.hold.scrubbing = true
-        page.hold.steps = page.hold.steps + 1
-        page.status.elapsed = to
-        Sent(cmd, "seekcur " + to)
-        after config.hold_every: ScrubStep(press: press)
+        if at_end or page.hold.steps >= config.hold_most_steps:
+            -- P66 d: ends as a release would
+            if page.hold.scrubbing: ScrubReleased()
+        else:
+            if page.hold.steps = 0: DeckSent("hold")
+            page.hold.scrubbing = true
+            page.hold.steps = page.hold.steps + 1
+            page.status.elapsed = to
+            Cut(["seekcur " + to])
+            after config.hold_every: ScrubStep(press: press)
+}
+
+rule ScrubReleased {
+    when: SkipLetGo(direction) or ScrubReleased()
+    requires: page.hold != null and page.hold.scrubbing
+    ensures:
+        Cut(["seekcur " + page.status.elapsed])
+        DeckSent("release")
 }
 
 rule SkipReleased {
     when: SkipLetGo(direction)
     ensures:
         if not page.hold.scrubbing:
-            Sent(cmd, if direction < 0 then "previous" else "next")
+            Cut([if direction < 0 then "previous" else "next"])
         page.hold = null
 
     @guidance
@@ -2717,91 +2810,66 @@ rule KeyPressed {
         if key = "m": MuteToggled()
 }
 
--- P43.
-rule SoftChange {
-    when: SoftCommands(lines)
-    requires: page.role = host
+-- P66 a. Replaces P43's SoftChange, SoftGoes and SoftRises.
+rule Cut {
+    when: Cut(lines)
     ensures:
-        if caps.volume_path = null or not VolumeWriter.reachable:
-            SentAsList(cmd, lines)
-        else if page.soft = dipped:
-            VolumeWriter.dip()
-            SentAsList(cmd, lines)
-            after config.soft_rise: SoftRisen()
+        if page.deck_link:
+            DeckSent("cut " + lines.count)
+            for l in lines: DeckSent(l)
         else:
-            page.soft_waiting = page.soft_waiting + [lines]
-            if page.soft = level:
-                page.soft_level = page.status.volume
-                if page.status.state = playing: VolumeWriter.dip()
-                else: VolumeWriter.hush()
-            page.soft = dipping
-            after config.soft_ack: SoftDipped()
-}
-
-rule SoftGoes {
-    when: SoftDipped()
-    requires: page.soft = dipping
-    ensures:
-        for lines in page.soft_waiting:
             SentAsList(cmd, lines)
-        page.soft_waiting = []
-        page.soft = dipped
-        after config.soft_rise: SoftRisen()
 
     @guidance
-        -- SoftDipped() is also the helper's "ok dip", and its "err",
-        -- which means the level could not be read and was not moved.
+        -- One websocket message per line. The deck runs the lines as one
+        -- MPD command list in silence (nixtune-deck.allium).
 }
 
-rule SoftRises {
-    when: SoftRisen()
-    requires: page.soft = dipped
-    requires: page.hold = null or not page.hold.scrubbing
-    ensures:
-        VolumeWriter.rise()
-        page.soft = level
-        after config.soft_hold: page.soft_level = null
-
-    @guidance
-        -- SoftRisen() is also every `player` idle event. Each timer is
-        -- numbered, and one from an earlier request does nothing.
-}
-
--- P52. Replaces P45's CrossfadeStepped.
-rule KissatenTuned {
-    when: KissFadeSet(ms) or KissOrderStepped() or CurveDragged(stop, pivot) or ToggleAlbumMode() or VolumeLinkOpened()
+-- P66 c. Replaces KissatenTuned and KissatenCrossfade.
+rule KissatenAsked {
+    when: ToggleAlbumMode() or KissFadeSet(ms) or KissOrderStepped() or CurveDragged(stop, pivot)
     requires: page.role = host
     ensures:
-        if page.album_mode:
-            SentToHelper("tune " + config.kiss_damper + " " + page.kiss.fade + " " + page.kiss.order + " " + page.kiss.pivot)
-        else:
-            SentToHelper("tune")
+        if page.deck_link:
+            DeckSent(one of "kissaten 0|1", "fade MS", "curve ORDER PIVOT")
+        else if ToggleAlbumMode():
+            page.album_mode = not page.album_mode   -- adds only: nothing to fade
 }
 
-rule KissatenCrossfade {
-    when: KissCommitted() or ToggleAlbumMode()
-    requires: page.role = host and page.album_mode
-    ensures: Sent(cmd, "crossfade " + Max(1, Round(page.kiss.fade / 1000)))
+rule DeckSaid {
+    when: DeckLine(words)
+    ensures:
+        if words = ["settings", k, fade, order, pivot]:
+            page.album_mode = k = 1
+            if page.curve_drag = null:
+                page.kiss = { fade: fade, order: order, pivot: pivot }
+        if words = ["level", target, sounding, cutting]:
+            page.deck_level = { target, sounding, cutting: cutting = 1 }
+            if Draft{kind: volume} is within 1 of target and the sender is idle:
+                Draft{kind: volume} = null
+        if words.first = "err":
+            page.error = words.rest
 }
 
+-- P66 b. Replaces VolumeSet.
 rule VolumeSet {
     when: VolumeTarget(level)
     requires: page.role = host
     requires: level >= 0 and level <= caps.max_volume
     ensures:
         Draft{kind: volume, value: level}
-        if page.soft_level != null:
-            page.soft_level = level
-        if caps.volume_path != null:
-            VolumeWriter.set(level)
+        if page.deck_link:
+            DeckSent("level " + level)
+        else if caps.volume_path != null:
+            page.error = "The player's level control is not reachable; the level was not changed."
         else:
             Sent(cmd, "setvol " + level)
 
     @guidance
-        -- The draft is dropped when `status` reports a level within one
-        -- of it. The slider's floor is volume_floor; zero belongs to
-        -- mute, which remembers the level to return to (unmute_floor
-        -- when none).
+        -- At most every config.volume_send_interval, the last always.
+        -- The slider's floor is volume_floor; zero belongs to mute,
+        -- which remembers the level to return to (unmute_floor when
+        -- none).
 }
 
 ------------------------------------------------------------
@@ -2971,14 +3039,16 @@ surface HostPage {
         SkipPressed(direction)
         SkipLetGo(direction)
         ToggleAlbumMode()
-        CycleCrossfade()
+        KissFadeSet(ms)
+        KissOrderStepped()
+        CurveDragged(stop, pivot)
         SetBarTab(tab)
         VolumeTarget(level)
         KeyDown(key, focus)
 
     contracts:
         demands MpdBridge
-        demands VolumeWriter
+        demands Deck
         demands ArtCache
         demands FilterExpression
         demands ReplyBounds
