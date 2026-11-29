@@ -62,6 +62,17 @@ spec = do
     two <- takeFrames b (SrcId 1) 4
     three <- takeFrames b (SrcId 1) 4
     (BS.concat one, BS.concat two, BS.concat three) `shouldBe` ("abc", "defg", "h")
+
+  it "splits a source's sound, the start staying and the rest moving" $ do
+    b <- newBuffers
+    addChunk b (SrcId 1) "abcd"
+    addChunk b (SrcId 1) "efgh"
+    _ <- takeFrames b (SrcId 1) 1
+    splitSource b (SrcId 1) (SrcId 2) 4
+    addChunk b (SrcId 2) "ij"
+    stay <- takeFrames b (SrcId 1) 99
+    moved <- takeFrames b (SrcId 2) 99
+    (BS.concat stay, BS.concat moved) `shouldBe` ("bcde", "fghij")
   where
     head' (x : _) = x
     head' [] = 0

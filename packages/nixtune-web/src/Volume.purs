@@ -1,12 +1,14 @@
 -- | The level: how a change is asked for. The bar that asks is in Player.
 -- |
 -- | The page does not move the level. A press or a drag names where the
--- | level should be, and the deck on the player moves there by itself: in
--- | the card's own decibel steps, with the motion of a weight, so that a
--- | fast or erratic hand produces a slow and even change in the room
+-- | level should be, and the deck on the player moves there by itself:
+-- | promptly, or in Kissaten mode along the glide chosen on the bar
+-- | (sneak, straight, ease, settle, linger; Glides), so that a fast or
+-- | erratic hand produces the change in the room that was chosen
 -- | (packages/nixtune-deck). Doing it on the player means the motion does
 -- | not depend on this page's timers or on the wifi, and it finishes if
--- | the phone is locked half way.
+-- | the phone is locked half way. A level set from Home Assistant or any
+-- | other MPD client moves the same way, through the deck's Conductor.
 -- |
 -- | What the page shows is two things. The cap is where the hand put it.
 -- | The lit part of the wedge and the figures are where the deck says the

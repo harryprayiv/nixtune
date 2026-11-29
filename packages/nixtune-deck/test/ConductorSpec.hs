@@ -1,4 +1,4 @@
--- | The front door against a pretend MPD over real loopback sockets.
+-- | The Conductor against a pretend MPD over real loopback sockets.
 module ConductorSpec (spec) where
 
 import Control.Concurrent (forkIO, threadDelay)
@@ -64,7 +64,7 @@ fakeMpd seen wake = do
   pure (fromIntegral port)
 
 data Rig = Rig
-  { rigDoor :: Door
+  { rigConductor :: Conductor
   , rigSeen :: TVar [B.ByteString]
   , rigWake :: TVar Int
   , rigPosted :: TVar [Event]
@@ -81,14 +81,14 @@ rig au = do
   audible <- newTVarIO (Just au)
   replies <- newTVarIO M.empty
   target <- newTVarIO (auTarget au)
-  let door = Door (Addr "127.0.0.1" mpdPort) (\e -> atomically (modifyTVar' posted (<> [e]))) audible replies target (pure 1000)
+  let con = Conductor (Addr "127.0.0.1" mpdPort) (\e -> atomically (modifyTVar' posted (<> [e]))) audible replies target (pure 1000)
   probe <- socket AF_INET Stream defaultProtocol
   bind probe (SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
   port <- fromIntegral <$> socketPort probe
   close probe
-  serveConductor (Addr "127.0.0.1" port) door
+  serveConductor (Addr "127.0.0.1" port) con
   threadDelay 20000
-  pure (Rig door seen wake posted audible port)
+  pure (Rig con seen wake posted audible port)
 
 dial :: Rig -> IO Conn
 dial r = do
@@ -171,7 +171,7 @@ spec = do
     case [cid | ClientCut cid _ _ <- posted] of
       (cid : _) -> do
         threadDelay 50000
-        answerClient (rigDoor r) cid "OK\n"
+        answerClient (rigConductor r) cid "OK\n"
       [] -> expectationFailure "no cut"
     answer c `shouldReturn` ["OK"]
     [ls | ClientCut _ Bare ls <- posted] `shouldBe` [["next"]]
@@ -192,7 +192,7 @@ spec = do
     answer c `shouldReturn` ["OK"]
     sendLines c ["command_list_ok_begin", "clear", "add \"y\"", "play", "command_list_end"]
     posted <- waitFor (rigPosted r) (any isCut')
-    mapM_ (\cid -> answerClient (rigDoor r) cid "list_OK\nlist_OK\nlist_OK\nOK\n") [cid | ClientCut cid _ _ <- posted]
+    mapM_ (\cid -> answerClient (rigConductor r) cid "list_OK\nlist_OK\nlist_OK\nOK\n") [cid | ClientCut cid _ _ <- posted]
     answer c `shouldReturn` ["list_OK", "list_OK", "list_OK", "OK"]
     [(f, ls) | ClientCut _ f ls <- posted] `shouldBe` [(Listed True, ["clear", "add \"y\"", "play"])]
 

@@ -6,6 +6,7 @@ module Page where
 import Prelude
 
 import Art (artUrl)
+import Data.Number as Number
 import Caps (Station)
 import Data.Array (elem, length, null)
 import Data.Array as Array
@@ -20,7 +21,7 @@ import Halogen.HTML.Properties as HP
 import Library (libraryView)
 import Mpd (PlayState(..))
 import Mpd as Mpd
-import Player (playerBar, qualityBadges, seekRow)
+import Player (display, playerBar, qualityBadges, record, seekRow)
 import PlaylistView as PlaylistView
 import Reorder (rowRef, rowShift)
 import RoomsView (roomsView)
@@ -30,6 +31,8 @@ import Types
   , Role(..)
   , State
   , View(..)
+  , Voice
+  , VoiceState(..)
   , pageRef
   , partyOn
   , vetoLimit
@@ -157,40 +160,17 @@ nowPlaying st =
     Stopped -> "Nothing playing. The first thing you add starts it."
 
 -- | The record that is playing, large, beside the queue on a screen
--- | wide enough to have room beside it: the sleeve with its disc out
--- | and turning, as in the bar, and in the middle of the disc a half
--- | circle that fills from left to right as the track plays. The half
--- | circle is cut from the cover itself, blurred until only its colours
--- | are left: bright for what has played and dark for what has not, so
--- | it takes each record's own palette with nothing computed. With no
--- | cover it is the display's colour.
+-- | wide enough to have room beside it: the sleeve with its disc out and
+-- | turning, as in the bar, the half of the disc out of the sleeve
+-- | blurring as the track plays (Player.record), and the title and the
+-- | artist and album as the player's display shows them.
 deck :: forall m. State -> H.ComponentHTML Action () m
 deck st =
   HH.div [ cls "deck" ]
-    [ HH.div [ classes ([ "jacket", "big" ] <> (if st.status.state == Playing then [ "turning" ] else [])) ]
-        [ HH.div [ cls "disc" ]
-            [ case cover of
-                Just url -> HH.img [ cls "label", HP.src url, HP.alt "" ]
-                Nothing -> HH.div [ cls "label blank" ] []
-            , HH.div [ cls "gauge", HP.style ("--played:" <> show pct) ]
-                [ HH.div ([ cls "rest" ] <> tint) []
-                , HH.div ([ cls "done" ] <> tint) []
-                ]
-            , HH.div [ cls "spindle" ] []
-            ]
-        , case cover of
-            Just url -> HH.img [ cls "sleeve", HP.src url, HP.alt "", HE.onError \_ -> ArtMissing ]
-            Nothing -> HH.div [ cls "sleeve blank" ] [ icon "disc" ]
-        ]
-    , HH.div [ cls "deck-title" ] [ HH.text (maybe "" Mpd.songTitle st.current) ]
-    , HH.div [ cls "deck-line" ] [ HH.text (maybe "" Mpd.songLine st.current) ]
+    [ record "big" st
+    , HH.div [ cls "deck-title" ] [ display st _.title (maybe "" Mpd.songTitle st.current) ]
+    , HH.div [ cls "deck-line" ] [ display st _.line (maybe "" Mpd.songLine st.current) ]
     ]
-  where
-  cover = artUrl st
-  tint = maybe [] (\url -> [ HP.style ("background-image:url('" <> url <> "')") ]) cover
-  pct =
-    if st.status.duration > 0.0 && st.status.state /= Stopped then clamp 0.0 100.0 (st.status.elapsed / st.status.duration * 100.0)
-    else 0.0
 
 -- | Clear the queue, in two presses. MPD has no undo for `clear`, and a
 -- | queue a room spent an evening building is one stray tap from gone, so
@@ -251,8 +231,9 @@ queueView st = case st.role, st.pane of
     if null st.queue then HH.p [ cls "empty" ] [ HH.text "The queue is empty. Add something from the library or pick a station." ]
     else HH.ul [ classes ([ "list" ] <> (if isJust st.drag then [ "dragging" ] else [])) ] (Array.mapWithIndex item st.queue)
   -- Where the player is. Everything before it has been played, which is
-  -- what dims those rows; with random on the order is not the order they
-  -- were heard in, so nothing is dimmed.
+  -- what dims those rows, except a song still fading out in the room;
+  -- with random on the order is not the order they were heard in, so
+  -- nothing is dimmed.
   playing = st.status.song
   held = map _.from st.drag
   item i s =
@@ -261,9 +242,14 @@ queueView st = case st.role, st.pane of
         , classes
             ( [ "song" ]
                 <> (if Just pos == playing then [ "current" ] else [])
-                <> (if not st.status.random && playing /= Nothing && Just pos < playing then [ "past" ] else [])
+                <> (if not st.status.random && playing /= Nothing && Just pos < playing && voice == Nothing then [ "past" ] else [])
                 <> (if held == Just i then [ "held" ] else [])
                 <> (if isJust headAt then [ "playhead" ] else [])
+                <> (case voice of
+                      Just v | v.state == Going -> [ "going" ]
+                      Just v | v.state == Coming -> [ "coming" ]
+                      _ -> []
+                   )
             )
         ]
           -- The style is left off entirely for a row that is not moving,
@@ -301,16 +287,30 @@ queueView st = case st.role, st.pane of
           dy -> [ PlaylistView.shiftStyle (held == Just i) dy ]
       )
         <> maybe [] (\p -> [ "--at:" <> show p <> "%" ]) headAt
-    -- Where the playhead is in this row, as a share of the row's
-    -- width. The row that is playing has one. So does the row after
-    -- it while MPD is crossfading into it: for the last `xfade`
-    -- seconds of a track the next one is already sounding, and its
-    -- playhead starts from the left as the first one's reaches the
-    -- right. With shuffle on the next track is not the next row, so
-    -- only the playing row has one.
+        <> maybe [] (\v -> [ "--gain:" <> show (gainOf v) ]) voice
+    -- Where the playhead is in this row, as a share of the row's width.
+    --
+    -- With the deck carrying the sound, every song the room hears has
+    -- one, where the deck says the room is in it: during a crossfade the
+    -- song going and the song coming both have one, the one going fading
+    -- as its sound does, the one coming brightening, whatever rows they
+    -- are on and with shuffle on or off. The same song heard twice (a
+    -- skip back to its start) shows where the one coming is.
+    voice =
+      Array.find (\v -> Just v.id == s.id) (Array.filter (\v -> v.state /= Going) st.voices <> Array.filter (\v -> v.state == Going) st.voices)
+    fromVoice = case voice of
+      Just v | v.duration > 0.0 -> Just (clamp 0.0 100.0 (v.elapsed / v.duration * 100.0))
+      _ -> Nothing
+    -- Without the deck (no sound output, or seamless off), the row
+    -- that is playing has one. So does the row after it while MPD is
+    -- crossfading into it: for the last `xfade` seconds of a track the
+    -- next one is already sounding, and its playhead starts from the
+    -- left as the first one's reaches the right. With shuffle on the
+    -- next track is not the next row, so only the playing row has one.
     left = st.status.duration - st.status.elapsed
     fading = toNumber st.status.xfade
     headAt
+      | not (null st.voices) = fromVoice
       | Just pos == playing && st.status.duration > 0.0 =
           Just (clamp 0.0 100.0 (st.status.elapsed / st.status.duration * 100.0))
       | Just (pos - 1) == playing && not st.status.random && st.status.state == Playing
@@ -336,6 +336,18 @@ queueView st = case st.role, st.pane of
               )
           ]
       ]
+
+-- | A sound's loudness, 0 to 1, as its fade has brought it: equal power,
+-- | as the deck crossfades.
+gainOf :: Voice -> Number
+gainOf v =
+  let
+    p = if v.fade > 0.0 then clamp 0.0 1.0 (1.0 - v.left / v.fade) else 1.0
+  in
+    case v.state of
+      Going -> Number.cos (Number.pi / 2.0 * p)
+      Coming -> Number.sin (Number.pi / 2.0 * p)
+      Steady -> 1.0
 
 -- | A YouTube video or playlist link to fetch into the library and queue,
 -- | on the host page of a host built with services.nixtune.youtube. The

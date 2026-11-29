@@ -1,15 +1,33 @@
--- | What a page may say to the deck, one line at a time, and the
--- settings the deck keeps for every page.
+-- | The pages' protocol, one line at a time each way, and the settings
+-- the deck keeps for every page.
+--
+-- A page says:
 --
 -- @
--- level N             the level wanted, 0 to 100
--- cut K               the next K lines are MPD commands that change
---                     what is audible, to be run as one change
--- hold                stay silent after the cuts until release (a scrub)
--- release             a hold is over
--- kissaten 0|1        Kissaten mode off or on
--- fade MS             Kissaten mode's fade, 500 to 12000 ms
--- curve ORDER PIVOT   Kissaten mode's fade shape, 1 to 5 and 0 to 100
+-- level N            the level wanted, 0 to 100
+-- cut K              the next K lines are MPD commands that change what
+--                    is audible, to be run as one change
+-- hold               stay silent after the cuts until release (a scrub)
+-- release            a hold is over
+-- kissaten 0|1       Kissaten mode off or on
+-- fade MS            Kissaten mode's crossfade, 500 to 12000 ms
+-- glide NAME         how the level moves in Kissaten mode: sneak,
+--                    straight, ease, settle or linger
+-- @
+--
+-- The deck says:
+--
+-- @
+-- settings K FADE NAME     Kissaten mode, its crossfade, its glide
+-- level T S C              the level asked for, the level sounding, and
+--                          1 while a change of what plays is under way
+-- voices [ID EL DUR STATE FADE LEFT]...
+--                          what the room hears, one group of six per
+--                          sound: the song id, how far into it in ms, its
+--                          length in ms (-1 when it has none), in, out
+--                          or on (fading in, fading out, steady), the
+--                          fade's length in ms and the ms of it left
+-- err WHY                  a request was refused or failed
 -- @
 --
 -- A cut may only carry the commands in 'cutVerbs'. That keeps a page from
@@ -32,37 +50,51 @@ module Nixtune.Deck.Requests
   ) where
 
 import Data.ByteString.Char8 qualified as B
+import Nixtune.Deck.Level (Glide, allGlides, defaultGlide, glideName, readGlide)
 
+-- | One thing a page asks for.
 data Request
-  = Level Int
-  | Cut [B.ByteString]
-  | Hold
-  | Release
-  | Kissaten Bool
-  | Fade Int
-  | Shape Int Int
+  = -- | The level wanted, 0 to 100.
+    Level Int
+  | -- | MPD commands to run as one change of what is audible.
+    Cut [B.ByteString]
+  | -- | Keep what comes after the cuts silent until release.
+    Hold
+  | -- | The hold is over.
+    Release
+  | -- | Kissaten mode off or on.
+    Kissaten Bool
+  | -- | Kissaten mode's crossfade, in milliseconds.
+    Fade Int
+  | -- | How the level moves in Kissaten mode.
+    SetGlide Glide
   deriving stock (Eq, Show)
 
 -- | What the pages tune, the same for every page: the deck holds it and
 -- a page shows what the deck says.
 data Settings = Settings
-  { kissaten :: !Bool
-  , fadeMs :: !Int
-  , order :: !Int
-  , pivot :: !Int
+  { -- | Kissaten mode.
+    kissaten :: !Bool
+  , -- | Kissaten mode's crossfade, in milliseconds.
+    fadeMs :: !Int
+  , -- | How the level moves in Kissaten mode.
+    glide :: !Glide
   }
   deriving stock (Eq, Show)
 
+-- | The settings of a deck that has none stored.
 defaultSettings :: Settings
-defaultSettings = Settings False 2500 3 50
+defaultSettings = Settings False 2500 defaultGlide
 
+-- | The settings as the line the deck sends the pages.
 settingsLine :: Settings -> B.ByteString
 settingsLine Settings {..} =
-  B.unwords ["settings", if kissaten then "1" else "0", int fadeMs, int order, int pivot]
+  B.unwords ["settings", if kissaten then "1" else "0", int fadeMs, glideName glide]
 
 int :: Int -> B.ByteString
 int = B.pack . show
 
+-- | The commands a cut may carry.
 cutVerbs :: [B.ByteString]
 cutVerbs =
   [ "play", "playid", "pause", "stop", "next", "previous", "seek", "seekid"
@@ -70,17 +102,23 @@ cutVerbs =
   , "delete", "deleteid"
   ]
 
+-- | The most lines one cut may carry.
 cutMost :: Int
 cutMost = 10000
 
-fadeLeast, fadeMost :: Int
+-- | The shortest Kissaten crossfade, in milliseconds.
+fadeLeast :: Int
 fadeLeast = 500
+
+-- | The longest Kissaten crossfade, in milliseconds.
+fadeMost :: Int
 fadeMost = 12000
 
 -- | A page connection's reading state: whether it is in the middle of a
 -- cut, and how many lines that cut still has to come.
 data Framer = Framer !Int [B.ByteString]
 
+-- | A connection's state before its first line.
 newFramer :: Framer
 newFramer = Framer 0 []
 
@@ -104,8 +142,8 @@ frame (Framer wanted got) raw
       ["kissaten", "0"] -> done (Right (Kissaten False))
       ["kissaten", "1"] -> done (Right (Kissaten True))
       ["fade", ms] -> done (Fade <$> number ms fadeLeast fadeMost)
-      ["curve", o, p] -> done (Shape <$> number o 1 5 <*> number p 0 100)
-      _ -> done (Left "expected: level N, cut K, hold, release, kissaten 0|1, fade MS or curve ORDER PIVOT")
+      ["glide", n] -> done (maybe (Left ("glide is one of: " <> B.unwords (map glideName allGlides))) (Right . SetGlide) (readGlide n))
+      _ -> done (Left "expected: level N, cut K, hold, release, kissaten 0|1, fade MS or glide NAME")
   where
     line = B.filter (\c -> c /= '\r' && c /= '\n') raw
     trimmed = B.strip line

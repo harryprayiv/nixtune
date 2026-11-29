@@ -33,11 +33,13 @@ module World
 import Data.ByteString.Char8 qualified as B
 import Data.Foldable (toList)
 import Data.List (sortOn)
+import Data.Ord (Down (..))
 import Data.Map.Strict qualified as M
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Sequence (Seq, ViewL (..), viewl, (|>))
 import Data.Sequence qualified as Seq
 import Nixtune.Deck.Engine
+import Nixtune.Deck.Level (dbToAmp)
 import Nixtune.Deck.MpdText (PlayState (..), Status (..), readSeconds)
 import Nixtune.Deck.Requests (Request (..), Settings (..), defaultSettings, readInt)
 
@@ -94,6 +96,9 @@ data Block = Block
   , -- | What the room really hears at the end of this block: the song
     -- and seconds into it, from the source taking MPD's stream.
     bTruth :: Maybe (Int, Double)
+  , -- | The level's own factor at the start and end of the block, which
+    -- every amplitude in it includes.
+    bLevel :: (Double, Double)
   }
   deriving stock (Show)
 
@@ -110,6 +115,8 @@ data Setup = Setup
   , suTarget :: Int
   , -- | MPD answers nothing at all.
     suSilentMpd :: Bool
+  , -- | The crossfade at a track's end outside Kissaten mode, seconds.
+    suCrossfadeOff :: Maybe Int
   }
 
 defaultSetup :: Setup
@@ -123,6 +130,7 @@ defaultSetup =
     , suSongs = [(i, 30) | i <- [1 .. 12]]
     , suTarget = 100
     , suSilentMpd = False
+    , suCrossfadeOff = Just 0
     }
 
 songFrames :: Double -> Int
@@ -150,11 +158,16 @@ data World = World
   , wLatencies :: [Int]
   , wLeftovers :: [Int]
   , wSilent :: Bool
+  , -- | Every split the engine asked for: the source, the new one, and
+    -- the frames the first kept.
+    wSplits :: [(SrcId, SrcId, Int)]
+  , -- | Every crossfade length MPD was asked for.
+    wXfades :: [Int]
   }
 
 start :: Setup -> World
 start su =
-  let cfg = Config (Streaming (StreamFormat rate 8 latencyFrames)) (suFadeOut su) (suFadeIn su) (Just 0)
+  let cfg = Config (Streaming (StreamFormat rate 8 latencyFrames)) (suFadeOut su) (suFadeIn su) (suCrossfadeOff su)
       (e, fx) = new cfg (suSettings su) (suTarget su) 0
       mpd =
         Mpd
@@ -190,6 +203,8 @@ start su =
           , wLatencies = cycle (suLatencies su)
           , wLeftovers = cycle (suLeftovers su)
           , wSilent = suSilentMpd su
+          , wSplits = []
+          , wXfades = []
           }
    in report 1 (deliver (PageOpened (ConnId 1)) (deliver (Link True) (effects fx w0)))
 
@@ -207,7 +222,7 @@ page r w = deliver (Asked (FromPage (ConnId 1)) r) w
 pageCut :: [B.ByteString] -> World -> World
 pageCut ls = page (Cut ls)
 
--- | A front door client sends a cut.
+-- | A Conductor client sends a cut.
 client :: Int -> [B.ByteString] -> World -> World
 client c ls = deliver (ClientCut (ClientId c) Bare ls)
 
@@ -253,6 +268,9 @@ effects fx w0 = foldl one w0 fx
       SetGrant g -> w {wGrant = g}
       Drain -> w {wDrainWanted = wDrainWanted w + 1}
       Forget sid -> w {wBuffers = M.delete sid (wBuffers w)}
+      Split from to k ->
+        let (front, back) = takePipe k (M.findWithDefault Seq.empty from (wBuffers w))
+         in w {wBuffers = M.insert to back (M.insert from (Seq.fromList front) (wBuffers w)), wSplits = wSplits w <> [(from, to, k)]}
       OpenOutput -> w {wOutput = True}
       CloseOutput -> w {wOutput = False, wEvents = wEvents w <> [(wTime w + 150, OutputClosed)]}
       SetCard _ -> w
@@ -311,7 +329,7 @@ runJobs now w =
             w2 = feedChanges before m2 (if jumped && mState before == Playing then leftover wLeft else wLeft)
          in report 1 (deliver (Finished j (Right (CutResult "OK\n" Nothing (Just st1)))) w2)
       DoPoll -> deliver (Polled j (Right (status (wMpd w')))) w'
-      DoCrossfade _ -> deliver (Finished j (Right (CutResult "OK\n" Nothing Nothing))) w'
+      DoCrossfade x -> deliver (Finished j (Right (CutResult "OK\n" Nothing Nothing))) w' {wXfades = wXfades w' <> [x]}
       DoVolume _ -> w'
 
 -- | After a jump, a little of the old stream is still in MPD's stdio
@@ -352,6 +370,9 @@ command m l = case B.words l of
     jump i pos = jumpTo i pos (mState m)
     jumpTo i pos st
       | i >= length (mQueue m) = m {mState = Stopped, mIndex = 0, mPos = 0, mGen = mGen m + 1}
+      -- A seek past a song's end goes on to the next song, as MPD's
+      -- decoder does when it reaches the end at once.
+      | pos >= maybe 0 snd (listToMaybe (drop i (mQueue m))) = jumpTo (i + 1) 0 st
       | otherwise = m {mIndex = i, mPos = pos, mGen = mGen m + 1, mState = if st == Stopped then Playing else st}
 
 seekTo :: Int -> Double -> Mpd -> Mpd
@@ -450,11 +471,13 @@ reader _ w0
 
 mixOnce :: Int -> World -> World
 mixOnce now w =
-  let (plan, e', fx) = mixBlock blockFrames now (wEngine w)
+  let level0 = dbToAmp (levelDb (wEngine w))
+      (plan, e', fx) = mixBlock blockFrames now (wEngine w)
+      level1 = dbToAmp (levelDb e')
       w1 = effects fx w {wEngine = e'}
       (entries, w2) = foldl takeEntry ([], w1) plan
-      truth = truthOf w2
-   in w2 {wBlocks = Block now (reverse entries) (wAudible w2) truth : wBlocks w2}
+      truth = truthOf w2 (level0, level1) (reverse entries)
+   in w2 {wBlocks = Block now (reverse entries) (wAudible w2) truth (level0, level1) : wBlocks w2}
   where
     takeEntry (acc, w') p =
       let q = M.findWithDefault Seq.empty (peSource p) (wBuffers w')
@@ -462,12 +485,36 @@ mixOnce now w =
           played = M.insertWith (flip (<>)) (peSource p) (Seq.fromList runs) (wPlayed w')
        in ((peSource p, peFrom p, peTo p, runs) : acc, w' {wBuffers = M.insert (peSource p) rest (wBuffers w'), wPlayed = played})
 
--- | What the room hears at the end of the block: the frame of the newest
--- source that has played anything, a card's buffer earlier.
-truthOf :: World -> Maybe (Int, Double)
-truthOf w = case M.lookupMax (wPlayed w) of
-  Just (_, runs) -> truthAt (toList runs)
-  Nothing -> Nothing
+-- | What the room hears at the end of the block, once a card's buffer
+-- of it has played: the newest source, when its own gain is not falling
+-- (it is the one taking MPD's stream; silent or not, since a scrub's held
+-- source is what the room is on), or failing that the loudest one
+-- sounding. The song and second are a card's buffer back from the end of
+-- what that source has played. Nothing at no level at all, and nothing
+-- when the newest source is silent and an older one is not.
+truthOf :: World -> (Double, Double) -> [(SrcId, Double, Double, [Span])] -> Maybe (Int, Double)
+truthOf w (l0, l1) entries
+  -- At no level at all the room hears nothing, and which source is
+  -- fading cannot be told from what is played.
+  | l1 <= 0 = Nothing
+  -- A silent newest source beside an audible older one: a held scrub, or
+  -- a held source whose stream has ended, under a track still fading
+  -- out. Either can be called what the room is on; neither is judged.
+  | silentNewest && not (null loudest) = Nothing
+  | otherwise = case taking of
+      (t : _) -> Just t
+      [] -> listToMaybe [t | (_, t) <- sortOn (Down . fst) loudest]
+  where
+    silentNewest = case newestFirst of
+      ((_, a0, a1, _) : _) -> a0 == 0 && a1 == 0
+      [] -> False
+    own a l = if l > 0 then a / l else a
+    heardOf sid =
+      let runs = toList (M.findWithDefault Seq.empty sid (wPlayed w))
+       in if sum (map spanCount runs) > latencyFrames then truthAt runs else Nothing
+    newestFirst = sortOn (\(sid, _, _, _) -> Down sid) entries
+    taking = [t | (sid, a0, a1, _) <- take 1 newestFirst, own a1 l1 >= own a0 l0 - 1.0e-9, Just t <- [heardOf sid]]
+    loudest = [(own a1 l1, t) | (sid, _, a1, _) <- entries, a1 > 0, Just t <- [heardOf sid]]
 
 -- | The song and seconds at a card's buffer before the end of what was
 -- played.

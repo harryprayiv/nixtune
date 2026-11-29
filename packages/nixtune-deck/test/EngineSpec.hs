@@ -7,7 +7,7 @@
 --   R1  No jumps. A source's amplitude at the start of a block is where
 --       it ended the block before, and a source starts from silence.
 --   R2  What is fading out never comes back up: once a newer source has
---       been heard, an older one only falls.
+--       been heard, an older one's own gain only falls.
 --   R3  Old sound never comes back. Every frame a source plays was
 --       written by MPD after the last jump before that source began,
 --       except the stdio leftover, which only comes first and only
@@ -22,8 +22,8 @@ import Data.ByteString.Char8 qualified as B
 import Data.Map.Strict qualified as M
 import Data.Maybe (isJust, mapMaybe)
 import Nixtune.Deck.Engine
+import Nixtune.Deck.Level (Glide (..), percentToDb)
 import Nixtune.Deck.MpdText (PlayState (..), Status (..), emptyStatus)
-import Nixtune.Deck.Shape (percentToDb)
 import Nixtune.Deck.Requests (Request (..), Settings (..), defaultSettings)
 import Test.Hspec
 import Test.QuickCheck
@@ -42,6 +42,10 @@ kissatenOn = defaultSettings {kissaten = True, fadeMs = 2500}
 playing :: Setup -> World
 playing su = ticks 300 (pageCut ["play"] (start su))
 
+head' :: [Block] -> Block
+head' (b : _) = b
+head' [] = Block 0 [] Nothing Nothing (1, 1)
+
 -- ---------------------------------------------------------------------
 -- The rules
 -- ---------------------------------------------------------------------
@@ -49,9 +53,10 @@ playing su = ticks 300 (pageCut ["play"] (start su))
 type Problem = String
 
 rules :: World -> [Problem]
-rules w = r1 bs <> r2 bs <> r3 bs <> r4 bs <> r5 bs
+rules w = r1 bs <> r2 bs <> r3 bs <> r4 bs <> r5 lengths bs
   where
     bs = blocks w
+    lengths = M.fromList [(i, fromIntegral n / fromIntegral rate) | (i, n) <- mQueue (wMpd w)]
 
 eps :: Double
 eps = 1e-9
@@ -70,15 +75,19 @@ r1 bs = go M.empty bs
             ]
        in bad <> go (M.union (M.fromList here) seen) rest
 
+-- | Judged on each source's own gain: the amplitude without the level,
+-- which a person may be raising while a track fades.
 r2 :: [Block] -> [Problem]
 r2 bs = concatMap check bs
   where
     check b =
       let newest = maximum (SrcId 0 : [s | (s, _, _, _) <- bEntries b])
+          (l0, l1) = bLevel b
        in [ "R2 rises: " <> show s <> " at " <> show (bTime b)
           | (s, a0, a1, _) <- bEntries b
+          , l0 > 0 && l1 > 0
           , s < newest
-          , a1 > a0 + eps
+          , a1 / l1 > a0 / l0 + eps
           , heardBefore s newest b
           ]
     heardBefore _ newest b = any (\b' -> bTime b' < bTime b && any (\(s', _, a, _) -> s' == newest && a > 0) (bEntries b')) bs
@@ -116,16 +125,22 @@ r4 bs = concatMap check (M.toList bySource)
 -- | What the deck publishes as heard, against what the room hears. The
 -- deck places a song's start from MPD's elapsed time, which runs ahead of
 -- what the deck has read by whatever waits in the pipe (at most 21 ms
--- here, as on the player); the first 60 ms of a song are not judged.
-r5 :: [Block] -> [Problem]
-r5 bs = concatMap check bs
+-- here, as on the player); the first 60 ms of a song are not judged. Nor
+-- are the last 160 ms of a song (a card's buffer and a block): the deck
+-- forgets a source once its last frame is written to the card, so a
+-- track that ends under another, older one still sounding stops being
+-- named a card's buffer before the room stops hearing it.
+r5 :: M.Map Int Double -> [Block] -> [Problem]
+r5 lengths bs = concatMap check bs
   where
+    tailEnd = fromIntegral latencyFrames / fromIntegral rate + 0.01
     check b = case (bHeard b, bTruth b) of
       (Just au, Just (song, t))
         | Just h <- auHeard au
         , let said = hsElapsed h + fromIntegral (bTime b - auAt au) / 1000
         , t > 0.1
-        , said > 0.06 ->
+        , said > 0.06
+        , maybe True (\len -> t < len - tailEnd) (M.lookup song lengths) ->
             [ "R5 at " <> show (bTime b) <> ": said " <> show (hsId h, said) <> ", heard " <> show (song, t)
             | hsId h /= song || abs (said - t) > 0.08
             ]
@@ -159,15 +174,86 @@ spec = do
       rules w `shouldBe` []
 
     it "means the track after the one the room hears, even when MPD has moved on" $ do
-      let su = defaultSetup {suSettings = kissatenOn, suSongs = [(i, 10) | i <- [1 .. 6]]}
+      let su = defaultSetup {suSongs = [(i, 10) | i <- [1 .. 6]]}
           -- 9.3 s into song 1 the room still hears song 1, and MPD,
-          -- 2.7 s ahead, is already writing song 2.
+          -- a lookahead ahead, is already writing song 2.
           w0 = ticks (930 - 300) (playing su)
           heardBefore = bTruth (last (blocks w0))
           w = ticks 500 (pageCut ["next"] w0)
       fmap fst heardBefore `shouldBe` Just 1
       fmap fst (bTruth (last (blocks w))) `shouldBe` Just 2
       rules w `shouldBe` []
+
+  describe "a track's natural end" $ do
+    let su = defaultSetup {suSettings = kissatenOn, suSongs = [(i, 10) | i <- [1 .. 4]]}
+        -- Play through the end of song 1 and well into song 2.
+        w = ticks (1300 - 300) (playing su)
+        later = [b | b <- blocks w, bTime b > 6000]
+        overlap = [b | b <- later, length [() | (_, _, a, _) <- bEntries b, a > 0.02] >= 2]
+    it "is crossfaded by the deck, with MPD's own crossfade held at 0" $ do
+      wXfades w `shouldSatisfy` (\xs -> not (null xs) && all (== 0) xs)
+      length (wSplits w) `shouldBe` 1
+      rules w `shouldBe` []
+      fmap fst (bTruth (last (blocks w))) `shouldBe` Just 2
+
+    it "keeps the room's power steady: equal power across the whole crossfade" $ do
+      length overlap `shouldSatisfy` (\n -> n >= 240 && n <= 260)
+      [sum [a * a | (_, _, a, _) <- bEntries b] | b <- overlap] `shouldSatisfy` all (\p -> abs (p - 1) < 0.01)
+
+    it "starts the next song at its first frame, give or take the pipe" $ do
+      let incoming = [rs | (_, to, _) <- wSplits w, b <- blocks w, (s, _, _, rs) <- bEntries b, s == to, not (null rs)]
+          first' = case concat incoming of
+            (r : _) -> Just r
+            [] -> Nothing
+          nearStart r =
+            (spanSong r == 2 && spanStart r <= 120)
+              || (spanSong r == 1 && spanStart r >= songFrames 10 - 120)
+      first' `shouldSatisfy` maybe False nearStart
+
+    it "tells the pages it hears both songs, one going and one coming" $ do
+      let said = [B.words l | (_, l) <- wSent w, B.isPrefixOf "voices" l]
+          both ws = case ws of
+            ("voices" : a1 : _ : _ : st1 : _ : _ : a2 : _ : _ : st2 : _) -> (a1, st1, a2, st2) == ("1", "out", "2", "in")
+            _ -> False
+      said `shouldSatisfy` any both
+
+    it "is the host's crossfade outside Kissaten mode, and none when it is 0" $ do
+      let three = ticks 1000 (playing defaultSetup {suCrossfadeOff = Just 3, suSongs = [(i, 10) | i <- [1 .. 4]]})
+          none = ticks 1000 (playing defaultSetup {suSongs = [(i, 10) | i <- [1 .. 4]]})
+      [k | (_, _, k) <- wSplits three] `shouldSatisfy` (\ks -> length ks == 1 && all (\k -> abs (k - 3 * rate) <= 48) ks)
+      wSplits none `shouldBe` []
+      rules three `shouldBe` []
+      rules none `shouldBe` []
+
+    it "joins songs too short to crossfade as MPD streamed them" $ do
+      let w' = ticks 1100 (playing su {suSongs = [(1, 4), (2, 0.4), (3, 6)]})
+      wSplits w' `shouldBe` []
+      rules w' `shouldBe` []
+
+  describe "the law a fade follows" $ do
+    it "brings a track in from silence with even loudness" $ do
+      let w = ticks 200 (pageCut ["play"] (start defaultSetup {suSettings = kissatenOn}))
+          firstAt = minimum [bTime b | b <- blocks w, not (null (bEntries b))]
+          -- Half way through the 2.5 s fade in.
+          mid = [a | b <- blocks w, bTime b == firstAt + 1240, (_, _, a, _) <- bEntries b]
+      mid `shouldSatisfy` all (\a -> abs (a - 0.5 ** (5 / 3)) < 0.02)
+      length mid `shouldBe` 1
+
+    it "crossfades a skip in equal power" $ do
+      let w0 = playing defaultSetup {suSettings = kissatenOn}
+          w = ticks 300 (pageCut ["next"] w0)
+          overlap = [b | b <- drop (length (blocks w0)) (blocks w), length [() | (_, _, a, _) <- bEntries b, a > 0.05] >= 2]
+      overlap `shouldSatisfy` (not . null)
+      [sum [a * a | (_, _, a, _) <- bEntries b] | b <- overlap] `shouldSatisfy` all (\p -> p > 0.9 && p < 1.1)
+
+    it "fades a pause to silence with even loudness" $ do
+      let w0 = playing defaultSetup {suSettings = kissatenOn}
+          w = ticks 300 (pageCut ["pause"] w0)
+          tail' = [(bTime b, a) | b <- drop (length (blocks w0)) (blocks w), (_, _, a, _) <- bEntries b]
+          t0 = minimum (map fst tail')
+          mid = [a | (t, a) <- tail', t == t0 + 1240]
+      mid `shouldSatisfy` all (\a -> abs (a - 0.5 ** (5 / 3)) < 0.03)
+      length mid `shouldBe` 1
 
   describe "a track started from silence" $
     it "keeps its first frame and rises from nothing" $ do
@@ -190,12 +276,20 @@ spec = do
       rules w2 `shouldBe` []
       firstFrame `shouldSatisfy` maybe False (\t -> abs (t - at) < 0.1)
 
+    it "forgets the faded track as soon as its fade is done, unplayed sound and all" $ do
+      let w0 = playing defaultSetup
+          old = maximum (SrcId 0 : [sid | (sid, _, _, _) <- bEntries (last (blocks w0))])
+          w = ticks 200 (pageCut ["pause"] w0)
+          withOld = [b | b <- drop (length (blocks w0)) (blocks w), any (\(sid, _, _, _) -> sid == old) (bEntries b)]
+      rules w `shouldBe` []
+      length withOld `shouldSatisfy` (<= 34)
+
     it "releases the card once the fade is done" $ do
       let w = ticks 400 (pageCut ["pause"] (playing defaultSetup))
       outputOpened (wEngine w) `shouldBe` False
       wOutput w `shouldBe` False
 
-  describe "a front door client" $ do
+  describe "a Conductor client" $ do
     it "gets a skip answered as soon as the new sound is coming, not after the fade" $ do
       let w0 = playing defaultSetup {suSettings = kissatenOn}
           w1 = ticks 10 (client 7 ["next"] w0)
@@ -241,7 +335,30 @@ spec = do
           w = foldl (\x l -> ticks 7 (page (Level l) x)) w0 ([5, 90, 0, 100, 33] <> replicate 20 70 <> [1, 99])
       r1 (blocks (ticks 300 w)) `shouldBe` []
 
-  describe "the end of the queue" $
+  describe "the end of the queue" $ do
+    it "fades the last track playing out when something else is asked for" $ do
+      -- MPD's stream ends at 4 s, while the room is a lookahead behind;
+      -- play is pressed while the end of the track is still to come.
+      let su = defaultSetup {suSongs = [(1, 4)]}
+          w0 = ticks (360 - 300) (playing su)
+          w = ticks 100 (pageCut ["play"] w0)
+          later = drop (length (blocks w0)) (blocks w)
+          old = [(bTime b, a) | b <- later, (s, _, a, _) <- bEntries b, s == SrcId 1]
+          cutAt = bTime (head' (later <> blocks w0))
+      [a | (t, a) <- old, t >= cutAt + 400] `shouldSatisfy` all (< 1.0e-9)
+      rules w `shouldBe` []
+
+    it "drops what a scrub held when the queue ran out under it" $ do
+      let su = defaultSetup {suSongs = [(1, 4)]}
+          -- Released while the 0.4 s it held is still being played,
+          -- silently, after MPD has reached the end of the queue.
+          held = ticks 20 (pageCut ["seekcur 3.6"] (page Hold (playing su)))
+          w = ticks 150 (page Release held)
+          later = drop (length (blocks held)) (blocks w)
+      -- Only the track that was playing before the scrub, fading out.
+      [a | b <- later, (s, _, a, _) <- bEntries b, s /= SrcId 1] `shouldSatisfy` all (< 1.0e-9)
+      rules w `shouldBe` []
+
     it "plays the last track out to its end" $ do
       let su = defaultSetup {suSongs = [(1, 3), (2, 2)]}
           w = ticks 700 (pageCut ["play"] (start su))
@@ -263,7 +380,7 @@ spec = do
         cards fx = [d | SetCard d <- fx]
     it "puts the card at the stored level when it starts" $
       cards (snd (new cfg defaultSettings 50 0)) `shouldBe` [percentToDb' 50]
-    it "moves the card in half-decibel steps, never jumping, and arrives" $ do
+    it "moves the card promptly in half-decibel steps, never jumping, and arrives" $ do
       let (e1, _) = step 100 (Just (Asked (FromPage (ConnId 1)) (Level 90))) (fst linked)
           run' (e, acc) t = let (e', fx) = step t Nothing e in (e', acc <> cards fx)
           (_, written) = foldl run' (e1, []) [110, 120 .. 4000]
@@ -281,18 +398,31 @@ spec = do
           [a | Answer _ a <- fx2] `shouldBe` ["OK\n"]
           phaseName e2 `shouldBe` "open"
         [] -> expectationFailure "no job"
-    it "takes a level somebody else set on the card, once its own spring is still" $ do
+    it "glides in Kissaten mode: sneak drifts there over seconds, in steps no one hears" $ do
+      let cfgK = cfg
+          linkedK =
+            foldl (\(e, fx) (t, ev) -> let (e', fx') = step t ev e in (e', fx <> fx')) (new cfgK kissatenOn {glide = Sneak} 50 0) [(1, Just (Link True)), (2, Just (Report playingStatus Nothing))]
+          (e1, _) = step 100 (Just (Asked (FromPage (ConnId 1)) (Level 60))) (fst linkedK)
+          run' (e, acc) t = let (e', fx) = step t Nothing e in (e', acc <> [(t, d) | d <- cards fx])
+          (_, written) = foldl run' (e1, []) [110, 120 .. 9000]
+          arrived = [t | (t, d) <- written, d == fromIntegral (round (percentToDb 60 * 2) :: Int) / 2]
+      take 1 arrived `shouldSatisfy` all (> 3000)
+      all (\(a, b) -> b - a <= 0.5 + 1.0e-9 && b >= a) (zip (map snd written) (drop 1 (map snd written))) `shouldBe` True
+
+    it "takes a level somebody else set on the card, once its own level is still" $ do
       let (e1, _) = step 1000 (Just (Report playingStatus {stVolume = Just 20} Nothing)) (fst linked)
           (_, fx2) = step 1001 (Just (PageOpened (ConnId 9))) e1
       [l | Send _ l <- fx2] `shouldContain` ["level 20 20 0"]
 
   describe "random sessions" $
-    it "keep every rule" $ property $ \(Session acts lats lefts kiss) ->
+    it "keep every rule" $ property $ \(Session acts lats lefts kiss xfade) ->
       let su =
             defaultSetup
               { suSettings = if kiss then kissatenOn else defaultSettings
               , suLatencies = lats
               , suLeftovers = lefts
+              , suCrossfadeOff = xfade
+              , suSongs = [(i, 12) | i <- [1 .. 12]]
               }
           w = foldl act (playing su) acts
        in counterexample (unlines (take 5 (rules w))) (null (rules w) && isJust (Just (wEngine w)))
@@ -301,10 +431,10 @@ spec = do
 -- Random sessions
 -- ---------------------------------------------------------------------
 
-data Act = Wait Int | Next | Previous | SeekTo Int | SeekBy Int | Pause | Play | Scrub [Int] | Fade' Int | Kiss Bool
+data Act = Wait Int | Next | Previous | SeekTo Int | SeekBy Int | Pause | Play | Scrub [Int] | Fade' Int | Kiss Bool | GlideTo Glide | LevelTo Int
   deriving stock (Show)
 
-data Session = Session [Act] [Int] [Int] Bool
+data Session = Session [Act] [Int] [Int] Bool (Maybe Int)
   deriving stock (Show)
 
 instance Arbitrary Session where
@@ -313,7 +443,7 @@ instance Arbitrary Session where
     acts <- vectorOf n actGen
     lats <- listOf1 (frequency [(6, chooseInt (1, 60)), (2, chooseInt (60, 600)), (1, chooseInt (600, 2500))])
     lefts <- listOf1 (chooseInt (0, leftoverMost))
-    Session acts lats lefts <$> arbitrary
+    Session acts lats lefts <$> arbitrary <*> elements [Just 0, Just 2, Nothing]
     where
       actGen =
         frequency
@@ -327,8 +457,10 @@ instance Arbitrary Session where
           , (1, Scrub <$> listOf1 (chooseInt (0, 25)))
           , (1, Fade' <$> chooseInt (500, 5000))
           , (1, Kiss <$> arbitrary)
+          , (1, GlideTo <$> elements [minBound .. maxBound])
+          , (2, LevelTo <$> chooseInt (0, 100))
           ]
-  shrink (Session acts l f k) = [Session a l f k | a <- shrinkList (const []) acts]
+  shrink (Session acts l f k x) = [Session a l f k x | a <- shrinkList (const []) acts]
 
 act :: World -> Act -> World
 act w = \case
@@ -342,3 +474,5 @@ act w = \case
   Scrub ts -> ticks 30 (page Release (foldl (\x t -> ticks 25 (pageCut ["seekcur " <> B.pack (show t)] x)) (page Hold w) ts))
   Fade' ms -> ticks 2 (page (Fade ms) w)
   Kiss on -> ticks 2 (page (Kissaten on) w)
+  GlideTo g -> ticks 2 (page (SetGlide g) w)
+  LevelTo l -> ticks 2 (page (Level l) w)

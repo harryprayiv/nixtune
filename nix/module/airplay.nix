@@ -51,11 +51,11 @@
 # second resumes MPD only if the marker is there and
 # arbitration.resumeAfterRenderer is set.
 #
-# The hooks' mpc reaches MPD through nixtune-deck's front door (volume.nix).
+# The hooks' mpc reaches MPD through nixtune-deck's Conductor (volume.nix).
 # With seamless on the deck holds the card, so the pause is a cut like any
-# other: what was playing fades out, and mpc gets MPD's answer only once the
-# fade is over and the deck has let go of the card, so the card is free
-# when AirPlay opens it. The resume fades back in. With seamless off MPD
+# other: what was playing fades to silence, and mpc gets MPD's answer only
+# once the fade is over and the deck has let go of the card, so the card
+# is free when AirPlay opens it. The resume fades back in. With seamless off MPD
 # holds the card itself and closes it on pause (close_on_pause in mpd.nix).
 #
 # AirPlay sets its volume on the card's own control. The deck puts that

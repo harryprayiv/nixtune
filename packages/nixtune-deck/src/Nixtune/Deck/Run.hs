@@ -3,7 +3,7 @@
 -- mixes one block at a time.
 --
 -- The loop is the engine's only owner. Every other thread (the pages,
--- the front door, the MPD worker and watcher, the feed reader) talks to
+-- the Conductor, the MPD worker and watcher, the feed reader) talks to
 -- it through one queue. While the card is open, writing each block to
 -- aplay is what paces the loop, so the engine's clock is the card's
 -- clock; while it is closed, the loop sleeps until the next event or the
@@ -11,6 +11,7 @@
 module Nixtune.Deck.Run
   ( main
   , Options (..)
+  , StreamOptions (..)
   , parseOptions
   ) where
 
@@ -32,7 +33,7 @@ import Nixtune.Deck.Mixer
 import Nixtune.Deck.MpdLink
 import Nixtune.Deck.Pages
 import Nixtune.Deck.Requests (Settings)
-import Nixtune.Deck.Shape (isMute)
+import Nixtune.Deck.Level (isMute)
 import Nixtune.Deck.Store qualified as Store
 import System.Environment (getArgs)
 import System.Exit (exitFailure)
@@ -43,32 +44,50 @@ import Text.Read (readMaybe)
 -- The command line
 -- ---------------------------------------------------------------------
 
+-- | The command line of @nixtune-deck run@.
 data Options = Options
-  { optPages :: Addr
-  , optFront :: Addr
-  , optMpd :: Addr
-  , optStateDir :: FilePath
-  , optFadeOut :: Int
-  , optFadeIn :: Int
-  , optCrossfadeOff :: Maybe Int
-  , optStream :: Maybe StreamOptions
-  , optControl :: Maybe Card.Control
+  { -- | Where the pages' side door listens.
+    optPages :: Addr
+  , -- | Where the Conductor listens: the MPD port clients use.
+    optConductor :: Addr
+  , -- | Where MPD itself listens.
+    optMpd :: Addr
+  , -- | Where the settings and the level are kept.
+    optStateDir :: FilePath
+  , -- | The fade out outside Kissaten mode, in ms.
+    optFadeOut :: Int
+  , -- | The fade in outside Kissaten mode, in ms.
+    optFadeIn :: Int
+  , -- | The crossfade at a track's end outside Kissaten mode, in seconds.
+    optCrossfadeOff :: Maybe Int
+  , -- | Present when the deck carries the samples.
+    optStream :: Maybe StreamOptions
+  , -- | The card's control, when it has one.
+    optControl :: Maybe Card.Control
   }
 
+-- | The command line's part for carrying the samples.
 data StreamOptions = StreamOptions
-  { soFeed :: FilePath
-  , soRate :: Int
-  , soChannels :: Int
-  , soSample :: Sample
-  , soDevice :: String
-  , soAplay :: FilePath
-  , soBufferMs :: Int
+  { -- | The socket MPD's pipe output hands its pipe over on.
+    soFeed :: FilePath
+  , -- | Frames a second.
+    soRate :: Int
+  , -- | Channels.
+    soChannels :: Int
+  , -- | The card's sample format.
+    soSample :: Sample
+  , -- | The ALSA device.
+    soDevice :: String
+  , -- | aplay.
+    soAplay :: FilePath
+  , -- | The card's buffer, in ms.
+    soBufferMs :: Int
   }
 
 usage :: String
 usage =
   unlines
-    [ "nixtune-deck run --pages HOST:PORT --front HOST:PORT --mpd HOST:PORT --state-dir DIR"
+    [ "nixtune-deck run --pages HOST:PORT --conductor HOST:PORT --mpd HOST:PORT --state-dir DIR"
     , "                 --fade-out-ms N --fade-in-ms N [--crossfade-off N]"
     , "                 [--feed PATH --rate N --channels N --sample s32|s16 --device ALSA-DEVICE"
     , "                  --aplay PATH --buffer-ms N]"
@@ -81,6 +100,7 @@ usage =
     , "  What MPD's pipe output runs: hands its standard input to the deck."
     ]
 
+-- | Read the command line after @run@.
 parseOptions :: [String] -> Either String Options
 parseOptions ws = do
   kv <- pairsOf ws
@@ -89,7 +109,7 @@ parseOptions ws = do
       num k = need k >>= \v -> maybe (Left ("--" <> k <> " is not a number: " <> v)) Right (readMaybe v)
       addr k = need k >>= parseAddr k
   pages <- addr "pages"
-  front <- addr "front"
+  conductor <- addr "conductor"
   mpd <- addr "mpd"
   dir <- need "state-dir"
   fo <- num "fade-out-ms"
@@ -111,7 +131,7 @@ parseOptions ws = do
   control <- case get "amixer" of
     Nothing -> Right Nothing
     Just am -> Just <$> (Card.Control am <$> need "card" <*> need "control")
-  Right (Options pages front mpd dir fo fi xf stream control)
+  Right (Options pages conductor mpd dir fo fi xf stream control)
   where
     pairsOf (('-' : '-' : k) : v : rest) = ((k, v) :) <$> pairsOf rest
     pairsOf [] = Right []
@@ -120,6 +140,7 @@ parseOptions ws = do
       (p, ':' : h) | Just port <- readMaybe (reverse p) -> Right (Addr (reverse h) port)
       _ -> Left ("--" <> k <> " is HOST:PORT, not " <> v)
 
+-- | The deck's process: @run@, or @feed@ for MPD's pipe output.
 main :: IO ()
 main = do
   hSetBuffering stdout LineBuffering
@@ -140,7 +161,7 @@ data In = InEvent Event | InChunk BS.ByteString
 data Env = Env
   { envQueue :: TQueue In
   , envPages :: Pages
-  , envDoor :: Door
+  , envConductor :: Conductor
   , envWorker :: JobId -> Work -> IO ()
   , envBuffers :: Buffers
   , envCard :: Maybe CardOut
@@ -201,9 +222,9 @@ runDeck o = do
   worker <- spawnWorker (optMpd o) post
   spawnWatcher (optMpd o) post
   pages <- servePages (optPages o) post
-  doorTarget' <- newTVarIO target
-  let door = Door (optMpd o) post audible replies doorTarget' nowMs
-  serveConductor (optFront o) door
+  target' <- newTVarIO target
+  let conductor = Conductor (optMpd o) post audible replies target' nowMs
+  serveConductor (optConductor o) conductor
   card <- forM (optStream o) $ \so -> do
     feeds <- newTQueueIO
     serveFeed (soFeed so) (atomically . writeTQueue feeds)
@@ -221,7 +242,7 @@ runDeck o = do
         Env
           { envQueue = queue
           , envPages = pages
-          , envDoor = door
+          , envConductor = conductor
           , envWorker = worker
           , envBuffers = buffers
           , envCard = card
@@ -230,7 +251,7 @@ runDeck o = do
           , envGrant = grantV
           , envDrain = drainV
           , envAudible = audible
-          , envTarget = doorTarget'
+          , envTarget = target'
           , envStateDir = optStateDir o
           , envSample = maybe S32 soSample (optStream o)
           , envChannels = maybe 2 soChannels (optStream o)
@@ -317,12 +338,13 @@ effects env = mapM_ one
     one = \case
       Send c l -> sendTo (envPages env) c l
       Broadcast l -> broadcast (envPages env) l
-      Answer c b -> answerClient (envDoor env) c b
+      Answer c b -> answerClient (envConductor env) c b
       Run j w -> envWorker env j w
       Save s t -> saveSettings s t
       SetGrant g -> atomically (writeTVar (envGrant env) g)
       Drain -> atomically (modifyTVar' (envDrain env) (+ 1))
       Forget sid -> dropSource (envBuffers env) sid
+      Split from to frames -> splitSource (envBuffers env) from to (frames * envFrameBytes env)
       OpenOutput -> forM_ (envCard env) $ \card -> do
         forM_ (envPin env) $ \ctl -> do
           r <- Card.pinControl ctl

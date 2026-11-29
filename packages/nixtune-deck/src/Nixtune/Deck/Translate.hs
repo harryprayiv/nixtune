@@ -33,19 +33,25 @@ import Nixtune.Deck.Requests (verbOf)
 
 -- | The song the room is hearing, and how far into it.
 data Heard = Heard
-  { heardSongId :: !Int
-  , heardElapsed :: !Double
+  { -- | MPD's id for the song.
+    heardSongId :: !Int
+  , -- | Seconds into it.
+    heardElapsed :: !Double
   }
   deriving stock (Eq, Show)
 
+-- | Commands made to mean what the room hears.
 data Translated = Translated
-  { tLines :: [B.ByteString]
+  { -- | The commands to send MPD.
+    tLines :: [B.ByteString]
   , -- | Where to put a paused MPD afterwards: the song and position the
     -- room was hearing when the pause was asked for.
     tResume :: Maybe (Int, Double)
   }
   deriving stock (Eq, Show)
 
+-- | Make commands mean the song the room hears rather than the one MPD
+-- is on, given what the room hears and MPD's status.
 translate :: Maybe Heard -> Status -> [B.ByteString] -> Translated
 translate heard st ls =
   Translated

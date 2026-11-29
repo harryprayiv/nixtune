@@ -11,34 +11,43 @@
 -- output is a pipe into the deck, at one fixed format, and the deck
 -- writes the card. MPD hands over sound faster than real time, so the
 -- deck always holds the next stretch of it: the LOOKAHEAD, as long as
--- the fade out plus a margin. Each stretch of contiguous sound is a
--- SOURCE with its own power envelope.
+-- the longest fade plus a margin. Each stretch of contiguous sound is a
+-- SOURCE with its own gain envelope ("Nixtune.Deck.Fades").
 --
 -- A cut (a skip, a pause, a seek, a new queue) happens like this:
 --
 --   1. The source that is playing becomes a TAIL: it keeps playing from
---      its lookahead and fades out along the fade's curve. Its sound is
---      the track's own sound, so a skip crossfades.
+--      its lookahead and fades out. Its sound is the track's own sound,
+--      so a skip crossfades.
 --   2. Everything MPD sends while the cut is with MPD is discarded:
 --      it is the old track, past the part the tail is using.
 --   3. MPD answers. MPD cancels its outputs before it answers a skip or
 --      a seek (Player::SeekDecoder), so what is still in the pipe at the
 --      answer is old; the deck drains it.
---   4. A new source takes what MPD sends from then on, and fades in from
---      silence the moment its first sound reaches the card.
+--   4. A new source takes what MPD sends from then on, and fades in the
+--      moment its first sound reaches the card.
 --
--- In Kissaten mode the fade out and the fade in are the same length and
--- shape and move power in opposite directions, so the crossfade holds
--- the room's loudness steady.
+-- A TRACK'S NATURAL END is the deck's to crossfade too. MPD's own
+-- crossfade weighs the two tracks by sin^2 and cos^2, which leaves each at
+-- -6 dB half way and the room 3 dB quieter there, so the deck keeps MPD's
+-- at 0 and does it itself: MPD streams the two tracks back to back, the
+-- deck learns where the next one begins from MPD's report, and when the
+-- room is the crossfade's length from that point it splits the source in
+-- two there and plays the end of one under the start of the other.
+--
+-- THE LAW OF A FADE FOLLOWS ITS CONTEXT ("Nixtune.Deck.Fades"): equal
+-- power wherever two sounds overlap, even loudness where one sound goes
+-- to or comes from silence. Kissaten mode makes the fade out and the fade
+-- in the same length, so a skip in it is a symmetrical crossfade.
 --
 -- LEVELING (seamless off: a bit-perfect path straight from MPD to the
 -- card). The deck cannot touch the samples, so it owns the level only,
 -- moving the card in decibels, and runs cuts as they are: MPD's own
 -- hard cut.
 --
--- THE LEVEL in both modes is a weight on a critically damped spring in
--- decibels. Streaming applies it to the samples; leveling writes it to
--- the card.
+-- THE LEVEL in both modes moves along a motion ("Nixtune.Deck.Level"):
+-- the glide chosen on the page in Kissaten mode, promptly otherwise.
+-- Streaming applies it to the samples; leveling writes it to the card.
 --
 -- EVERY WAIT HAS AN END. MPD gets 'mpdPatience' to answer a cut, and a
 -- hold lapses 'holdPatience' after the last word from its page.
@@ -60,17 +69,22 @@ module Nixtune.Deck.Engine
   , lookaheadFrames
   , sourceCount
   , clockFrames
+  , levelDb
+  , moving
   ) where
 
-import Control.Monad (ap, forM_, unless, when)
+import Control.Monad (ap, forM_, guard, unless, when)
 import Data.ByteString.Char8 qualified as B
 import Data.Map.Strict qualified as M
-import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
+import Data.List (sortOn)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
+import Data.Ord (Down (..))
 import Data.Sequence (Seq, ViewL (..), viewl, (|>))
 import Data.Sequence qualified as Seq
+import Nixtune.Deck.Fades
+import Nixtune.Deck.Level
 import Nixtune.Deck.MpdText (PlayState (..), Status (..))
 import Nixtune.Deck.Requests (Request (..), Settings (..), settingsLine, verbOf)
-import Nixtune.Deck.Shape
 import Nixtune.Deck.Translate (Heard (..), Translated (..), translate)
 import Nixtune.Deck.Vocabulary
 
@@ -119,13 +133,23 @@ data Source = Source
   }
   deriving stock (Eq, Show)
 
+-- | One sound the room hears, for the pages.
+data Voice = Voice
+  { vId :: !Int
+  , vElapsedMs :: !Int
+  , vDurationMs :: !Int
+  , vState :: !B.ByteString
+  , vFadeMs :: !Int
+  , vLeftMs :: !Int
+  }
+
+-- | The deck's state. Opaque: read it through the functions below.
 data Engine = Engine
   { eCfg :: !Config
   , eSettings :: !Settings
   , eTargetPct :: !Int
   , ePos :: !Double
-  , eVel :: !Double
-  , eMoving :: !Bool
+  , eMotion :: !(Maybe Motion)
   , eWritten :: !(Maybe Double)
   , eMpd :: !(Maybe Status)
   , eLink :: !Bool
@@ -157,6 +181,8 @@ data Engine = Engine
   , ePublishedAt :: !Int
   , ePlayerVer :: !Int
   , eMixerVer :: !Int
+  , eVoicesSent :: !(Maybe [(Int, B.ByteString)])
+  , eVoicesAt :: !Int
   }
 
 -- ---------------------------------------------------------------------
@@ -207,8 +233,7 @@ new cfg settings target now =
           , eSettings = settings
           , eTargetPct = target
           , ePos = percentToDb target
-          , eVel = 0
-          , eMoving = False
+          , eMotion = Nothing
           , eWritten = Nothing
           , eMpd = Nothing
           , eLink = False
@@ -240,6 +265,8 @@ new cfg settings target now =
           , ePublishedAt = 0
           , ePlayerVer = 0
           , eMixerVer = 0
+          , eVoicesSent = Nothing
+          , eVoicesAt = 0
           }
    in run start e0
   where
@@ -262,20 +289,22 @@ isStreaming e = case cfgMode (eCfg e) of
   Streaming _ -> True
   Leveling _ -> False
 
+-- | The phase of the cut cycle, as the journal names it: open, running
+-- (a cut is with MPD) or draining (the pipe is being emptied).
 phaseName :: Engine -> B.ByteString
 phaseName e = case ePhase e of
   Open -> "open"
   Running {} -> "running"
   Draining _ -> "draining"
 
--- | Whether a change is under way: a cut with MPD, or a track still
+-- | Whether a change is under way: a cut with MPD, or a sound still
 -- fading out.
 cutting :: Engine -> Bool
 cutting e = ePhase e /= Open || any falling (M.elems (eSources e))
 
 falling :: Source -> Bool
 falling s = case srcEnv s of
-  Ramping env -> envTo env <= 0
+  Ramping env -> envelopeFalls env
   _ -> False
 
 -- | Whether the card should be open: something has sound to play, or
@@ -294,11 +323,21 @@ outputOpened e = eOutput e == Opened
 mpdPlaying :: Engine -> Bool
 mpdPlaying e = maybe False ((== Playing) . stState) (eMpd e)
 
+-- | How many sources the deck holds.
 sourceCount :: Engine -> Int
 sourceCount = M.size . eSources
 
+-- | The output clock: frames written to the card since the deck began.
 clockFrames :: Engine -> Int
 clockFrames = eClock
+
+-- | Where the level is, in dB.
+levelDb :: Engine -> Double
+levelDb = ePos
+
+-- | Whether the level is on its way somewhere.
+moving :: Engine -> Bool
+moving = isJust . eMotion
 
 rate :: Engine -> Int
 rate e = case cfgMode (eCfg e) of
@@ -318,21 +357,36 @@ latency e = case cfgMode (eCfg e) of
 msFrames :: Engine -> Int -> Int
 msFrames e ms = (ms * rate e) `div` 1000
 
+framesMs :: Engine -> Int -> Int
+framesMs e f = (f * 1000) `div` max 1 (rate e)
+
 fadeOutMs, fadeInMs :: Engine -> Int
 fadeOutMs e = if kissaten (eSettings e) then fadeMs (eSettings e) else cfgFadeOut (eCfg e)
 fadeInMs e = if kissaten (eSettings e) then fadeMs (eSettings e) else cfgFadeIn (eCfg e)
 
-curve :: Engine -> Curve
-curve e =
-  let s = eSettings e
-   in if kissaten s then curveFromSettings (order s) (pivot s) else plainCurve
+-- | The crossfade at a track's natural end, in ms; 0 for none.
+naturalMs :: Engine -> Int
+naturalMs e =
+  if kissaten (eSettings e)
+    then fadeMs (eSettings e)
+    else maybe 0 (* 1000) (cfgCrossfadeOff (eCfg e))
 
-spring :: Engine -> Spring
-spring e = springFor (if kissaten (eSettings e) then damperKissaten else damperPlain)
+-- | How the level moves: the glide in Kissaten mode, promptly otherwise.
+pace :: Engine -> Pace
+pace e = if kissaten (eSettings e) then Gliding (glide (eSettings e)) else Promptly
+
+-- | The level's clock, in seconds: the output clock while streaming, so
+-- the level moves with what is written to the card; the wall clock while
+-- leveling.
+levelClock :: Engine -> Double
+levelClock e =
+  if isStreaming e
+    then fromIntegral (eClock e) / fromIntegral (rate e)
+    else fromIntegral (eNow e) / 1000
 
 -- | How much of MPD's stream the deck keeps ahead of the room.
 lookaheadFrames :: Engine -> Int
-lookaheadFrames e = msFrames e (fadeOutMs e + marginMs)
+lookaheadFrames e = msFrames e (max (fadeOutMs e) (naturalMs e) + marginMs)
 
 -- | When the engine next needs the clock if no event arrives. Nothing
 -- while it needs nothing; the mixing loop does not ask while the card
@@ -340,7 +394,7 @@ lookaheadFrames e = msFrames e (fadeOutMs e + marginMs)
 nextWake :: Engine -> Maybe Int
 nextWake e =
   let soon =
-        [eNow e + tickMs | eMoving e]
+        [eNow e + tickMs | isJust (eMotion e) && not (isStreaming e)]
           <> [since + mpdPatience | Running _ _ since <- [ePhase e]]
           <> [since + mpdPatience | Draining since <- [ePhase e]]
           <> [t + holdPatience | t <- M.elems (eHolders e)]
@@ -374,9 +428,11 @@ intake frames e = case eIntake e of
 
 -- | Plan the next block of output: frames from each source and the
 -- amplitudes across the block. Advances the output clock and the level.
+-- The effects come before the plan is used: a split among them has to be
+-- carried out before the plan's frames are taken.
 mixBlock :: Int -> Int -> Engine -> ([PlanEntry], Engine, [Effect])
 mixBlock n now e0 =
-  let (plan, e1, w) = runM (mix n) e0
+  let (plan, e1, w) = runM (crossfadeAtEnd >> mix n) e0
       (e2, w2) = run (advance now >> housekeep) e1
    in (plan, e2, w [] <> w2)
 
@@ -384,30 +440,31 @@ mix :: Int -> M [PlanEntry]
 mix n = do
   e <- get
   let clock = eClock e
-      dt = fromIntegral n / fromIntegral (rate e)
+      clock' = clock + n
+      t1 = fromIntegral clock' / fromIntegral (rate e)
       pos0 = ePos e
-      (pos1, vel1, _) = moveLevel e dt
+      (pos1, motion1) = case eMotion e of
+        Just m -> (levelAt m t1, if motionDone m t1 then Nothing else Just m)
+        Nothing -> (pos0, Nothing)
       m0 = dbToAmp pos0
       m1 = dbToAmp pos1
       fi = msFrames e (fadeInMs e)
-      cv = curve e
       one (sid, s) =
         let s1 = case srcEnv s of
-              Poised | srcAvail s > 0 -> s {srcEnv = Ramping (Envelope 0 1 clock fi cv)}
+              Poised | srcAvail s > 0 -> s {srcEnv = Ramping (fadeTo (inLaw e sid) 0 1 clock fi)}
               _ -> s
-            power f = case srcEnv s1 of
-              Ramping env -> max 0 (min 1 (powerAt env f))
+            gain f = case srcEnv s1 of
+              Ramping env -> max 0 (min 1 (gainAt env f))
               _ -> 0
             takeN = min n (srcAvail s1)
-            entry = PlanEntry sid takeN (sqrt (power clock) * m0) (sqrt (power (clock + n)) * m1)
+            entry = PlanEntry sid takeN (gain clock * m0) (gain clock' * m1)
             s2 = s1 {srcAvail = srcAvail s1 - takeN, srcPlayed = srcPlayed s1 + takeN}
          in (entry, (sid, s2))
       results = map one (M.toList (eSources e))
       plan = [p | (p, _) <- results, peFrames p > 0]
-      clock' = clock + n
       keep (sid, s) = not (spent sid s)
       spent sid s = case srcEnv s of
-        Ramping env | envTo env <= 0 && envelopeDone env clock' -> True
+        Ramping env | envelopeFalls env && envelopeDone env clock' -> True
         _ ->
           (srcEnded s && srcAvail s == 0)
             || (not (isInto sid) && srcAvail s == 0)
@@ -417,40 +474,41 @@ mix n = do
     st
       { eClock = clock'
       , ePos = pos1
-      , eVel = vel1
+      , eMotion = motion1
       , eSources = M.fromList kept
       }
   forM_ gone (emit . Forget)
   pure plan
 
--- | The level's next position after dt seconds, for streaming.
-moveLevel :: Engine -> Double -> (Double, Double, Bool)
-moveLevel e dt =
-  let goal = percentToDb (eTargetPct e)
-      pos = ePos e
-   in if pos == goal
-        then (goal, 0, True)
-        else
-          if goal < pos && pos <= floorDb
-            then (goal, 0, True)
-            else
-              let start = if goal > pos && pos < floorDb then min goal floorDb else pos
-               in springStep (spring e) start (eVel e) goal dt
+-- | The law a source starting to sound fades in by: a crossfade if
+-- another source is sounding, solo if it comes in over silence.
+inLaw :: Engine -> SrcId -> Law
+inLaw e sid =
+  let clock = eClock e
+      sounding (sid', s) = sid' /= sid && case srcEnv s of
+        Ramping env -> gainAt env clock > 0
+        _ -> False
+   in if any sounding (M.toList (eSources e)) then Crossfade else Solo
 
--- | The wall clock. Leveling moves the spring here; streaming moves it in
--- 'mix', except while the card is closed, when nothing is heard and the
--- level is simply where it was asked to be.
+-- | The wall clock. Leveling moves the level here; streaming moves it as
+-- each block is mixed, except while the card is closed, when nothing is
+-- heard and the level is simply where it was asked to be.
 advance :: Int -> M ()
 advance now = do
-  e <- get
-  let dtMs = min maxDtMs (max 0 (now - eNow e))
   modify $ \st -> st {eNow = now}
+  e <- get
   if isStreaming e
-    then when (eOutput e /= Opened && ePos e /= percentToDb (eTargetPct e)) $
-      modify $ \st -> st {ePos = percentToDb (eTargetPct st), eVel = 0}
-    else when (eMoving e) $ do
-      let (pos, vel, arrived) = moveLevel e (fromIntegral dtMs / 1000)
-      modify $ \st -> st {ePos = pos, eVel = vel, eMoving = not arrived, eRestSince = if arrived then now else eRestSince st}
+    then when (eOutput e /= Opened && (ePos e /= percentToDb (eTargetPct e) || isJust (eMotion e))) $
+      modify $ \st -> st {ePos = percentToDb (eTargetPct st), eMotion = Nothing}
+    else forM_ (eMotion e) $ \m -> do
+      let t = levelClock e
+          done = motionDone m t
+      modify $ \st ->
+        st
+          { ePos = levelAt m t
+          , eMotion = if done then Nothing else Just m
+          , eRestSince = if done then now else eRestSince st
+          }
       writeLevel
 
 -- ---------------------------------------------------------------------
@@ -463,6 +521,7 @@ take' now = \case
     e <- get
     emit (Send c (settingsLine (eSettings e)))
     emit (Send c (levelLine e))
+    when (isStreaming e) $ emit (Send c (voicesLine (voices e)))
   PageClosed c -> do
     modify $ \st -> st {eHolders = M.delete c (eHolders st)}
     maybeRelease
@@ -503,7 +562,7 @@ asked origin = \case
     maybeRelease
   Kissaten on -> tune $ \s -> s {kissaten = on}
   Fade ms -> tune $ \s -> s {fadeMs = ms}
-  Shape o p -> tune $ \s -> s {order = o, pivot = p}
+  SetGlide g -> tune $ \s -> s {glide = g}
 
 tune :: (Settings -> Settings) -> M ()
 tune f = do
@@ -514,16 +573,25 @@ tune f = do
     emit (Broadcast (settingsLine s))
     enforceCrossfade
 
+-- | A new level is asked for: it moves there along the current pace,
+-- carrying on from any motion it is already in. While streaming with the
+-- card closed nothing is heard, and the level is simply put there.
 setTarget :: Int -> M ()
 setTarget p = do
-  now <- gets eNow
+  e <- get
+  let p' = max 0 (min 100 p)
+      goal = percentToDb p'
+      silent = isStreaming e && eOutput e /= Opened
+      motion = if silent then Nothing else moveTo (pace e) (eMotion e) (ePos e) (levelClock e) goal
   modify $ \st ->
     st
-      { eTargetPct = max 0 (min 100 p)
-      , eSaveDue = Just (now + saveAfter)
-      , eMoving = not (isStreaming st)
+      { eTargetPct = p'
+      , eSaveDue = Just (eNow st + saveAfter)
       , eMixerVer = eMixerVer st + 1
+      , eMotion = motion
+      , ePos = if silent || isNothing motion then goal else ePos st
       }
+  when (not (isStreaming e) && isNothing motion) writeLevel
 
 linked :: Bool -> M ()
 linked up = do
@@ -567,10 +635,10 @@ report st block = do
     modify $ \y -> y {eBooted = True}
     writeLevel
   -- Leveling: a level somebody else set on the card (alsamixer, a
-  -- knob) is adopted, but only while the deck's own spring is still.
+  -- knob) is adopted, but only while the deck's own level is still.
   unless (isStreaming e) $ forM_ (stVolume st) $ \v ->
     when (v >= 0) $ do
-      let quiet = not (eMoving e) && eNow e >= eRestSince e + settleMs && ePhase e == Open
+      let quiet = isNothing (eMotion e) && eNow e >= eRestSince e + settleMs && ePhase e == Open
           ours = dbToPercent (ePos e)
       when (eBooted e && quiet && abs (v - ours) > 1) $
         modify $ \y ->
@@ -642,6 +710,22 @@ abandonQueue why = do
   modify $ \st -> st {eQueue = Seq.empty}
   forM_ q $ \(origin, _, _) -> refuse origin why
 
+-- | Whether MPD is left sounding after commands, or silent: the last of
+-- them that decides it wins. A list that decides nothing leaves it as it
+-- was, which for a cut is sounding.
+leavesSound :: [B.ByteString] -> Bool
+leavesSound = foldl after True
+  where
+    after now l = case B.words l of
+      ["pause"] -> False
+      ["pause", "1"] -> False
+      ["pause", "0"] -> True
+      ["stop"] -> False
+      ["clear"] -> False
+      (v : _)
+        | v `elem` ["play", "playid", "next", "previous", "seek", "seekid", "seekcur"] -> True
+      _ -> now
+
 -- | Send the first waiting cut to MPD. Streaming: what was playing
 -- becomes a tail and fades out from its own lookahead, and what MPD
 -- sends meanwhile is discarded.
@@ -657,14 +741,19 @@ runNext = do
             if isStreaming e && framing /= Listed True
               then translate (heard e) (fromMaybe emptyStatus' (eMpd e)) ls
               else Translated ls Nothing
+          law = if leavesSound (tLines tr) then Crossfade else Solo
       modify $ \st -> st {eQueue = rest}
+      -- A track playing out after MPD's stream ended (the end of the
+      -- queue) is old sound once anything is asked for, and fades too.
+      when (isStreaming e) $
+        forM_ [sid | (sid, s) <- M.toList (eSources e), srcEnded s, not (falling s), eIntake e /= Into sid] (detach law)
       -- With MPD streaming, what it sends until it has answered is the
       -- old sound. With nothing streaming there is no old sound, and the
       -- source waiting for sound keeps waiting, so a track started from
       -- silence keeps its first frame.
       when (isStreaming e && eFeedOpen e) $ do
         case eIntake e of
-          Into sid -> detach sid
+          Into sid -> detach law sid
           _ -> pure ()
         modify $ \st -> st {eIntake = Discarding}
       e' <- get
@@ -675,24 +764,84 @@ runNext = do
   where
     emptyStatus' = Status Stopped Nothing Nothing Nothing Nothing Nothing Nothing Nothing
 
--- | Turn a source into a tail: it fades out from where it is, over the
--- fade out or what it has left, whichever is shorter.
-detach :: SrcId -> M ()
-detach sid = do
+-- | Turn a source into a tail: it fades out from where it is, along the
+-- law given, over the fade out or what it has left, whichever is
+-- shorter.
+detach :: Law -> SrcId -> M ()
+detach law sid = do
   e <- get
   forM_ (M.lookup sid (eSources e)) $ \s -> do
     let clock = eClock e
-        p0 = case srcEnv s of
-          Ramping env -> max 0 (min 1 (powerAt env clock))
+        g0 = case srcEnv s of
+          Ramping env -> max 0 (min 1 (gainAt env clock))
           _ -> 0
         len = min (msFrames e (fadeOutMs e)) (srcAvail s)
-    if p0 <= 0 || len <= 0 || eOutput e /= Opened
+    if g0 <= 0 || len <= 0 || eOutput e /= Opened
       then do
         modify $ \st -> st {eSources = M.delete sid (eSources st)}
         emit (Forget sid)
       else
         modify $ \st ->
-          st {eSources = M.insert sid s {srcEnv = Ramping (Envelope p0 0 clock len (curve e)), srcEnded = True} (eSources st)}
+          st {eSources = M.insert sid s {srcEnv = Ramping (fadeTo law g0 0 clock len), srcEnded = True} (eSources st)}
+
+-- | A track's natural end. When the source taking MPD's stream holds the
+-- start of the next song and the room is the crossfade's length from it,
+-- the source is split there: the end of the one song stays and fades
+-- out, and the next song becomes a new source that fades in under it,
+-- both along equal power. The crossfade is shortened to half of either
+-- song when one is that short, and to what is left when MPD's report of
+-- the new song came late; under 'shortestCrossfadeMs' the songs simply
+-- join, as MPD streamed them.
+crossfadeAtEnd :: M ()
+crossfadeAtEnd = do
+  e <- get
+  let want = msFrames e (naturalMs e)
+  when (isStreaming e && want > 0) $ case eIntake e of
+    Into sid
+      | Just s <- M.lookup sid (eSources e)
+      , Ramping env <- srcEnv s
+      , not (envelopeFalls env)
+      , Just next <- nextMark s
+      , Just this <- markAt s (srcPlayed s)
+      , mSongId this /= mSongId next -> do
+          let b = mStart next
+              k = b - srcPlayed s
+              half d = round (d * fromIntegral (rate e) / 2)
+              room = minimum ([want] <> maybe [] (pure . half) (mDuration this) <> maybe [] (pure . half) (mDuration next))
+          when (k <= room && k >= msFrames e shortestCrossfadeMs && b <= srcArrived s) $
+            split sid s env b k
+    _ -> pure ()
+  where
+    -- Marks are newest first, so the nearest one ahead is the last of
+    -- those ahead.
+    nextMark s = listToMaybe (reverse [m | m <- srcMarks s, mStart m > srcPlayed s])
+    markAt s p = listToMaybe [m | m <- srcMarks s, mStart m <= p]
+
+split :: SrcId -> Source -> Envelope -> Int -> Int -> M ()
+split sid s env b k = do
+  e <- get
+  let clock = eClock e
+      sid' = SrcId (eNextSrc e)
+      g0 = max 0 (min 1 (gainAt env clock))
+      (marksB, marksA) = span ((>= b) . mStart) (srcMarks s)
+      ending = s {srcAvail = k, srcArrived = b, srcEnded = True, srcMarks = marksA, srcEnv = Ramping (fadeTo Crossfade g0 0 clock k)}
+      coming =
+        Source
+          { srcAvail = srcAvail s - k
+          , srcArrived = srcArrived s - b
+          , srcPlayed = 0
+          , srcEnv = Ramping (fadeTo Crossfade 0 1 clock k)
+          , srcEnded = False
+          , srcMarks = map (\m -> m {mStart = mStart m - b}) marksB
+          }
+  modify $ \st ->
+    st
+      { eNextSrc = eNextSrc st + 1
+      , eSources = M.insert sid' coming (M.insert sid ending (eSources st))
+      , eIntake = Into sid'
+      }
+  emit (Split sid sid' k)
+  journal ("crossfading into the next track over " <> B.pack (show (framesMs e k)) <> " ms")
 
 finished :: JobId -> Either B.ByteString CutResult -> M ()
 finished job result = do
@@ -751,22 +900,28 @@ freshSource = do
       , eIntake = Into sid
       }
 
+-- | A scrub is over when no page holds it. The source taking MPD's
+-- stream fades in; a held source that no longer takes it (its stream
+-- ended while it was held) was never heard and is dropped.
 maybeRelease :: M ()
 maybeRelease = do
   e <- get
   when (M.null (eHolders e)) $ do
     let clock = eClock e
         fi = msFrames e (fadeInMs e)
-        wake s = case srcEnv s of
-          Hushed
-            | srcAvail s > 0 && eOutput e == Opened -> s {srcEnv = Ramping (Envelope 0 1 clock fi (curve e))}
-            | otherwise -> s {srcEnv = Poised}
-          _ -> s
-    modify $ \st -> st {eSources = M.map wake (eSources st)}
+        hushed s = srcEnv s == Hushed
+        stale = [sid | (sid, s) <- M.toList (eSources e), hushed s, eIntake e /= Into sid]
+        wake (sid, s)
+          | hushed s && srcAvail s > 0 && eOutput e == Opened = s {srcEnv = Ramping (fadeTo (inLaw e sid) 0 1 clock fi)}
+          | hushed s = s {srcEnv = Poised}
+          | otherwise = s
+    modify $ \st ->
+      st {eSources = M.fromList [(sid, wake (sid, s)) | (sid, s) <- M.toList (eSources st), sid `notElem` stale]}
+    forM_ stale (emit . Forget)
 
 -- | MPD opened its output again. If the source taking the stream already
 -- has sound, this is a new stream that nobody cut to (MPD reopened the
--- output itself), so the old one fades out and the new one fades in.
+-- output itself), so the old one fades out under the new one.
 feedOpened :: M ()
 feedOpened = do
   modify $ \st -> st {eFeedOpen = True}
@@ -774,13 +929,15 @@ feedOpened = do
   case eIntake e of
     Into sid | Just s <- M.lookup sid (eSources e), srcArrived s > 0 -> do
       journal "MPD opened a new stream"
-      detach sid
+      detach Crossfade sid
       freshSource
+      -- What the new stream is playing, so the room's song is known.
+      modify $ \st -> st {ePollDue = Just (eNow st)}
     _ -> pure ()
 
 -- | MPD closed its output. At the end of the queue the last of the
 -- track plays out; anything else (an output turned off, another client
--- pausing MPD directly) fades out from the lookahead.
+-- pausing MPD directly) fades out from the lookahead, to silence.
 feedEnded :: M ()
 feedEnded = do
   modify $ \st -> st {eFeedOpen = False}
@@ -791,7 +948,7 @@ feedEnded = do
         then modify $ \st -> st {eSources = M.insert sid s {srcEnded = True} (eSources st)}
         else do
           journal "MPD stopped streaming"
-          detach sid
+          detach Solo sid
       freshSource
     _ -> pure ()
 
@@ -819,6 +976,7 @@ housekeep = do
     grant
     output
     settleWaiters
+    reportVoices
   reportLevel
   publish
 
@@ -895,7 +1053,7 @@ output = do
       emit CloseOutput
     _ -> pure ()
 
--- | Answer front door clients whose cut has run. A cut that leaves MPD
+-- | Answer Conductor clients whose cut has run. A cut that leaves MPD
 -- playing is answered as soon as the new sound is being taken in, while
 -- the crossfade is still under way. A cut that leaves MPD paused or
 -- stopped is answered once the fade out is over and the card released,
@@ -950,11 +1108,17 @@ writeLevel = do
           emit (Run job (DoVolume (dbToPercent rounded)))
     Streaming _ -> pure ()
 
+-- | MPD's own crossfade. While the deck streams it does every crossfade
+-- itself, so MPD's is held at 0. Leveling, MPD crossfades a track's end
+-- by its own law: Kissaten mode's fade, or the host's setting.
 enforceCrossfade :: M ()
 enforceCrossfade = do
   e <- get
   let s = eSettings e
-      wanted = if kissaten s then Just (max 1 ((fadeMs s + 500) `div` 1000)) else cfgCrossfadeOff (eCfg e)
+      wanted
+        | isStreaming e = Just 0
+        | kissaten s = Just (max 1 ((fadeMs s + 500) `div` 1000))
+        | otherwise = cfgCrossfadeOff (eCfg e)
   forM_ wanted $ \w ->
     when (eLink e && isNothing (eXfadeJob e) && eXfadeSeen e /= Just w) $ do
       let job = JobId (eNextJob e)
@@ -968,27 +1132,98 @@ journal = emit . Journal
 -- What the room hears
 -- ---------------------------------------------------------------------
 
--- | The song the room is hearing and how far into it, from the marks
--- of the source taking MPD's stream, once its first sound has come out
--- of the card. Nothing otherwise, and the front door reports MPD's own
--- view.
+-- | The song a source is putting in the room and how far into it, once
+-- its first sound has come out of the card.
+heardIn :: Engine -> Source -> Maybe HeardSong
+heardIn e s = do
+  guard (srcPlayed s > latency e)
+  let p = srcPlayed s - latency e
+  m <- listToMaybe [m | m <- srcMarks s, mStart m <= p]
+  pure
+    HeardSong
+      { hsId = mSongId m
+      , hsPos = mPos m
+      , hsElapsed = fromIntegral (p - mStart m) / fromIntegral (rate e)
+      , hsDuration = mDuration m
+      , hsSong = M.lookup (mSongId m) (eSongs e)
+      }
+
+-- | The song the room is hearing: the one the source taking MPD's stream
+-- is putting out once its first sound has reached the room. Until then,
+-- the newest other source still sounding that is not fading out (the
+-- last track playing out after MPD's stream ended, perhaps still coming
+-- in), and failing that the loudest one fading out, such as a track
+-- going under a new one that has not reached the room yet. Nothing when
+-- that is not known (the new source has no word from MPD yet of what it
+-- is playing), and the Conductor then reports MPD's own view.
 heardSong :: Engine -> Maybe HeardSong
-heardSong e = case eIntake e of
-  Into sid | Just s <- M.lookup sid (eSources e), srcPlayed s > latency e -> do
-    let p = srcPlayed s - latency e
-    m <- listToMaybe [m | m <- srcMarks s, mStart m <= p]
-    pure
-      HeardSong
-        { hsId = mSongId m
-        , hsPos = mPos m
-        , hsElapsed = fromIntegral (p - mStart m) / fromIntegral (rate e)
-        , hsDuration = mDuration m
-        , hsSong = M.lookup (mSongId m) (eSongs e)
-        }
-  _ -> Nothing
+heardSong e = case into of
+  Just s | srcPlayed s > latency e -> heardIn e s
+  _ -> listToMaybe (mapMaybe (heardIn e . snd) (sortOn fst others))
+  where
+    into = case eIntake e of
+      Into sid -> M.lookup sid (eSources e)
+      _ -> Nothing
+    others = [(rank sid env, s) | (sid, s) <- M.toList (eSources e), eIntake e /= Into sid, Just env <- [sounding s]]
+    sounding s = case srcEnv s of
+      Ramping env | srcAvail s > 0, gainAt env (eClock e) > 0 -> Just env
+      _ -> Nothing
+    -- Not fading out comes first, newest first; then fading out, loudest
+    -- first, the older of two equally loud.
+    rank (SrcId n) env
+      | envelopeFalls env = (1 :: Int, Down (gainAt env (eClock e)), n)
+      | otherwise = (0, Down 0, negate n)
 
 heard :: Engine -> Maybe Heard
 heard e = (\h -> Heard (hsId h) (hsElapsed h)) <$> heardSong e
+
+-- | Every sound the room hears, oldest first: what song, how far in, and
+-- whether it is fading in, fading out or steady, with the fade's length
+-- and what is left of it as the room will hear it (a card's buffer after
+-- the deck writes it).
+voices :: Engine -> [Voice]
+voices e = mapMaybe one (M.elems (eSources e))
+  where
+    clock = eClock e
+    ms = framesMs e
+    one s = do
+      env <- case srcEnv s of
+        Ramping env -> Just env
+        _ -> Nothing
+      guard (gainAt env clock > 0 || envelopeRises env clock)
+      h <- heardIn e s
+      let (state, fade, left)
+            | envelopeRises env clock = ("in", envLength env, envelopeEnd env - clock + latency e)
+            | envelopeFalls env = ("out", envLength env, max 0 (envelopeEnd env - clock) + latency e)
+            | otherwise = ("on", 0, 0)
+      pure
+        Voice
+          { vId = hsId h
+          , vElapsedMs = round (hsElapsed h * 1000)
+          , vDurationMs = maybe (-1) (\d -> round (d * 1000)) (hsDuration h)
+          , vState = state
+          , vFadeMs = ms fade
+          , vLeftMs = ms left
+          }
+
+voicesLine :: [Voice] -> B.ByteString
+voicesLine vs = B.unwords ("voices" : concatMap one vs)
+  where
+    one v = [int (vId v), int (vElapsedMs v), int (vDurationMs v), vState v, int (vFadeMs v), int (vLeftMs v)]
+    int = B.pack . show
+
+-- | Tell the pages what the room hears when it changes, and every
+-- 'publishEvery' while it hears anything, so their clocks stay true.
+reportVoices :: M ()
+reportVoices = do
+  e <- get
+  let vs = voices e
+      key = map (\v -> (vId v, vState v)) vs
+      changed = eVoicesSent e /= Just key
+      due = not (null vs) && eNow e >= eVoicesAt e + publishEvery
+  when (changed || due) $ do
+    modify $ \st -> st {eVoicesSent = Just key, eVoicesAt = eNow st}
+    emit (Broadcast (voicesLine vs))
 
 publish :: M ()
 publish = do
@@ -1009,6 +1244,13 @@ publish = do
           }
       discrete a = (auStatus a, fmap hsId (auHeard a), auTarget a, auPlayerVer a, auMixerVer a)
       stale = eNow e >= ePublishedAt e + publishEvery
-  when (maybe True (\b -> discrete b /= discrete au) before || stale) $ do
+      -- The same song heard from somewhere else in it (a seek, or the
+      -- tail giving way to the new source), which the Conductor's
+      -- extrapolation from the last publish would not know.
+      jumped = case (before, h) of
+        (Just b, Just now') | Just was <- auHeard b ->
+          abs (hsElapsed was + fromIntegral (eNow e - auAt b) / 1000 - hsElapsed now') > 0.05
+        _ -> False
+  when (maybe True (\b -> discrete b /= discrete au) before || stale || jumped) $ do
     modify $ \st -> st {ePublished = Just au, ePublishedAt = eNow st, ePlayerVer = playerVer}
     emit (Publish au)

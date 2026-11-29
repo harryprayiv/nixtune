@@ -37,12 +37,18 @@ import Nixtune.Deck.Engine (Grant (..))
 import System.Directory (removeFile)
 import System.Posix.Internals (c_close, c_fcntl_write, c_read, setNonBlockingFD)
 import System.Posix.Types (Fd (..))
+import System.IO (hPutStrLn, stderr)
 
+-- | What the reader tells the deck.
 data FeedEvent
-  = FeedChunk BS.ByteString
-  | FeedStarted
-  | FeedStopped
-  | FeedDrained
+  = -- | Sound from MPD.
+    FeedChunk BS.ByteString
+  | -- | MPD handed over a new pipe: a stream is starting.
+    FeedStarted
+  | -- | The pipe ended: MPD closed its output.
+    FeedStopped
+  | -- | The pipe has been emptied, as the deck asked.
+    FeedDrained
 
 -- | The size the pipe from MPD is shrunk to.
 pipeBytes :: Int
@@ -123,11 +129,16 @@ spawnReader (frameBytes, perSecond) feeds grantV drainV post = void $ forkIO $ d
           Left () -> post FeedDrained >> idle
           Right fd -> feed fd
 
+      -- A feed that fails while it is read (the descriptor turning bad
+      -- under it) ends as though MPD had closed it: the reader goes back
+      -- to waiting for the next one rather than ending, so the deck
+      -- never stops taking MPD's sound.
       feed fd = do
         setNonBlockingFD fd True
         _ <- c_fcntl_write fd 1031 (fromIntegral pipeBytes) -- F_SETPIPE_SZ
         post FeedStarted
-        (getMonotonicTimeNSec >>= pump fd BS.empty 0) `finally` void (c_close fd)
+        r <- try ((getMonotonicTimeNSec >>= pump fd BS.empty 0) `finally` void (c_close fd))
+        either (\(e :: SomeException) -> hPutStrLn stderr ("nixtune-deck: the feed from MPD failed: " <> show e)) pure r
         post FeedStopped
         idle
 

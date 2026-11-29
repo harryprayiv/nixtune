@@ -1,7 +1,8 @@
 -- | The player's page, in two roles from one bundle.
 -- |
--- | Three websockets to MPD, each bridged by websocat to the daemon's TCP
--- | port. One carries commands and their replies, in order, so the page
+-- | Three websockets to MPD, each bridged by websocat to the MPD port,
+-- | where nixtune-deck's Conductor stands in front of MPD on a host with
+-- | a sound output. One carries commands and their replies, in order, so the page
 -- | keeps a queue of what it asked and reads each reply against the head
 -- | of that queue. One sits in MPD's `idle` command and is told what
 -- | changed; the page then asks the first connection for the new status.
@@ -11,9 +12,11 @@
 -- | A fourth websocket goes to nixtune-deck on the player, when the host
 -- | has a sound output. The level and every command that changes what is
 -- | audible (a skip, a pause, a seek, a new queue) go there and not to
--- | MPD: the deck fades the level down, runs the commands, waits until
--- | MPD is seen playing the new sound and fades back up, and it holds
--- | Kissaten mode for every page (Net.softly, nix/module/volume.nix).
+-- | MPD: the deck crossfades into the new sound in equal power, or fades
+-- | to silence for a pause, and it holds Kissaten mode, its crossfade and
+-- | its glide for every page (Net.softly, nix/module/volume.nix). It also
+-- | says what the room hears, sound by sound (Types.Voice), which is what
+-- | draws the queue's playheads and times the player's change of track.
 -- |
 -- | What the page may show is read once from capabilities.json, which Nix
 -- | wrote when the host was built. The ROLE is read from the path the page
@@ -49,6 +52,8 @@
 -- |   PlaylistView.purs   saved playlists: the Queue view's panes
 -- |   Player.purs   the bar under every host view: what is playing, the
 -- |                 transport, the switches, the level
+-- |   Led.purs      the player's LED display and its change of track
+-- |   Glides.purs   how the level moves in Kissaten mode, as drawn
 -- |   Album.purs    album mode: one copy of each track, in playing order
 -- |   Rooms.purs          multiroom: the coordinators' sockets and requests
 -- |   RoomsView.purs      multiroom: the Rooms view
@@ -105,14 +110,14 @@ import Types
   , Role(..)
   , State
   , View(..)
+  , VoiceState(..)
+  , Voice
   , arrived
   , browserRef
   , clearConfirmMs
   , colSwapPx
-  , curveStopPx
   , kissFades
-  , kissOrders
-  , kissStop
+  , morphDefaultMs
   , columnsRef
   , holdDelayMs
   , holdEveryMs
@@ -141,6 +146,8 @@ import Types
   , votersAgainst
   )
 import Volume (setVolume)
+import Art (artUrl)
+import Glides (nextGlide)
 import Youtube as Youtube
 import Playlists as Playlists
 import Web.DOM.Element as Element
@@ -262,6 +269,10 @@ handle = case _ of
           && before.status.elapsed < before.status.duration
     when running $
       H.modify_ \st -> st { status = st.status { elapsed = st.status.elapsed + 1.0 } }
+    -- What the room hears moves on with the clock until the deck says
+    -- otherwise, which it does at least once a second.
+    unless (null before.voices) $
+      H.modify_ \st -> st { voices = map (\v -> v { elapsed = v.elapsed + 1.0, left = max 0.0 (v.left - 1.0) }) st.voices }
     -- A scan that runs for days changes the "database" subsystem only at
     -- its end, so the count is asked for every ten seconds while it runs.
     -- The counter only turns while a scan is running, which keeps an
@@ -306,60 +317,21 @@ handle = case _ of
   -- Play, pause and anything else that changes what is audible: a cut,
   -- which the deck runs in silence (Net.softly).
   Transport c -> softly [ c ]
-  -- Kissaten mode's two knobs. A turn is sent to the deck as it is made,
-  -- so the next fade already has it. The deck keeps it, sets MPD's own
-  -- crossfade to match, and tells every page. The fade knob reports
-  -- which of its stops it is on.
+  -- Kissaten mode's crossfade knob. A turn is sent to the deck as it is
+  -- made, so the next crossfade already has it. The deck keeps it and
+  -- tells every page. The knob reports which of its stops it is on.
   SetKissFade raw -> for_ (fromString raw >>= Array.index kissFades) \v -> do
     H.modify_ \s -> s { kiss = s.kiss { fade = v } }
     deckSend ("fade " <> show v)
-  -- The key in the middle of the knob steps to the next curve, and
-  -- round to the first.
-  CycleKissOrder -> do
-    st <- H.modify \s -> s
-      { kiss = s.kiss { order = if s.kiss.order >= Array.length kissOrders then 1 else s.kiss.order + 1 } }
-    deckSend ("curve " <> show st.kiss.order <> " " <> show st.kiss.pivot)
-  -- A drag in the curve's window tunes the fade: sideways is its time,
-  -- one stop of the knob at a time, and up or down is the pivot. Both
-  -- are reckoned from where the drag started, so the curve is always
-  -- as far from its start as the pointer is from its own.
-  GrabCurve ev -> do
-    st <- H.get
-    for_ (MouseEvent.fromEvent ev) \me -> when (isNothing st.curveDrag) do
-      liftEffect (preventDefault ev)
-      doc <- liftEffect (window >>= document)
-      let
-        target = HTMLDocument.toEventTarget doc
-      move <- H.subscribe (HQE.eventListener (EventType "pointermove") target (Just <<< DragCurve))
-      up <- H.subscribe (HQE.eventListener (EventType "pointerup") target (const (Just DropCurve)))
-      off <- H.subscribe (HQE.eventListener (EventType "pointercancel") target (const (Just DropCurve)))
-      H.modify_ _
-        { curveDrag = Just
-            { x: toNumber (MouseEvent.clientX me)
-            , y: toNumber (MouseEvent.clientY me)
-            , stop: kissStop st.kiss.fade
-            , pivot: st.kiss.pivot
-            , subs: [ move, up, off ]
-            }
-        }
-  DragCurve ev -> do
-    st <- H.get
-    for_ st.curveDrag \d -> for_ (MouseEvent.fromEvent ev) \me -> do
-      let
-        stop = clamp 0 (Array.length kissFades - 1) (d.stop + Int.round ((toNumber (MouseEvent.clientX me) - d.x) / curveStopPx))
-        pivot = clamp 0 100 (d.pivot + Int.round (toNumber (MouseEvent.clientY me) - d.y))
-        fade = fromMaybe st.kiss.fade (Array.index kissFades stop)
-      when (fade /= st.kiss.fade) (deckSend ("fade " <> show fade))
-      when (pivot /= st.kiss.pivot) (deckSend ("curve " <> show st.kiss.order <> " " <> show pivot))
-      when (fade /= st.kiss.fade || pivot /= st.kiss.pivot) do
-        H.modify_ \s -> s { kiss = s.kiss { fade = fade, pivot = pivot } }
-  -- Let go. The settings shown go back to being whatever the deck says.
-  DropCurve -> do
-    st <- H.get
-    for_ st.curveDrag \d -> do
-      for_ d.subs H.unsubscribe
-      H.modify_ _ { curveDrag = Nothing }
-  -- What the deck said: the settings, the level, or why it refused.
+  -- The key in the middle of the knob steps to the next glide, and round
+  -- to the first.
+  CycleGlide -> do
+    st <- H.modify \s -> s { kiss = s.kiss { glide = nextGlide s.kiss.glide } }
+    deckSend ("glide " <> st.kiss.glide)
+  -- The change of track is over, unless a later one has replaced it.
+  MorphDone key -> H.modify_ \st -> if map _.key st.morph == Just key then st { morph = Nothing } else st
+  -- What the deck said: the settings, the level, what the room hears, or
+  -- why it refused.
   DeckChunk raw ->
     for_ (String.split (String.Pattern "\n") raw) \l ->
       heard (Array.filter (_ /= "") (String.split (String.Pattern " ") (trim l)))
@@ -782,14 +754,14 @@ renumbered = Array.mapWithIndex \i s -> s { pos = Just i }
 -- | them).
 heard :: forall o m. MonadAff m => Array String -> M o m Unit
 heard = case _ of
-  [ "settings", on, fade, order, pivot ] ->
-    case fromString on, fromString fade, fromString order, fromString pivot of
-      Just k, Just f, Just o, Just p -> do
-        -- While the curve's window is being dragged the drag is what
-        -- the window shows; the deck's echo of it is a step behind.
-        H.modify_ \st -> st { kiss = if isJust st.curveDrag then st.kiss else { fade: f, order: o, pivot: p } }
+  [ "settings", on, fade, glide ] ->
+    case fromString on, fromString fade of
+      Just k, Just f -> do
+        H.modify_ _ { kiss = { fade: f, glide } }
         modeShown (k == 1)
-      _, _, _, _ -> pure unit
+      _, _ -> pure unit
+  words | Array.head words == Just "voices" ->
+    H.modify_ _ { voices = voicesOf (Array.drop 1 words) }
   [ "level", target, sounding, cutting ] ->
     case fromString target, fromString sounding of
       Just t, Just s -> H.modify_ \st ->
@@ -809,6 +781,37 @@ heard = case _ of
   words | Array.head words == Just "err" ->
     H.modify_ _ { error = Just (joinWith " " (Array.drop 1 words)) }
   _ -> pure unit
+
+-- | The deck's voices line, after its first word: six words to a sound
+-- | (packages/nixtune-deck, Requests.hs).
+voicesOf :: Array String -> Array Voice
+voicesOf ws = case Array.take 6 ws of
+  [ i, el, dur, st, fade, left ] ->
+    case fromString i, fromString el, fromString dur, stateOf st, fromString fade, fromString left of
+      Just id, Just e, Just d, Just state, Just f, Just l ->
+        { id, elapsed: ms e, duration: if d < 0 then 0.0 else ms d, state, fade: ms f, left: ms l } : voicesOf (Array.drop 6 ws)
+      _, _, _, _, _, _ -> []
+  _ -> []
+  where
+  ms n = toNumber n / 1000.0
+  stateOf = case _ of
+    "in" -> Just Coming
+    "out" -> Just Going
+    "on" -> Just Steady
+    _ -> Nothing
+
+-- | How long the player's change to a new track takes: as long as the
+-- | crossfade still has to run, as the deck says it (the longer of what
+-- | is left of the new track's fade in and the old one's fade out), or a
+-- | short default when it has said nothing.
+morphMs :: State -> Int -> Int
+morphMs st id =
+  let
+    coming = map _.left (filter (\v -> v.id == id && v.state == Coming) st.voices)
+    going = map _.left (filter (\v -> v.id /= id && v.state == Going) st.voices)
+    longest = Array.foldl max 0.0 (coming <> going)
+  in
+    if longest > 0.0 then clamp 300 12000 (Int.round (longest * 1000.0)) else morphDefaultMs
 
 -- | Kissaten mode on or off, as shown. The bar's third tab holds the fade
 -- | controls and goes with them.
@@ -1023,6 +1026,7 @@ reply req block = case req of
   RCurrent -> do
     let
       cur = head (Mpd.parseSongs block)
+    before <- H.get
     again <- H.gets _.currentAsk.again
     H.modify_ \st ->
       st
@@ -1030,6 +1034,24 @@ reply req block = case req of
         , artTry = if map _.file cur == map _.file st.current then st.artTry else 0
         , currentAsk = quietAsk
         }
+    -- A new track: the player turns from the old one to it, in the time
+    -- the crossfade into it takes.
+    case before.current, cur of
+      Just old, Just new | old.file /= new.file || old.id /= new.id -> do
+        let
+          ms = morphMs before (fromMaybe 0 new.id)
+          key = before.morphTick + 1
+          sweep =
+            if before.status.duration > 0.0 then clamp 0.0 1.0 (before.status.elapsed / before.status.duration)
+            else 0.0
+        H.modify_ _
+          { morph = Just { title: Mpd.songTitle old, line: Mpd.songLine old, art: artUrl before, sweep, ms, key }
+          , morphTick = key
+          }
+        void $ H.fork do
+          H.liftAff (delay (Milliseconds (toNumber (ms + 200))))
+          handle (MorphDone key)
+      _, _ -> pure unit
     when again askCurrent
   -- A reply that something has overtaken is not shown: the read that
   -- follows it is already owed, and showing this one would put back a

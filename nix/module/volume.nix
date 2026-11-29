@@ -15,7 +15,9 @@
 # each one is a cut, mid-waveform, and the next sound starts at full level.
 # And MPD cannot crossfade on request at all. Its crossfade only happens
 # at the natural end of a track, its range command refuses the song that
-# is playing, and it has one decoder.
+# is playing, and it has one decoder. Even that crossfade is the wrong
+# shape for two unrelated tracks: MPD weighs them by sin^2 and cos^2
+# (pcm_mix), each at -6 dB half way, so the room dips 3 dB in the middle.
 #
 # ============================================================================
 # THE DECK CARRIES THE SOUND (nixtune-deck.allium)
@@ -29,29 +31,41 @@
 #
 # MPD's pipe output has no clock of its own and writes as fast as it is
 # read, so the deck keeps the next stretch of the track in hand: as long
-# as the fade out, plus 200 ms. A skip, a pause, a seek or a new queue
-# then fades the track out using that stretch of its own sound, while the
-# new sound fades in over it the moment MPD sends it. In Kissaten mode the
-# two fades have the same length and shape and are equal-power, so a skip
-# is a crossfade from the middle of one track into the next, from one
-# decoder. The level is applied to the samples, in double precision, on a
-# weighted spring; the card's own control is set to 0 dB once and left.
+# as the longest fade, plus 500 ms. A skip, a seek or a new queue then
+# crossfades: the track fades out using that stretch of its own sound,
+# while the new sound fades in over it the moment MPD sends it. A track's
+# natural end crossfades into the next too, done by the deck: it splits
+# MPD's stream where the next song begins and plays the two ends over
+# each other, and MPD's own crossfade is held at 0.
+#
+# The fades follow their context: equal power wherever two sounds
+# overlap, so the room's loudness holds through every crossfade, and
+# even loudness where one sound goes to silence or comes up from it (a
+# pause, play from silence). In Kissaten mode a crossfade's two halves
+# are the same length, Kissaten mode's crossfade.
+#
+# The level is applied to the samples, in double precision; the card's
+# own control is set to 0 dB each time the deck opens the card. A change
+# of level moves promptly, or in Kissaten mode along the glide chosen on
+# the page: sneak, straight, ease, settle or linger. The glide shapes the
+# level only, never a crossfade.
 #
 # With seamless off (bit-perfect), nothing may touch the samples. The deck
 # then owns the level only, writing the card's control through one
 # long-running `amixer -s`, and a skip is MPD's own cut.
 #
 # ============================================================================
-# THE FRONT DOOR
+# THE CONDUCTOR
 # ============================================================================
 #
-# The deck also takes MPD's port. MPD itself moves to mpd.backendPort on
-# loopback, where only the deck connects, and every MPD client goes
-# through the deck: the page's MPD bridge, Home Assistant, mpc in the
-# AirPlay hooks and the library timer, upmpdcli, the multiroom coordinator.
-# Almost everything passes through byte for byte. A skip, a pause, a seek
-# or a clear from any of them fades exactly as one from the page does;
-# setvol, volume and getvol are the deck's level (so Home Assistant no
+# The deck also takes MPD's port, as the Conductor. MPD itself moves to
+# mpd.backendPort on loopback, where only the deck connects, and every MPD
+# client goes through the Conductor: the page's MPD bridge, Home
+# Assistant, mpc in the AirPlay hooks and the library timer, upmpdcli,
+# the multiroom coordinator. Almost everything passes through byte for
+# byte. A skip, a pause, a seek or a clear from any of them crossfades or
+# fades exactly as one from the page does; setvol, volume and getvol are
+# the deck's level and move along the same glide (so Home Assistant no
 # longer mutes the DAC2 HD); and status and currentsong say the song the
 # room is hearing and how far into it, not MPD's, which runs ahead by the
 # stretch the deck holds. A pause is answered once the fade is over and
@@ -69,8 +83,13 @@
 #                      change (a new queue: clear, add, play, in one fade)
 #   hold / release     a scrub: what comes after the cuts stays silent
 #                      until release
-#   kissaten, fade,    Kissaten mode and its fade, held by the deck, the
-#   curve              same for every page, kept across restarts
+#   kissaten, fade,    Kissaten mode, its crossfade and its glide, held by
+#   glide              the deck, the same for every page, kept across
+#                      restarts
+#
+# and the deck tells every page what the room hears, sound by sound
+# (voices), which is how the page draws a crossfade's two playheads and
+# times its change of track.
 #
 # Anyone who can reach the page can use it. That is the same reach the MPD
 # bridge already has, where a guest can queue and skip tracks, so it adds
@@ -112,19 +131,18 @@ let
   bits = lib.elemAt formatParts 1;
   channels = lib.elemAt formatParts 2;
 
-  # The crossfade at the natural end of a track outside Kissaten mode. The
-  # deck sets MPD's crossfade to it whenever MPD reports anything else, and
-  # to Kissaten mode's fade while that mode is on.
+  # The crossfade at the natural end of a track outside Kissaten mode,
+  # which the deck does itself while it streams (holding MPD's at 0).
   crossfadeOff = if sm.enable then sm.crossfade else null;
 
-  frontHost = if cfg.mpd.exposeOnLan then "0.0.0.0" else "127.0.0.1";
+  conductorHost = if cfg.mpd.exposeOnLan then "0.0.0.0" else "127.0.0.1";
 
   deckArgs = [
     "run"
     "--pages"
     "127.0.0.1:${toString pagesPort}"
-    "--front"
-    "${frontHost}:${toString cfg.mpd.port}"
+    "--conductor"
+    "${conductorHost}:${toString cfg.mpd.port}"
     "--mpd"
     "127.0.0.1:${toString cfg.mpd.backendPort}"
     "--state-dir"
@@ -184,7 +202,7 @@ in
         default = enabled;
         description = ''
           Whether nixtune-deck runs, and so stands in front of MPD on
-          mpd.port. Read by mpd.nix.
+          mpd.port as the Conductor. Read by mpd.nix.
         '';
       };
       streaming = lib.mkOption {
@@ -270,8 +288,8 @@ in
         };
       };
 
-      # What reaches MPD as it starts reaches it through the deck's front
-      # door, so it starts after the deck. nixtune-mpd-defaults is ordered
+      # What reaches MPD as it starts reaches it through the deck's
+      # Conductor, so it starts after the deck. nixtune-mpd-defaults is ordered
       # in mpd.nix, beside its own definition.
       systemd.services.upmpdcli = lib.mkIf cfg.renderers.upnp.enable {
         after = [ "nixtune-deck.service" ];

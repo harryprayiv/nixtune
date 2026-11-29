@@ -18,9 +18,12 @@ import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Network.Socket (Socket, close)
 import Network.Socket.ByteString (recv, sendAll)
 
+-- | A connection read a line at a time.
 data Conn = Conn
-  { connSocket :: Socket
-  , connBuf :: IORef B.ByteString
+  { -- | The socket.
+    connSocket :: Socket
+  , -- | What has been read and not yet taken.
+    connBuf :: IORef B.ByteString
   }
 
 -- | A line longer than the limit: the peer is not speaking the protocol.
@@ -28,6 +31,7 @@ newtype TooLong = TooLong Int deriving stock (Show)
 
 instance Exception TooLong
 
+-- | A connection on a socket, with nothing read yet.
 wrap :: Socket -> IO Conn
 wrap s = Conn s <$> newIORef B.empty
 
@@ -65,6 +69,7 @@ recvExactly n c = go
           more <- recv (connSocket c) 65536
           if B.null more then pure Nothing else writeIORef (connBuf c) (buf <> more) >> go
 
+-- | Bytes, as they are.
 sendBytes :: Conn -> B.ByteString -> IO ()
 sendBytes c = sendAll (connSocket c)
 
@@ -72,5 +77,6 @@ sendBytes c = sendAll (connSocket c)
 sendLines :: Conn -> [B.ByteString] -> IO ()
 sendLines c ls = sendAll (connSocket c) (B.concat [l <> "\n" | l <- ls])
 
+-- | Close the connection.
 closeConn :: Conn -> IO ()
 closeConn = close . connSocket

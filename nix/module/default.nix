@@ -21,7 +21,7 @@
 #   database.nix   what MPD indexes, and dropping its database when the
 #                  export changes
 #   volume.nix     nixtune-deck: the sound between MPD and the card, the
-#                  level, every fade and crossfade, and the front door
+#                  level, every fade and crossfade, and the Conductor
 #                  every MPD client goes through
 #   art.nix        pulling cover art out of the files into a served cache
 #   ui.nix         nginx, websocat, capabilities.json, the page
@@ -134,9 +134,10 @@ in
         description = ''
           The port MPD clients connect to: the page's MPD bridge, Home
           Assistant, mpc, upmpdcli. On a host with a sound output and the
-          page, this is nixtune-deck's front door, which fades every
-          change of what is audible and says what the room is hearing;
-          MPD itself then listens on mpd.backendPort.
+          page, this is nixtune-deck's Conductor, which crossfades every
+          change of what is audible, moves the level along the chosen
+          glide and says what the room is hearing; MPD itself then
+          listens on mpd.backendPort.
         '';
       };
       backendPort = mkOption {
@@ -154,7 +155,7 @@ in
         description = ''
           Let MPD clients on the LAN (Home Assistant, a phone app) connect
           on mpd.port, in addition to the page. With nixtune-deck running
-          they connect to its front door and MPD stays on loopback.
+          they connect to its Conductor and MPD stays on loopback.
         '';
       };
       maxVolume = mkOption {
@@ -210,9 +211,10 @@ in
 
           It is also what lets nixtune-deck carry the sound: with one
           format, MPD's output is a stream into the deck, and the deck
-          fades and crossfades every skip, pause, seek and new queue from
-          the track's own sound, including a crossfade from the middle of
-          one track into another.
+          crossfades every skip, seek and new queue from the track's own
+          sound, including from the middle of one track into another,
+          crossfades each track's end into the next, and fades a pause
+          to silence.
 
           The cost is that playback is no longer bit-perfect: a track
           whose rate is not the fixed one is resampled, by soxr at its
@@ -236,11 +238,15 @@ in
         default = 6;
         description = ''
           Seconds of crossfade between one track and the next when a
-          track reaches its end, outside Kissaten mode, or null to leave
-          MPD's setting alone. nixtune-deck holds MPD to this number: it
-          is set at every MPD start, and the deck sets it back whenever
-          anything else changes it. In Kissaten mode the deck sets it to
-          the Kissaten fade, in whole seconds, instead.
+          track reaches its end, outside Kissaten mode, or null (or 0)
+          for none. While nixtune-deck carries the sound it does this
+          crossfade itself, in equal power, and holds MPD's own crossfade
+          at 0; in Kissaten mode it uses Kissaten mode's crossfade
+          instead. On a host with seamless on and no deck (no page) it is
+          MPD's own crossfade, set at every MPD start. With seamless off
+          it is not used: MPD's crossfade is what MPD last remembered,
+          and in Kissaten mode the deck sets it to Kissaten mode's
+          crossfade.
         '';
       };
       replayGain = mkOption {
@@ -267,8 +273,9 @@ in
         description = ''
           Outside Kissaten mode: how long what is playing takes to fade
           out when something changes what plays (a skip, a pause, a seek,
-          a new queue), from its own sound. Only with seamless on, where
-          the deck carries the sound.
+          a new queue), from its own sound: in equal power under the new
+          sound, or with even loudness to silence for a pause. Only with
+          seamless on, where the deck carries the sound.
         '';
       };
       fadeInMs = mkOption {
@@ -277,7 +284,8 @@ in
         description = ''
           Outside Kissaten mode: how long the new sound takes to fade in.
           It starts the moment MPD sends it, while what was playing is
-          still fading out, so the two overlap.
+          still fading out, so the two overlap, in equal power; from
+          silence it fades in with even loudness.
         '';
       };
     };

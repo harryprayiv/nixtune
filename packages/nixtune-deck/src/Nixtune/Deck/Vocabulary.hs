@@ -40,9 +40,7 @@ module Nixtune.Deck.Vocabulary
   , publishEvery
   , waiterPatience
   , marginMs
-  , damperPlain
-  , damperKissaten
-  , maxDtMs
+  , shortestCrossfadeMs
   , naturalEndSlack
   ) where
 
@@ -57,22 +55,32 @@ import Nixtune.Deck.Requests (Request, Settings)
 -- | A page's connection to the deck.
 newtype ConnId = ConnId Int deriving stock (Eq, Ord, Show)
 
--- | A client of the MPD front door (Home Assistant, mpc, the page's MPD
--- bridge, upmpdcli).
+-- | A client of the Conductor, the deck's MPD port (Home Assistant, mpc,
+-- the page's MPD bridge, upmpdcli).
 newtype ClientId = ClientId Int deriving stock (Eq, Ord, Show)
 
+-- | A piece of work handed to the MPD worker, named so its answer can be
+-- matched to it.
 newtype JobId = JobId Int deriving stock (Eq, Ord, Show)
 
+-- | A source: one stretch of contiguous sound from MPD's stream.
 newtype SrcId = SrcId Int deriving stock (Eq, Ord, Show)
 
 -- | Who asked for a change.
-data Origin = FromPage ConnId | FromClient ClientId
+data Origin
+  = -- | A page, on its side door.
+    FromPage ConnId
+  | -- | A client of the Conductor.
+    FromClient ClientId
   deriving stock (Eq, Show)
 
--- | How a front door client framed its commands, which decides the shape
--- of the answer it expects: a single command, or a command list (with
--- list_OK after each command when True).
-data Framing = Bare | Listed Bool
+-- | How a Conductor client framed its commands, which decides the shape
+-- of the answer it expects.
+data Framing
+  = -- | A single command.
+    Bare
+  | -- | A command list, with list_OK after each command when True.
+    Listed Bool
   deriving stock (Eq, Show)
 
 -- ---------------------------------------------------------------------
@@ -80,28 +88,44 @@ data Framing = Bare | Listed Bool
 -- ---------------------------------------------------------------------
 
 -- | Where the level goes when the deck does not carry the samples.
-data Sink = ToCard | ToMpd
+data Sink
+  = -- | The card's own control, through amixer.
+    ToCard
+  | -- | MPD's volume, on a card with no control.
+    ToMpd
   deriving stock (Eq, Show)
 
--- | The deck carries the samples: frames per second, bytes per frame of
--- MPD's stream, and frames of sound between the deck's write and the
--- room (the card's buffer).
+-- | The stream the deck carries.
 data StreamFormat = StreamFormat
-  { streamRate :: !Int
-  , streamFrameBytes :: !Int
-  , streamLatency :: !Int
+  { -- | Frames a second.
+    streamRate :: !Int
+  , -- | Bytes a frame of MPD's stream.
+    streamFrameBytes :: !Int
+  , -- | Frames of sound between the deck's write and the room: the
+    -- card's buffer.
+    streamLatency :: !Int
   }
   deriving stock (Eq, Show)
 
-data Mode = Streaming !StreamFormat | Leveling !Sink
+-- | What the deck does with the sound.
+data Mode
+  = -- | It carries the samples, from MPD's pipe to the card.
+    Streaming !StreamFormat
+  | -- | It only sets the level; MPD writes the card.
+    Leveling !Sink
   deriving stock (Eq, Show)
 
+-- | How the deck was started.
 data Config = Config
-  { cfgMode :: !Mode
-  , -- | The fades outside Kissaten mode (transitions.fadeOutMs, fadeInMs).
+  { -- | What it does with the sound.
+    cfgMode :: !Mode
+  , -- | The fade out outside Kissaten mode (transitions.fadeOutMs).
     cfgFadeOut :: !Int
-  , cfgFadeIn :: !Int
-  , -- | MPD's crossfade outside Kissaten mode, or Nothing to leave it.
+  , -- | The fade in outside Kissaten mode (transitions.fadeInMs).
+    cfgFadeIn :: !Int
+  , -- | The crossfade at a track's natural end outside Kissaten mode, in
+    -- seconds (seamless.crossfade), or Nothing to have none. Streaming,
+    -- the deck does it; leveling, it is MPD's own.
     cfgCrossfadeOff :: !(Maybe Int)
   }
   deriving stock (Eq, Show)
@@ -110,7 +134,7 @@ data Config = Config
 -- Constants
 -- ---------------------------------------------------------------------
 
--- | How often the leveling spring is stepped while it moves.
+-- | How often a moving level is stepped while leveling.
 tickMs :: Int
 tickMs = 10
 
@@ -126,8 +150,8 @@ holdPatience = 3000
 levelEvery :: Int
 levelEvery = 100
 
--- | How long the leveling spring must have been still before a level MPD
--- reports is taken as somebody else's rather than the echo of the
+-- | How long a leveling deck's level must have been still before a level
+-- MPD reports is taken as somebody else's rather than the echo of the
 -- deck's own writes.
 settleMs :: Int
 settleMs = 300
@@ -140,26 +164,24 @@ saveAfter = 1000
 pollEvery :: Int
 pollEvery = 2000
 
--- | The longest the published view of the room goes unrefreshed.
+-- | The longest the published view of the room, and the pages' voices,
+-- go unrefreshed.
 publishEvery :: Int
 publishEvery = 1000
 
--- | The longest a front door client waits for a cut to settle.
+-- | The longest a Conductor client waits for a cut to settle.
 waiterPatience :: Int
 waiterPatience = 15000
 
--- | Lookahead beyond the fade out.
+-- | Lookahead beyond the longest fade: time for MPD's report of a new
+-- song to reach the deck before the crossfade into it is due.
 marginMs :: Int
-marginMs = 200
+marginMs = 500
 
--- | The dampers: 95% of a move in about 1.35 s, or 2.8 s in Kissaten mode.
-damperPlain, damperKissaten :: Int
-damperPlain = 1354
-damperKissaten = 2800
-
--- | The longest wall-clock step the leveling spring takes.
-maxDtMs :: Int
-maxDtMs = 50
+-- | A crossfade at a track's end shorter than this is not worth making,
+-- and the tracks join without one.
+shortestCrossfadeMs :: Int
+shortestCrossfadeMs = 300
 
 -- | How close to its end a track must be for a stream that stops to be
 -- the end of the queue rather than an interruption.
@@ -170,106 +192,160 @@ naturalEndSlack = 0.5
 -- Talking to the engine
 -- ---------------------------------------------------------------------
 
+-- | What can happen to the engine.
 data Event
-  = PageOpened ConnId
-  | PageClosed ConnId
-  | Asked Origin Request
-  | Refused ConnId B.ByteString
-  | -- | A front door client sent commands that change what is audible.
+  = -- | A page connected.
+    PageOpened ConnId
+  | -- | A page went away.
+    PageClosed ConnId
+  | -- | Somebody asked for something.
+    Asked Origin Request
+  | -- | A page sent a line that was refused.
+    Refused ConnId B.ByteString
+  | -- | A Conductor client sent commands that change what is audible.
     ClientCut ClientId Framing [B.ByteString]
-  | ClientGone ClientId
+  | -- | A Conductor client went away.
+    ClientGone ClientId
   | -- | The deck's idle connection to MPD came up or went down.
     Link Bool
   | -- | MPD's status after it reported a change, with its current song.
     Report Status (Maybe B.ByteString)
-  | Finished JobId (Either B.ByteString CutResult)
-  | Polled JobId (Either B.ByteString Status)
-  | FeedOpened
-  | FeedEnded
+  | -- | A job the worker ran has finished.
+    Finished JobId (Either B.ByteString CutResult)
+  | -- | A poll of MPD's status has an answer.
+    Polled JobId (Either B.ByteString Status)
+  | -- | MPD opened its output: a stream is starting.
+    FeedOpened
+  | -- | MPD closed its output.
+    FeedEnded
   | -- | The pipe was emptied after a cut.
     Drained
-  | OutputClosed
+  | -- | The card has been let go.
+    OutputClosed
   deriving stock (Eq, Show)
 
+-- | A cut for the MPD worker to run.
 data CutJob = CutJob
-  { cjLines :: [B.ByteString]
-  , cjFraming :: Framing
-  , -- | After the lines, if MPD is then paused, put it here.
+  { -- | The commands.
+    cjLines :: [B.ByteString]
+  , -- | How the asker framed them.
+    cjFraming :: Framing
+  , -- | After the lines, if MPD is then paused, put it here: song id and
+    -- seconds.
     cjResume :: Maybe (Int, Double)
   }
   deriving stock (Eq, Show)
 
+-- | What the MPD worker made of a cut.
 data CutResult = CutResult
-  { crReply :: B.ByteString
-  , crError :: Maybe B.ByteString
-  , crStatus :: Maybe Status
+  { -- | MPD's answer, as the asker is to get it.
+    crReply :: B.ByteString
+  , -- | Why it failed, if it did.
+    crError :: Maybe B.ByteString
+  , -- | MPD's status afterwards.
+    crStatus :: Maybe Status
   }
   deriving stock (Eq, Show)
 
+-- | Work for the MPD worker.
 data Work
-  = DoCut CutJob
-  | DoPoll
-  | DoCrossfade Int
+  = -- | Run a cut.
+    DoCut CutJob
+  | -- | Read MPD's status.
+    DoPoll
+  | -- | Set MPD's crossfade, in seconds.
+    DoCrossfade Int
   | -- | Leveling without a control of the card's own: MPD's volume.
     DoVolume Int
   deriving stock (Eq, Show)
 
--- | How much of MPD's stream the reader may take: a number of bytes
--- more, or (while a cut is with MPD and what arrives is discarded) as
--- much as real time brings and no more, so MPD's output keeps moving
--- without racing ahead into sound that would only be thrown away.
-data Grant = Bytes Int | Paced
+-- | How much of MPD's stream the reader may take.
+data Grant
+  = -- | This many bytes more.
+    Bytes Int
+  | -- | While a cut is with MPD and what arrives is discarded: as much as
+    -- real time brings and no more, so MPD's output keeps moving without
+    -- racing ahead into sound that would only be thrown away.
+    Paced
   deriving stock (Eq, Show)
 
+-- | What the engine asks to be done.
 data Effect
-  = Send ConnId B.ByteString
-  | Broadcast B.ByteString
-  | Answer ClientId B.ByteString
-  | Run JobId Work
-  | Save Settings Int
-  | SetGrant Grant
-  | Drain
-  | Forget SrcId
-  | OpenOutput
-  | CloseOutput
-  | -- | Leveling: the card's level in dB, or 'muteDb'.
+  = -- | A line to one page.
+    Send ConnId B.ByteString
+  | -- | A line to every page.
+    Broadcast B.ByteString
+  | -- | The answer to a Conductor client's cut.
+    Answer ClientId B.ByteString
+  | -- | Work for the MPD worker.
+    Run JobId Work
+  | -- | Keep the settings and the level.
+    Save Settings Int
+  | -- | How much of MPD's stream the reader may take.
+    SetGrant Grant
+  | -- | Empty the pipe of what is in it.
+    Drain
+  | -- | A source is gone: drop its sound.
+    Forget SrcId
+  | -- | Split a source: the first so many frames of its unplayed sound
+    -- stay with it, and the rest becomes the second source's.
+    Split SrcId SrcId Int
+  | -- | Start writing the card.
+    OpenOutput
+  | -- | Stop writing the card and let it go.
+    CloseOutput
+  | -- | Leveling: the card's level in dB, or silence
+    -- ('Nixtune.Deck.Level.muteDb').
     SetCard Double
-  | Publish Audible
-  | Journal B.ByteString
+  | -- | What the Conductor is to tell its clients about the room.
+    Publish Audible
+  | -- | A line for the journal.
+    Journal B.ByteString
   deriving stock (Eq, Show)
 
--- | The song the room is hearing, as the front door reports it.
+-- | The song the room is hearing, as the Conductor reports it.
 data HeardSong = HeardSong
-  { hsId :: !Int
-  , hsPos :: !(Maybe Int)
-  , hsElapsed :: !Double
-  , hsDuration :: !(Maybe Double)
-  , hsSong :: !(Maybe B.ByteString)
+  { -- | MPD's id for the song.
+    hsId :: !Int
+  , -- | Its place in the queue, when MPD said.
+    hsPos :: !(Maybe Int)
+  , -- | Seconds into it.
+    hsElapsed :: !Double
+  , -- | Its length, when it has one.
+    hsDuration :: !(Maybe Double)
+  , -- | MPD's currentsong block for it, when the deck has it.
+    hsSong :: !(Maybe B.ByteString)
   }
   deriving stock (Eq, Show)
 
--- | What the front door needs to answer for the room: MPD's own last
--- status, the song the room hears (streaming only) with its elapsed
--- time at 'auAt', the level asked for, and counters that move when the
--- heard song or the level changes, for clients waiting in idle.
+-- | What the Conductor needs to answer for the room.
 data Audible = Audible
-  { auStatus :: !(Maybe Status)
-  , auHeard :: !(Maybe HeardSong)
-  , auAt :: !Int
-  , auTarget :: !Int
-  , auStreaming :: !Bool
-  , auPlayerVer :: !Int
-  , auMixerVer :: !Int
+  { -- | MPD's own last status.
+    auStatus :: !(Maybe Status)
+  , -- | The song the room hears, while the deck streams.
+    auHeard :: !(Maybe HeardSong)
+  , -- | The wall-clock time the heard song's elapsed time is for.
+    auAt :: !Int
+  , -- | The level asked for.
+    auTarget :: !Int
+  , -- | Whether the deck carries the sound.
+    auStreaming :: !Bool
+  , -- | Moves when the heard song changes, for clients waiting in idle.
+    auPlayerVer :: !Int
+  , -- | Moves when the level changes, for clients waiting in idle.
+    auMixerVer :: !Int
   }
   deriving stock (Eq, Show)
 
--- | One source's part of a block: how many frames to take from its
--- buffer and the amplitude at the start and end of the block, the level
--- included.
+-- | One source's part of a block.
 data PlanEntry = PlanEntry
-  { peSource :: !SrcId
-  , peFrames :: !Int
-  , peFrom :: !Double
-  , peTo :: !Double
+  { -- | The source.
+    peSource :: !SrcId
+  , -- | How many frames to take from its buffer.
+    peFrames :: !Int
+  , -- | The amplitude at the start of the block, the level included.
+    peFrom :: !Double
+  , -- | The amplitude at the end of the block.
+    peTo :: !Double
   }
   deriving stock (Eq, Show)

@@ -30,15 +30,18 @@
 # nixtune-deck (volume.nix), as 32-bit float at the seamless rate, and the
 # deck writes the card. That is what lets a skip, a pause, a seek or a new
 # queue crossfade instead of cutting: the deck holds the next stretch of
-# the track and fades it out under the new sound. The output keeps the
-# card's name, which is the name the multiroom coordinator turns it on and
-# off by. MPD has no mixer on it: the level is the deck's.
+# the track and fades it out under the new sound. It crossfades a track's
+# natural end into the next as well, in equal power, so MPD's own
+# crossfade is held at 0 and the host's crossfade setting is the deck's.
+# The output keeps the card's name, which is the name the multiroom
+# coordinator turns it on and off by. MPD has no mixer on it: the level is
+# the deck's.
 #
 # With seamless off, MPD writes the card directly, bit-perfect, and the
 # deck owns only the level.
 #
 # With the deck running, MPD listens on mpd.backendPort on loopback and the
-# deck stands on mpd.port in front of it.
+# deck's Conductor stands on mpd.port in front of it.
 {
   config,
   lib,
@@ -76,10 +79,12 @@ let
   # Where MPD itself listens: behind the deck when the deck runs.
   mpdPort = if deck.active then cfg.mpd.backendPort else cfg.mpd.port;
 
-  # The modes this host sets at every MPD start, as mpc arguments.
+  # The modes this host sets at every MPD start, as mpc arguments. The
+  # crossfade only where MPD does it: while the deck streams, the deck
+  # crossfades and holds MPD's at 0 itself.
   defaults =
     lib.optional (cfg.mpd.consume != null) "consume ${if cfg.mpd.consume then "on" else "off"}"
-    ++ lib.optional (sm.enable && sm.crossfade != null) "crossfade ${toString sm.crossfade}";
+    ++ lib.optional (sm.enable && sm.crossfade != null && !deck.streaming) "crossfade ${toString sm.crossfade}";
 
   # With a control on the card, the card sets the level. Without one, MPD
   # scales the samples, which is the only volume HDMI has.
@@ -185,7 +190,8 @@ in
 
       # The playback modes MPD remembers are set back to the host's
       # defaults at every start, for the ones the host states an opinion
-      # about: consume, and the crossfade length. MPD has no config
+      # about: consume, and the crossfade length where MPD does the
+      # crossfading. MPD has no config
       # setting for either: they live in its state file, so the only way
       # to express a default is to set it once MPD is listening. Set on
       # MPD's own port, which needs no deck in front of it.

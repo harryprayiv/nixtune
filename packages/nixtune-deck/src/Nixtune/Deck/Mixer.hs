@@ -21,6 +21,7 @@ module Nixtune.Deck.Mixer
   , newBuffers
   , addChunk
   , dropSource
+  , splitSource
   , takeFrames
   , mixFrames
   , Card (..)
@@ -40,6 +41,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Internal qualified as BI
 import Data.ByteString.Unsafe qualified as BU
 import Data.Int (Int16, Int32)
+import Data.Foldable (toList)
 import Data.IORef
 import Data.Map.Strict qualified as M
 import Data.Sequence (Seq, ViewL (..), viewl, (|>))
@@ -58,9 +60,14 @@ import System.Posix.Internals (c_fcntl_write)
 import System.Process
 
 -- | What the card is written as.
-data Sample = S32 | S16
+data Sample
+  = -- | 32-bit integers.
+    S32
+  | -- | 16-bit integers, dithered.
+    S16
   deriving stock (Eq, Show)
 
+-- | Bytes a sample of the card's format takes.
 sampleBytes :: Sample -> Int
 sampleBytes S32 = 4
 sampleBytes S16 = 2
@@ -73,32 +80,51 @@ sampleBytes S16 = 2
 -- first may have been partly played already.
 newtype Buffers = Buffers (IORef (M.Map SrcId (Seq BS.ByteString)))
 
+-- | No source has any sound yet.
 newBuffers :: IO Buffers
 newBuffers = Buffers <$> newIORef M.empty
 
+-- | Sound has arrived for a source.
 addChunk :: Buffers -> SrcId -> BS.ByteString -> IO ()
 addChunk (Buffers r) sid bs = modifyIORef' r (M.alter (Just . maybe (Seq.singleton bs) (|> bs)) sid)
 
+-- | A source is gone; its sound is dropped.
 dropSource :: Buffers -> SrcId -> IO ()
 dropSource (Buffers r) sid = modifyIORef' r (M.delete sid)
+
+-- | Split a source's sound not yet played: its first n bytes stay with
+-- it, and the rest become another source's. A track's natural end is
+-- crossfaded this way: the next song's sound, already in the first
+-- source's buffer, starts a source of its own.
+splitSource :: Buffers -> SrcId -> SrcId -> Int -> IO ()
+splitSource (Buffers r) from to n = modifyIORef' r $ \m -> case M.lookup from m of
+  Nothing -> m
+  Just q ->
+    let (front, back) = cutAt n q
+     in M.insert to back (M.insert from front m)
 
 -- | Take up to n bytes from a source, as slices of its chunks.
 takeFrames :: Buffers -> SrcId -> Int -> IO [BS.ByteString]
 takeFrames (Buffers r) sid n = do
   m <- readIORef r
-  let go want q acc
-        | want <= 0 = (reverse acc, q)
-        | otherwise = case viewl q of
-            EmptyL -> (reverse acc, q)
-            c :< rest
-              | BS.length c <= want -> go (want - BS.length c) rest (c : acc)
-              | otherwise -> (reverse (BS.take want c : acc), BS.drop want c Seq.<| rest)
   case M.lookup sid m of
     Nothing -> pure []
     Just q -> do
-      let (got, left) = go n q []
+      let (got, left) = cutAt n q
       writeIORef r (M.insert sid left m)
-      pure got
+      pure (toList got)
+
+-- | The first n bytes of a run of chunks, and the rest.
+cutAt :: Int -> Seq BS.ByteString -> (Seq BS.ByteString, Seq BS.ByteString)
+cutAt n0 q0 = go n0 q0 Seq.empty
+  where
+    go want q acc
+      | want <= 0 = (acc, q)
+      | otherwise = case viewl q of
+          EmptyL -> (acc, q)
+          c :< rest
+            | BS.length c <= want -> go (want - BS.length c) rest (acc |> c)
+            | otherwise -> (acc |> BS.take want c, BS.drop want c Seq.<| rest)
 
 -- ---------------------------------------------------------------------
 -- Mixing
@@ -170,19 +196,26 @@ dither seed = do
 -- The card
 -- ---------------------------------------------------------------------
 
--- | How to reach the card: aplay, the ALSA device, the sample format,
--- the rate, the channels, and the card's buffer in microseconds.
+-- | How to reach the card.
 data Card = Card
-  { cardAplay :: FilePath
-  , cardDevice :: String
-  , cardSample :: Sample
-  , cardRate :: Int
-  , cardChannels :: Int
-  , cardBufferUs :: Int
+  { -- | aplay.
+    cardAplay :: FilePath
+  , -- | The ALSA device.
+    cardDevice :: String
+  , -- | The sample format the card is written in.
+    cardSample :: Sample
+  , -- | Frames a second.
+    cardRate :: Int
+  , -- | Channels.
+    cardChannels :: Int
+  , -- | The card's buffer, in microseconds.
+    cardBufferUs :: Int
   }
 
+-- | The card, and the aplay writing it while there is sound.
 data CardOut = CardOut Card (IORef (Maybe (Handle, ProcessHandle)))
 
+-- | The card, not yet open.
 newCardOut :: Card -> IO CardOut
 newCardOut card = CardOut card <$> newIORef Nothing
 
@@ -217,6 +250,7 @@ cardOpen (CardOut Card {..} ref) = do
     Right hp -> writeIORef ref (Just hp) >> pure True
     Left (_ :: SomeException) -> pure False
 
+-- | Whether aplay is running.
 cardIsOpen :: CardOut -> IO Bool
 cardIsOpen (CardOut _ ref) = maybe False (const True) <$> readIORef ref
 

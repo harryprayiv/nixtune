@@ -10,9 +10,9 @@
 # with the cabal file.
 #
 # The test suite runs in the build, so a package that builds has passed
-# it: the engine in a pretend room over a thousand random sessions, and
-# the front door against a pretend MPD over loopback sockets, which the
-# build sandbox allows.
+# it: the curves, the fades and the level's glides; the engine in a
+# pretend room over a thousand random sessions; and the Conductor against
+# a pretend MPD over loopback sockets, which the build sandbox allows.
 {
   lib,
   haskellPackages,
@@ -22,7 +22,7 @@ let
 in
 hp.mkDerivation {
   pname = "nixtune-deck";
-  version = "0.2.0.0";
+  version = "0.3.0.0";
   src = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [

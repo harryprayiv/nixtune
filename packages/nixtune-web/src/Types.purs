@@ -67,9 +67,50 @@ type Hold = { dir :: Int, press :: Int, seeking :: Boolean, steps :: Int }
 -- |   target    where the level is going, on MPD's 0 to 100
 -- |   sounding  where it is now
 -- |   cutting   whether a skip, a pause, a seek or a new queue is under
--- |             way, from the start of its fade down to the end of its
--- |             fade back up
+-- |             way, or a track is still fading out
 type DeckLevel = { target :: Int, sounding :: Int, cutting :: Boolean }
+
+-- | Which way a sound the room hears is going.
+data VoiceState = Coming | Going | Steady
+
+derive instance eqVoiceState :: Eq VoiceState
+
+-- | One sound the room hears, as nixtune-deck last reported it (its
+-- | voices line), and moved on by the page's one-second tick since:
+-- |
+-- |   id        MPD's song id
+-- |   elapsed   seconds into the song, as the room hears it
+-- |   duration  the song's length in seconds, 0 for a stream
+-- |   state     fading in, fading out, or steady
+-- |   fade      the fade's length in seconds, 0 when steady
+-- |   left      seconds of the fade left, as the room will hear it
+-- |
+-- | Two of them at once are a crossfade: the queue draws a playhead in
+-- | each song, and the player's display turns from one to the other in
+-- | the time the crossfade takes.
+type Voice =
+  { id :: Int
+  , elapsed :: Number
+  , duration :: Number
+  , state :: VoiceState
+  , fade :: Number
+  , left :: Number
+  }
+
+-- | The player changing from one track to the next, in time with the
+-- | crossfade: what the display and the record said before (the title,
+-- | the artist and album, the cover, and how far round the blur had
+-- | swept, 0 to 1), how long the change takes, and a number naming it, so
+-- | the timer that ends it can tell whether a later change has replaced
+-- | it.
+type Morph =
+  { title :: String
+  , line :: String
+  , art :: Maybe String
+  , sweep :: Number
+  , ms :: Int
+  , key :: Int
+  }
 
 -- | A divider in the library: between two columns that sit side by
 -- | side, or under the columns, above the track list.
@@ -94,23 +135,11 @@ type ColDrag =
   , subs :: Array H.SubscriptionId
   }
 
--- | Kissaten mode's settings: how long a fade takes, in milliseconds;
--- | the order of its curve, 1 (linear) to 5 (quintic); and the curve's
--- | pivot, 0 to 100, the point along the fade where easing in turns
--- | into easing out. The deck holds them, the same for every page; the
--- | page shows what the deck last said, and what a drag is making of it
--- | while the drag lasts.
-type Kiss = { fade :: Int, order :: Int, pivot :: Int }
-
--- | The fade's curve being tuned by a drag in its window: where the
--- | pointer went down, and the knob's stop and the pivot at that moment.
-type CurveDrag =
-  { x :: Number
-  , y :: Number
-  , stop :: Int
-  , pivot :: Int
-  , subs :: Array H.SubscriptionId
-  }
+-- | Kissaten mode's settings: how long a crossfade takes, in
+-- | milliseconds, and how the level moves when it is changed, by the
+-- | glide's name (Glides). The deck holds them, the same for every page;
+-- | the page shows what the deck last said.
+type Kiss = { fade :: Int, glide :: String }
 
 type Resize =
   { divider :: Divider
@@ -412,9 +441,13 @@ type State =
   -- the press that ends a drag is still to be ignored as a toggle.
   , colDrag :: Maybe ColDrag
   , colMoved :: Boolean
-  -- Kissaten mode's fade time and shape, as the deck last said.
+  -- Kissaten mode's crossfade and glide, as the deck last said.
   , kiss :: Kiss
-  , curveDrag :: Maybe CurveDrag
+  -- What the room hears, as the deck last said (Voice), and the change
+  -- of track the player is showing, if one is under way.
+  , voices :: Array Voice
+  , morph :: Maybe Morph
+  , morphTick :: Int
   -- The Rooms view: one socket per declared room while it is open, a
   -- "bring it here" waiting for this room to join before the other one
   -- is silenced, and a Silence waiting for its second press.
@@ -490,7 +523,9 @@ initial =
   , colDrag: Nothing
   , colMoved: false
   , kiss: kissDefault
-  , curveDrag: Nothing
+  , voices: []
+  , morph: Nothing
+  , morphTick: 0
   , rooms: []
   , roomBring: Nothing
   , roomArmed: Nothing
@@ -602,13 +637,12 @@ data Action
   -- A transport command: one that changes what is audible, and so goes
   -- to the deck as a cut. Command is for the ones that do not.
   | Transport String
-  -- Kissaten mode's fade knob (the stop it is on), the key that steps
-  -- the curve, and a drag in the curve's window: grabbed, moved, let go.
+  -- Kissaten mode's crossfade knob (the stop it is on), and the key that
+  -- steps to the next glide.
   | SetKissFade String
-  | CycleKissOrder
-  | GrabCurve Event
-  | DragCurve Event
-  | DropCurve
+  | CycleGlide
+  -- The change of track the player is showing is over, by its key.
+  | MorphDone Int
   | GrabCol Axis Event
   | DragCol Event
   | DropCol
@@ -725,7 +759,7 @@ unmuteFloor :: Int
 unmuteFloor = 20
 
 -- | A press or a drag names a level, and the deck moves there by itself,
--- | in the card's decibel steps and with the motion of a weight
+-- | promptly, or along the glide chosen in Kissaten mode
 -- | (packages/nixtune-deck). The page only says where to go, so it passes
 -- | a drag on at most this often, in milliseconds. The last level named
 -- | is always sent.
@@ -735,25 +769,19 @@ volumeSendMs = 60.0
 -- | What the bar shows of Kissaten mode before the deck has said
 -- | anything: the deck's own defaults.
 kissDefault :: Kiss
-kissDefault = { fade: 2500, order: 3, pivot: 50 }
+kissDefault = { fade: 2500, glide: "sneak" }
 
--- | The fade knob's stops, in milliseconds. The knob clicks from one to
+-- | How long the player's change of track takes when the deck has not
+-- | said how long the crossfade is (no deck, or MPD's own cut).
+morphDefaultMs :: Int
+morphDefaultMs = 700
+
+-- | The crossfade knob's stops, in milliseconds. The knob clicks from one to
 -- | the next and rests nowhere between. They are closer together at
 -- | the short end, where a quarter of a second is heard, and further
 -- | apart at the long end, where it is not.
 kissFades :: Array Int
 kissFades = [ 500, 750, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000, 10000, 12000 ]
-
--- | The curves the key in the middle of the knob steps through, by
--- | order, with the name printed over the curve. They are the orders
--- | of Arduino-Easing.
-kissOrders :: Array String
-kissOrders = [ "linear", "quad", "cubic", "quart", "quint" ]
-
--- | A drag in the curve's window: this many pixels sideways moves the
--- | fade knob one stop, and one pixel up or down moves the pivot by one.
-curveStopPx :: Number
-curveStopPx = 16.0
 
 -- | The stop of the fade knob a time is on: the last stop not above it.
 kissStop :: Int -> Int
@@ -775,12 +803,11 @@ shownVolume st = case st.volDraft, st.deckLevel of
   Nothing, Just l -> Just l.target
   Nothing, Nothing -> st.status.volume
 
--- | The level that is sounding now: the deck's report of where the card
+-- | The level that is sounding now: the deck's report of where the level
 -- | is, or MPD's on a host with no deck. The bar lights its wedge and
 -- | counts its figures from this while the cap sits where it was put, so
--- | the level is seen trailing the hand and catching up. During a cut the
--- | card goes quiet and comes back, and the bar shows the level it is
--- | coming back to rather than diving and climbing with every skip.
+-- | the level is seen trailing the hand and catching up. During a change
+-- | of track the bar shows the level the deck is holding to.
 soundingVolume :: State -> Maybe Int
 soundingVolume st = case st.deckLevel of
   Just l -> Just (if l.cutting then l.target else l.sounding)

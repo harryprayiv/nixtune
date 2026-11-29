@@ -33,8 +33,10 @@ pageLineMost = 65536
 
 data Out = Out (TBQueue B.ByteString) (TVar Bool)
 
+-- | Every page connected.
 newtype Pages = Pages (TVar (M.Map ConnId Out))
 
+-- | Listen on an address for pages, posting what they say as events.
 servePages :: Addr -> (Event -> IO ()) -> IO Pages
 servePages (Addr host port) post = do
   pages <- newTVarIO M.empty
@@ -104,6 +106,7 @@ sendTo (Pages pages) cid l = atomically $ do
     Nothing -> pure ()
     Just o -> offer o l
 
+-- | Queue a line for every page.
 broadcast :: Pages -> B.ByteString -> IO ()
 broadcast (Pages pages) l = atomically $ do
   m <- readTVar pages

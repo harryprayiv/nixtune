@@ -1,15 +1,16 @@
 cabal-version:      3.0
 name:               nixtune-deck
-version:            0.2.0.0
+version:            0.3.0.0
 synopsis:           The nixtune deck: one authority over what the room hears
 description:
   One process per player. It owns the audio path between MPD and the
   card, the level, and every change of what is audible. MPD streams its
   output to the deck through a pipe; the deck keeps the next few seconds
   of it, so a skip, a pause or a new queue crossfades from the sound that
-  was playing into the sound that replaces it. The deck also stands in
-  front of MPD on the MPD port, so every client gets the same fades and
-  sees the position the room is actually hearing. Specified in
+  was playing into the sound that replaces it, and a track's end
+  crossfades into the next in equal power. The deck's Conductor stands
+  in front of MPD on the MPD port, so every client gets the same fades
+  and level glides and sees the position the room is actually hearing. Specified in
   .inference/nixtune-deck.allium.
 license:            AGPL-3.0-or-later
 author:             Harry Pray IV
@@ -32,9 +33,12 @@ library
   ghc-options:      -O2
   exposed-modules:
     Nixtune.Deck.Card
-    Nixtune.Deck.Engine
-    Nixtune.Deck.Feed
     Nixtune.Deck.Conductor
+    Nixtune.Deck.Curves
+    Nixtune.Deck.Engine
+    Nixtune.Deck.Fades
+    Nixtune.Deck.Feed
+    Nixtune.Deck.Level
     Nixtune.Deck.Lines
     Nixtune.Deck.Mixer
     Nixtune.Deck.MpdLink
@@ -42,7 +46,6 @@ library
     Nixtune.Deck.Pages
     Nixtune.Deck.Requests
     Nixtune.Deck.Run
-    Nixtune.Deck.Shape
     Nixtune.Deck.Store
     Nixtune.Deck.Translate
     Nixtune.Deck.Vocabulary
@@ -73,11 +76,13 @@ test-suite deck-tests
   default-language: GHC2021
   main-is:          DeckTests.hs
   other-modules:
-    EngineSpec
     ConductorSpec
+    CurvesSpec
+    EngineSpec
+    FadesSpec
+    LevelSpec
     MixerSpec
     RequestsSpec
-    ShapeSpec
     TranslateSpec
     World
   ghc-options:      -threaded -rtsopts

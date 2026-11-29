@@ -339,12 +339,27 @@ button:disabled { opacity: .45; cursor: default; }
    real record stays where the lamp is while the grooves go round under
    it, so the sheen is fixed. One turn takes 1.8 seconds, which is
    33 1/3 a minute. The right margin is the room the record slides
-   into, so the title beside it never moves. */
+   into, so the title beside it never moves.
+   The half of the record out of the sleeve blurs as the track plays:
+   the haze is swept from the top round to the bottom, as far round as
+   the track has got, and blurs what turns under it. When the track
+   changes, the old cover, label and haze fade out over the new ones in
+   the time the crossfade takes (the page sets each one's duration). */
 .jacket { position: relative; flex: none; width: 3.2rem; height: 3.2rem; margin-right: 1.75rem; }
 .jacket .disc { position: absolute; left: 0; top: 4%; width: 92%; height: 92%; border-radius: 50%; background: repeating-radial-gradient(circle at 50% 50%, #050505 0 1px, #1a1c1e 1px 2.2px); box-shadow: 0 1px 6px rgba(0, 0, 0, .7), inset 0 0 0 1px #000; transform: translateX(24%); transition: transform 800ms var(--ease); }
 .jacket.turning .disc { transform: translateX(58%); }
 .jacket .disc::after { content: ""; position: absolute; inset: 0; border-radius: 50%; pointer-events: none; background: conic-gradient(from 25deg, transparent 0 35deg, rgba(255, 255, 255, .16) 52deg, transparent 72deg 205deg, rgba(255, 255, 255, .10) 228deg, transparent 250deg); }
-.jacket .label { position: absolute; left: 29%; top: 29%; width: 42%; height: 42%; border-radius: 50%; object-fit: cover; background: var(--key); box-shadow: 0 0 0 1px rgba(0, 0, 0, .7); animation: turn 1.8s linear infinite; animation-play-state: paused; }
+.jacket .label { position: absolute; left: 29%; top: 29%; width: 42%; height: 42%; border-radius: 50%; overflow: hidden; background: var(--key); box-shadow: 0 0 0 1px rgba(0, 0, 0, .7); animation: turn 1.8s linear infinite; animation-play-state: paused; }
+.jacket .label img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.jacket .sleeve-box { position: absolute; inset: 0; }
+.jacket .going { animation: fadeaway 700ms linear forwards; }
+@keyframes fadeaway { from { opacity: 1; } to { opacity: 0; } }
+@property --sweep { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
+.jacket .haze { --haze: 1.6px; position: absolute; inset: 0; border-radius: 50%; pointer-events: none; -webkit-backdrop-filter: blur(var(--haze)) saturate(.8); backdrop-filter: blur(var(--haze)) saturate(.8); -webkit-mask: conic-gradient(from 0deg at 50% 50%, #000 var(--sweep), transparent var(--sweep)); mask: conic-gradient(from 0deg at 50% 50%, #000 var(--sweep), transparent var(--sweep)); transition: --sweep 1s linear; }
+.jacket .haze.fresh { transition: none; }
+.jacket .haze.going { transition: none; animation: fadeaway 700ms linear forwards; }
+.jacket.big .haze { --haze: 4px; }
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) { .jacket .haze { background: rgb(var(--tui-warm-ch, 255 200 120) / .22); } }
 .jacket .label.blank { background: var(--orange); }
 .jacket.turning .label { animation-play-state: running; }
 .jacket .spindle { position: absolute; left: 50%; top: 50%; width: .22rem; height: .22rem; transform: translate(-50%, -50%); border-radius: 50%; background: #000; box-shadow: 0 0 0 1px rgba(255, 255, 255, .35); }
@@ -352,10 +367,34 @@ button:disabled { opacity: .45; cursor: default; }
 /* A record with no cover: a plain dark sleeve. */
 .jacket .sleeve.blank { display: flex; align-items: center; justify-content: center; color: var(--muted); background: var(--raised); }
 @keyframes turn { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .jacket .label { animation: none; } .jacket .disc { transition: none; } }
-.pb-text { flex: 1; min-width: 0; }
-.pb-title { font: 600 1rem/1.35 var(--mono); letter-spacing: .01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.pb-line { color: var(--muted); font-size: .85rem; min-height: 1.3em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (prefers-reduced-motion: reduce) { .jacket .label { animation: none; } .jacket .disc { transition: none; } .led .reel { animation-timing-function: steps(1, end); } }
+.pb-text { flex: 1; min-width: 0; position: relative; }
+.pb-title { --lh: 1.35em; font: 600 1rem/1.35 var(--mono); letter-spacing: .01em; white-space: nowrap; overflow: hidden; }
+.pb-line { --lh: 1.3em; color: var(--muted); font-size: .85rem; line-height: 1.3; min-height: 1.3em; white-space: nowrap; overflow: hidden; }
+/* THE LED DISPLAY (Led.purs). Each character sits in a cell of its own,
+   one wide, or two for Chinese, Japanese, Korean and emoji. Text too
+   long for the glass fades out at its end. A cell that changes with the
+   track holds a short run of characters on a reel and steps through it,
+   from its delay, in its time, landing on the new character; the page
+   sets --n (steps), --d (delay) and --t (time) on each reel. A script
+   that cannot be cut into cells is one line, wiped from the old text to
+   the new in its reading direction. */
+.pb-title, .pb-line, .deck-title, .deck-line { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 1.5em), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 1.5em), transparent); }
+.led { display: inline-block; white-space: pre; }
+.led .c { display: inline-block; width: 1ch; height: var(--lh, 1.35em); line-height: var(--lh, 1.35em); text-align: center; overflow: hidden; vertical-align: top; }
+.led .c.w { width: 2ch; }
+.led .reel { display: flex; flex-direction: column; animation: flap var(--t) steps(var(--n), end) var(--d) both; }
+.led .reel > span { display: block; flex: none; height: var(--lh, 1.35em); line-height: var(--lh, 1.35em); white-space: pre; }
+@keyframes flap { to { transform: translateY(calc(var(--n) * -1 * var(--lh, 1.35em))); } }
+.led.plain { display: block; white-space: nowrap; overflow: hidden; unicode-bidi: plaintext; }
+@property --wipe { syntax: "<percentage>"; inherits: false; initial-value: 0%; }
+.led.wipe { position: relative; }
+.led.wipe .going, .led.wipe .coming { display: block; white-space: nowrap; overflow: hidden; animation: wipe var(--t) linear both; }
+.led.wipe .coming { position: absolute; inset: 0; -webkit-mask-image: linear-gradient(to right, #000 calc(var(--wipe) - 10%), transparent var(--wipe)); mask-image: linear-gradient(to right, #000 calc(var(--wipe) - 10%), transparent var(--wipe)); }
+.led.wipe .going { -webkit-mask-image: linear-gradient(to right, transparent calc(var(--wipe) - 10%), #000 var(--wipe)); mask-image: linear-gradient(to right, transparent calc(var(--wipe) - 10%), #000 var(--wipe)); }
+.led.wipe.rtl .coming { -webkit-mask-image: linear-gradient(to left, #000 calc(var(--wipe) - 10%), transparent var(--wipe)); mask-image: linear-gradient(to left, #000 calc(var(--wipe) - 10%), transparent var(--wipe)); }
+.led.wipe.rtl .going { -webkit-mask-image: linear-gradient(to left, transparent calc(var(--wipe) - 10%), #000 var(--wipe)); mask-image: linear-gradient(to left, transparent calc(var(--wipe) - 10%), #000 var(--wipe)); }
+@keyframes wipe { from { --wipe: 0%; } to { --wipe: 110%; } }
 .pb-now .fmts { flex: none; margin: 0; flex-wrap: nowrap; }
 /* On the narrowest screens the file's badge stays and the decoder's
    figures give way to the title. */
@@ -934,8 +973,8 @@ input::placeholder { color: var(--tui-ink-3); }
 
 /* THE LEVEL AND THE POSITION. The level is a wedge cut into the plate.
    The cap is where the hand put it; the wedge is lit as far as the
-   level has actually got, and the player moves the level like a
-   weight, so the light is seen trailing the cap and catching up
+   level has actually got, and the player moves the level there along
+   its glide, so the light is seen trailing the cap and catching up
    (--pct glides between the levels the player reports). The position
    is a thin slot lit up to a round cap. */
 .pb-level .slot { transition: --pct 260ms linear; }
@@ -956,6 +995,9 @@ input::placeholder { color: var(--tui-ink-3); }
 .jacket.turning::before { opacity: 1; }
 .pb-text, .pb-level .typed { background: var(--tui-vfd-bg); border: 0; border-radius: 4px; box-shadow: var(--tui-inset); }
 .pb-text { padding: .3rem .7rem; }
+/* The glass's dot screen: the matrix the characters are lit on, for
+   any script, drawn over the text and the glass alike. */
+.pb-text::after { content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; background: radial-gradient(circle at 50% 50%, transparent 0 42%, rgb(0 0 0 / .30) 58%) 0 0 / 3px 3px; }
 .pb-title { font: 500 1rem/1.35 var(--mono); letter-spacing: .01em; }
 .pb-title, .playerbar .clock, .pb-level .typed { color: var(--tui-vfd); text-shadow: 0 0 9px rgb(var(--tui-warm-ch) / .55); }
 .pb-text, .playerbar .clock, .pb-level .typed { background: radial-gradient(120% 90% at 50% 120%, rgb(var(--tui-warm-ch) / .16), transparent 70%) var(--tui-vfd-bg); }
@@ -1085,8 +1127,8 @@ button.primary { background: var(--tui-cap); color: var(--tui-cap-ink); }
    switches while the mode is on. Neither is lettered. The knob's cap
    carries the crossing-lines glyph and does not turn; only its line
    turns, from stop to stop, and the stops are marked round it. The
-   seconds are in the glass beside it. The shape key is a window with
-   the curve drawn in it. */
+   seconds are in the glass beside it. The glide's window has the
+   glide drawn in it. */
 .pb-kiss { display: none; flex: none; align-items: center; gap: .55rem; }
 .knob { position: relative; flex: none; display: block; width: 2.9rem; height: 2.9rem; cursor: ew-resize; }
 .knob::before { content: ""; position: absolute; inset: -5px; border-radius: 50%; background: repeating-conic-gradient(from -136deg, var(--tui-ink-2) 0 2deg, transparent 2deg 22.5deg); -webkit-mask: conic-gradient(from -137deg, #000 0 274deg, transparent 274deg), radial-gradient(closest-side, transparent 86%, #000 87%); -webkit-mask-composite: source-in; mask: conic-gradient(from -137deg, #000 0 274deg, transparent 274deg), radial-gradient(closest-side, transparent 86%, #000 87%); mask-composite: intersect; }
@@ -1101,21 +1143,18 @@ button.primary { background: var(--tui-cap); color: var(--tui-cap-ink); }
 .knob .hub { position: absolute; z-index: 2; left: 50%; top: 50%; width: 1.55rem; height: 1.55rem; margin: -.775rem 0 0 -.775rem; padding: 0; border-radius: 50%; display: flex; align-items: center; justify-content: center; color: var(--tui-lit); background: radial-gradient(circle at 40% 30%, rgb(255 255 255 / .12), transparent 60%) var(--tui-rubber); box-shadow: inset 0 1px 0 var(--tui-hl), 0 0 0 1px rgb(var(--tui-sh) / .6), 0 2px 3px rgb(var(--tui-sh) / .6); }
 .knob .hub .i { width: .95rem; height: .95rem; filter: drop-shadow(0 0 3px rgb(var(--tui-warm-ch) / .8)); }
 .knob .hub:active:not(:disabled) { transform: scale(.94); box-shadow: var(--tui-pressed); }
-/* The curve's window. The name of the curve is printed small along
-   its top; a faint upright line marks the pivot. It is dragged:
-   sideways for the fade's time, up and down for the pivot. */
-.curve { position: relative; flex: none; width: 6.4rem; height: 2.7rem; border-radius: 5px; background: var(--tui-vfd-bg); box-shadow: var(--tui-inset); cursor: move; touch-action: none; user-select: none; -webkit-user-select: none; overflow: hidden; }
-.curve.held { box-shadow: var(--tui-inset), 0 0 0 1px rgb(var(--tui-warm-ch) / .5); }
-.curve .trace { position: absolute; inset: .85rem .4rem .3rem; background: linear-gradient(to top, rgb(var(--tui-warm-ch) / .25), var(--tui-warm)); filter: drop-shadow(0 0 4px rgb(var(--tui-warm-ch) / .6)); }
-.curve .pivot { position: absolute; top: .85rem; bottom: .3rem; left: calc(.4rem + (100% - .8rem) * var(--p)); width: 1px; background: rgb(var(--tui-warm-ch) / .35); pointer-events: none; }
+/* The glide's window. The glide's name is printed small along its
+   top. A press steps to the next glide, as the key in the knob does. */
+button.curve { position: relative; flex: none; width: 6.4rem; height: 2.7rem; padding: 0; border: 0; border-radius: 5px; background: var(--tui-vfd-bg); box-shadow: var(--tui-inset); cursor: pointer; user-select: none; -webkit-user-select: none; overflow: hidden; }
+.curve .trace { position: absolute; inset: .85rem .4rem .3rem; background: linear-gradient(to top, rgb(var(--tui-warm-ch) / .25), var(--tui-warm)); filter: drop-shadow(0 0 4px rgb(var(--tui-warm-ch) / .6)); transition: clip-path 300ms var(--ease); }
 .curve .name { position: absolute; left: .45rem; top: .18rem; font: 500 .56rem/1 var(--sans); letter-spacing: .1em; text-transform: uppercase; color: var(--tui-vfd-dim); pointer-events: none; }
 .playerbar.tab-kiss .pb-kiss { display: flex; flex: 1; justify-content: center; }
 .playerbar.tab-kiss .pb-switches, .playerbar.tab-kiss .pb-level { display: none; }
 
 /* THE FADER'S LIGHT AND RULER. The slot runs through the middle of the
    light, as the slot of a real fader runs through its scale. The light
-   widens to both sides of the slot along the fade's curve (its outline
-   is set by the page), and is lit as far as the level has got. Under
+   widens to both sides of the slot along the glide (its outline is set
+   by the page), and is lit as far as the level has got. Under
    it, lines with no figures: even steps of loudness, which crowd
    toward the loud end. */
 .pb-level .wedge { left: .875rem; right: .875rem; height: 2.2rem; border-radius: 0; }
@@ -1166,22 +1205,18 @@ button.rescan.busy .i { animation: turn 1.4s linear infinite; color: var(--tui-l
   .deck { display: block; flex: none; width: 19rem; position: sticky; top: 0; padding-top: .5rem; }
   .jacket.big { width: 12.5rem; height: 12.5rem; margin: 0 0 1rem; }
   .jacket.big .spindle { width: .5rem; height: .5rem; z-index: 2; }
-  .deck-title { font-weight: 700; font-size: 1.05rem; letter-spacing: -.01em; }
-  .deck-line { color: var(--tui-ink-2); font-size: .88rem; margin-top: .15rem; }
+  .deck-title { --lh: 1.3em; font: 700 1.05rem/1.3 var(--mono); white-space: nowrap; overflow: hidden; }
+  .deck-line { --lh: 1.3em; color: var(--tui-ink-2); font: .88rem/1.3 var(--mono); margin-top: .15rem; white-space: nowrap; overflow: hidden; }
 }
-/* The half circle of time in the middle of the record. Both layers are
-   the cover blurred to its colours; the bright one is uncovered from
-   the left as the track plays. */
-.gauge { position: absolute; left: 22%; top: 22%; width: 56%; height: 56%; border-radius: 50%; overflow: hidden; clip-path: inset(0 0 50% 0); background: var(--tui-vfd-bg); box-shadow: 0 0 0 1px rgb(0 0 0 / .6); }
-.gauge .rest, .gauge .done { position: absolute; inset: -25%; background: var(--tui-ink-3) center / cover; filter: blur(12px) saturate(1.9) brightness(.45); }
-.gauge .done { background-color: var(--tui-warm); filter: blur(12px) saturate(1.9) brightness(1.25); -webkit-mask: conic-gradient(from 270deg at 50% 50%, #000 calc(var(--played) * .5%), transparent 0); mask: conic-gradient(from 270deg at 50% 50%, #000 calc(var(--played) * .5%), transparent 0); }
-
-/* THE PLAYHEAD IN THE QUEUE. The row that is playing is lit from its
-   left end as far as the track has got, with a bright line at the
-   place. While MPD crossfades, the next row has one too. */
+/* THE PLAYHEADS IN THE QUEUE. A song the room hears is lit from its
+   row's left end as far as it has got, with a bright line at the place.
+   During a crossfade the song going and the song coming both have one,
+   each as bright as it is loud (--gain, set by the page from the deck's
+   report), so one is seen giving way to the other. */
+@property --gain { syntax: "<number>"; inherits: true; initial-value: 1; }
 .list li.playhead, .pane .list li.playhead {
-  background: linear-gradient(90deg, transparent calc(var(--at) - 2px), var(--tui-warm) calc(var(--at) - 2px), var(--tui-warm) var(--at), transparent var(--at)), linear-gradient(90deg, rgb(var(--tui-warm-ch) / .30), rgb(var(--tui-warm-ch) / .16) var(--at), transparent var(--at)), var(--tui-face-hi);
-  transition: --at 1s linear, transform 220ms var(--settle);
+  background: linear-gradient(90deg, transparent calc(var(--at) - 2px), rgb(var(--tui-warm-ch) / var(--gain)) calc(var(--at) - 2px), rgb(var(--tui-warm-ch) / var(--gain)) var(--at), transparent var(--at)), linear-gradient(90deg, rgb(var(--tui-warm-ch) / calc(.30 * var(--gain))), rgb(var(--tui-warm-ch) / calc(.16 * var(--gain))) var(--at), transparent var(--at)), var(--tui-face-hi);
+  transition: --at 1s linear, --gain 1s linear, transform 220ms var(--settle);
 }
 
 /* THE STATUS STRIP: what the library is showing and what can be done
@@ -1222,4 +1257,3 @@ button.rescan.busy .i { animation: turn 1.4s linear infinite; color: var(--tui-l
 <script defer src="index.js"></script>
 </head>
 <body></body>
-</html>

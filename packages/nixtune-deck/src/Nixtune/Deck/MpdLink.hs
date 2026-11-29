@@ -1,7 +1,7 @@
 -- | The deck's own connections to MPD: the worker, which carries out the
 -- engine's MPD work one job at a time, and the watcher, which waits in
 -- idle and reports what changed. Plus the reading of a whole reply,
--- binary parts included, which the front door uses too.
+-- binary parts included, which the Conductor uses too.
 module Nixtune.Deck.MpdLink
   ( Addr (..)
   , connectTcp
@@ -25,9 +25,12 @@ import Nixtune.Deck.Engine (CutJob (..), CutResult (..), Event (..), Framing (..
 import Nixtune.Deck.Lines
 import Nixtune.Deck.MpdText
 
+-- | A host and port.
 data Addr = Addr
-  { addrHost :: String
-  , addrPort :: Int
+  { -- | The host name or address.
+    addrHost :: String
+  , -- | The port.
+    addrPort :: Int
   }
   deriving stock (Eq, Show)
 
@@ -37,6 +40,7 @@ data Addr = Addr
 lineMost :: Int
 lineMost = 1024 * 1024
 
+-- | A TCP connection to the first address the host resolves to.
 connectTcp :: Addr -> IO Socket
 connectTcp (Addr host port) = do
   let hints = defaultHints {addrSocketType = Stream}

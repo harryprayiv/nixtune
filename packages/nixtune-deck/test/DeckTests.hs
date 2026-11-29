@@ -1,17 +1,21 @@
 -- | The deck's tests.
 module Main (main) where
 
-import EngineSpec qualified
 import ConductorSpec qualified
+import CurvesSpec qualified
+import EngineSpec qualified
+import FadesSpec qualified
+import LevelSpec qualified
 import MixerSpec qualified
 import RequestsSpec qualified
-import ShapeSpec qualified
 import Test.Hspec
 import TranslateSpec qualified
 
 main :: IO ()
 main = hspec $ do
-  describe "Shape" ShapeSpec.spec
+  describe "Curves" CurvesSpec.spec
+  describe "Fades" FadesSpec.spec
+  describe "Level" LevelSpec.spec
   describe "Requests" RequestsSpec.spec
   describe "Translate" TranslateSpec.spec
   describe "Mixer" MixerSpec.spec

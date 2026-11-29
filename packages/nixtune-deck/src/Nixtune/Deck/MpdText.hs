@@ -20,22 +20,38 @@ import Data.ByteString.Char8 qualified as B
 import Data.Maybe (mapMaybe)
 import Nixtune.Deck.Requests (readInt)
 
-data PlayState = Playing | Paused | Stopped
+-- | What MPD is doing.
+data PlayState
+  = -- | Playing.
+    Playing
+  | -- | Paused.
+    Paused
+  | -- | Stopped.
+    Stopped
   deriving stock (Eq, Show)
 
 -- | The part of MPD's @status@ the deck reads.
 data Status = Status
-  { stState :: !PlayState
-  , stSongId :: !(Maybe Int)
-  , stSong :: !(Maybe Int)
-  , stElapsed :: !(Maybe Double)
-  , stDuration :: !(Maybe Double)
-  , stNextSongId :: !(Maybe Int)
-  , stXfade :: !(Maybe Int)
-  , stVolume :: !(Maybe Int)
+  { -- | Playing, paused or stopped.
+    stState :: !PlayState
+  , -- | The current song's id.
+    stSongId :: !(Maybe Int)
+  , -- | The current song's place in the queue.
+    stSong :: !(Maybe Int)
+  , -- | Seconds into it.
+    stElapsed :: !(Maybe Double)
+  , -- | Its length in seconds.
+    stDuration :: !(Maybe Double)
+  , -- | The next song's id.
+    stNextSongId :: !(Maybe Int)
+  , -- | MPD's own crossfade, in seconds.
+    stXfade :: !(Maybe Int)
+  , -- | MPD's volume, -1 when it has none.
+    stVolume :: !(Maybe Int)
   }
   deriving stock (Eq, Show)
 
+-- | Stopped, with nothing known.
 emptyStatus :: Status
 emptyStatus = Status Stopped Nothing Nothing Nothing Nothing Nothing Nothing Nothing
 
@@ -47,9 +63,11 @@ pairs = mapMaybe one
       (k, v) | not (B.null v) -> Just (k, B.drop 2 v)
       _ -> Nothing
 
+-- | The value of a key in a reply's pairs.
 field :: B.ByteString -> [(B.ByteString, B.ByteString)] -> Maybe B.ByteString
 field = lookup
 
+-- | The status from the lines of MPD's reply to @status@.
 parseStatus :: [B.ByteString] -> Status
 parseStatus ls =
   Status
@@ -94,12 +112,15 @@ showSeconds x =
       pad n = B.pack (replicate (3 - length (show n)) '0' <> show n)
    in B.pack (show s) <> "." <> pad r
 
+-- | Whether a line ends a reply that succeeded.
 isOk :: B.ByteString -> Bool
 isOk l = l == "OK"
 
+-- | Whether a line is MPD's error.
 isAck :: B.ByteString -> Bool
 isAck = B.isPrefixOf "ACK "
 
+-- | Whether a line ends one command of a command list.
 isListOk :: B.ByteString -> Bool
 isListOk l = l == "list_OK"
 

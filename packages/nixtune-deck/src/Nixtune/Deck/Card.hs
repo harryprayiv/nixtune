@@ -28,9 +28,12 @@ import Text.Printf (printf)
 
 -- | amixer, the card's ALSA id, and the control's name.
 data Control = Control
-  { ctlAmixer :: FilePath
-  , ctlCard :: String
-  , ctlName :: String
+  { -- | amixer.
+    ctlAmixer :: FilePath
+  , -- | The card's ALSA id.
+    ctlCard :: String
+  , -- | The control's name.
+    ctlName :: String
   }
 
 device :: Control -> String
@@ -48,6 +51,7 @@ pinControl c = do
 -- | A running @amixer -s@, started again if it dies.
 data Writer = Writer Control (IORef (Maybe Handle))
 
+-- | A writer for a control; amixer starts with the first write.
 newWriter :: Control -> IO Writer
 newWriter c = Writer c <$> newIORef Nothing
 
