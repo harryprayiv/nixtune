@@ -107,12 +107,13 @@ playerBar st =
     TabKiss | st.albumMode -> "tab-kiss"
     _ -> "tab-volume"
 
--- | The curve a fade follows, as the helper computes it
--- | (volume-helper.sh, which says where the curves come from): order n
--- | and a pivot p. Before the pivot it is p*(x/p)^n and after it
--- | 1 - (1-p)*((1-x)/(1-p))^n, so p = 1 eases in, p = 0 eases out, and
--- | a half is the in-out curve. The bar draws it twice: in the curve's
--- | window, and as the outline of the light behind the fader.
+-- | The curve a fade follows, as the deck computes it
+-- | (packages/nixtune-deck/src/curve.rs, which says where the curves
+-- | come from): order n and a pivot p. Before the pivot it is
+-- | p*(x/p)^n and after it 1 - (1-p)*((1-x)/(1-p))^n, so p = 1 eases
+-- | in, p = 0 eases out, and a half is the in-out curve. The bar draws
+-- | it twice: in the curve's window, and as the outline of the light
+-- | behind the fader.
 fadeCurve :: Kiss -> Number -> Number
 fadeCurve k x =
   let
@@ -166,7 +167,6 @@ fades st =
             , HP.value (show stop)
             , HP.title ("Fade time: " <> seconds <> " seconds. Drag, or use the arrow keys.")
             , HE.onValueInput SetKissFade
-            , HE.onValueChange \_ -> CommitKiss
             ]
         , HH.button
             [ cls "hub"
@@ -315,9 +315,10 @@ transport st =
   playTitle = if st.status.state == Playing then "Pause" else "Play"
 
 -- | The playback switches. Four are MPD's own state, which every page
--- | sees and any page can change. The fifth, Kissaten mode, is this
--- | browser's: it changes what an add from the library sends (Album),
--- | slows the level, lengthens the fades, and opens the drawer.
+-- | sees and any page can change. The fifth, Kissaten mode, is the
+-- | deck's, and every page sees it too: it changes what an add from the
+-- | library sends (Album), slows the level, lengthens the fades, and
+-- | opens the fade controls.
 -- |
 -- | Consume is the open mouth: each track is eaten off the queue as it
 -- | finishes.

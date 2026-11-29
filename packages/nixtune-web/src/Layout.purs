@@ -1,7 +1,8 @@
 -- | What the page remembers about how the library is laid out, kept in
 -- | the browser between visits: which columns are shown, how wide each
 -- | is, how the height is split between the columns and the track list,
--- | the lossless switch, and album mode.
+-- | and the lossless switch. Kissaten mode and its fade are not here:
+-- | the deck on the player holds them, the same for every page.
 -- |
 -- | These are a way of looking, set once and expected to stay. They are
 -- | per browser on purpose: the phone in a pocket and the monitor on a
@@ -11,10 +12,6 @@
 module Layout
   ( save
   , restore
-  , saveAlbumMode
-  , loadAlbumMode
-  , saveKiss
-  , loadKiss
   ) where
 
 import Prelude
@@ -26,12 +23,10 @@ import Data.Argonaut.Encode (encodeJson)
 import Data.Argonaut.Parser (jsonParser)
 import Data.Array as Array
 import Data.Either (Either(..), hush)
-import Data.Int as Int
 import Data.Maybe (Maybe(..), fromMaybe)
-import Data.String (Pattern(..), split)
 import Effect (Effect)
 import Effect.Exception (try)
-import Types (Kiss, albumModeKey, kissDefault, kissFadeLeast, kissFadeMost, kissKey, layoutKey)
+import Types (layoutKey)
 import Web.HTML (window)
 import Web.HTML.Window (localStorage)
 import Web.Storage.Storage as Storage
@@ -92,33 +87,3 @@ restore br = do
   sane :: Widths -> Widths
   sane w = { genre: weight w.genre, artist: weight w.artist, album: weight w.album }
   weight n = if n > 0.05 && n < 100.0 then n else 1.0
-
-saveAlbumMode :: Boolean -> Effect Unit
-saveAlbumMode on = void $ attempt do
-  s <- window >>= localStorage
-  Storage.setItem albumModeKey (if on then "1" else "0") s
-
-loadAlbumMode :: Effect Boolean
-loadAlbumMode = do
-  got <- attempt do
-    s <- window >>= localStorage
-    Storage.getItem albumModeKey s
-  pure (join got == Just "1")
-
--- | Kissaten mode's fade time, curve order and pivot, as three numbers.
--- | Anything else in the store, an older page's two numbers included,
--- | is ignored and the defaults stand.
-saveKiss :: Kiss -> Effect Unit
-saveKiss k = void $ attempt do
-  s <- window >>= localStorage
-  Storage.setItem kissKey (show k.fade <> " " <> show k.order <> " " <> show k.pivot) s
-
-loadKiss :: Effect Kiss
-loadKiss = do
-  got <- attempt do
-    s <- window >>= localStorage
-    Storage.getItem kissKey s
-  pure case map (Array.mapMaybe Int.fromString <<< split (Pattern " ")) (join got) of
-    Just [ fade, order, pivot ] -> { fade: clamp kissFadeLeast kissFadeMost fade, order: clamp 1 5 order, pivot: clamp 0 100 pivot }
-    _ -> kissDefault
-

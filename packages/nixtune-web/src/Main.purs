@@ -8,6 +8,13 @@
 -- | One is the library's own, so a browse is never behind a queue fetch.
 -- | Nothing is polled.
 -- |
+-- | A fourth websocket goes to nixtune-deck on the player, when the host
+-- | has a sound output. The level and every command that changes what is
+-- | audible (a skip, a pause, a seek, a new queue) go there and not to
+-- | MPD: the deck fades the level down, runs the commands, waits until
+-- | MPD is seen playing the new sound and fades back up, and it holds
+-- | Kissaten mode for every page (Net.softly, nix/module/volume.nix).
+-- |
 -- | What the page may show is read once from capabilities.json, which Nix
 -- | wrote when the host was built. The ROLE is read from the path the page
 -- | was opened at: capabilities.hostPath opens the host page (everything,
@@ -29,7 +36,7 @@
 -- |   Browse.purs   the tag browser as data, and its arithmetic
 -- |   Tags.purs     the tag browser's behaviour
 -- |   Net.purs      the sockets and the requests
--- |   Volume.purs   the level, the glide, the bar
+-- |   Volume.purs   the level asked for
 -- |   Reorder.purs  dragging a queue row
 -- |   Art.purs      cover images from the library
 -- |   Nick.purs     the role and the guest nickname
@@ -80,7 +87,7 @@ import Halogen.VDom.Driver (runUI)
 import Mpd (PlayState(..))
 import Mpd as Mpd
 import Layout as Layout
-import Net (askQueue, queueTouched, softAbandon, softGo, softRise, softly, browse, connect, connectVolume, connectYoutube, linkOf, liveLink, modifyLink, pushLine, refreshAll, send, setLink, takeBlock, takeLines)
+import Net (askCurrent, askQueue, askStatus, browse, connect, connectDeck, connectYoutube, deckSend, linkOf, liveLink, modifyLink, pushLine, queueTouched, refreshAll, send, setLink, softly, takeBlock, takeLines)
 import Nick (nicknameFor, roleFromPath)
 import Page (render)
 import Reorder (dragTarget, edgePull, rowMiddles)
@@ -102,7 +109,6 @@ import Types
   , browserRef
   , clearConfirmMs
   , colSwapPx
-  , kissDamperMs
   , curveStopPx
   , kissFades
   , kissOrders
@@ -111,6 +117,7 @@ import Types
   , holdDelayMs
   , holdEveryMs
   , holdFastAfter
+  , holdMostSteps
   , holdStep
   , holdStepFast
   , keepaliveMs
@@ -142,7 +149,6 @@ import Web.HTML (window)
 import Web.HTML.HTMLDocument as HTMLDocument
 import Web.HTML.Window (document, innerHeight)
 import Web.HTML.Window as Window
-import Web.Socket.WebSocket as WS
 import Web.UIEvent.KeyboardEvent as KE
 import Web.UIEvent.MouseEvent as MouseEvent
 
@@ -172,16 +178,14 @@ handle = case _ of
         -- The lists are measured once they are on the page; until then
         -- the window's height is the guess, so nothing is drawn short.
         height <- liftEffect (innerHeight win)
-        -- The library's layout and album mode are this browser's own,
-        -- kept between visits.
+        -- The library's layout is this browser's own, kept between
+        -- visits. Kissaten mode is the deck's, and arrives from it.
         browser <- liftEffect (Layout.restore (emptyBrowser (toNumber height)))
-        albumMode <- liftEffect Layout.loadAlbumMode
-        kiss <- liftEffect Layout.loadKiss
-        H.modify_ _ { caps = Just caps, role = role, nickname = nick, browser = browser, albumMode = albumMode, kiss = kiss }
+        H.modify_ _ { caps = Just caps, role = role, nickname = nick, browser = browser }
         connect Cmd
         connect Idle
         connect Lib
-        for_ caps.volumePath connectVolume
+        for_ caps.volumePath connectDeck
         for_ caps.youtubePath connectYoutube
         { emitter, listener } <- liftEffect HS.create
         _ <- liftEffect (setInterval 1000 (HS.notify listener Tick))
@@ -205,7 +209,7 @@ handle = case _ of
         Tags.dropPending
         Tags.albumFailed
       -- Replies to what was outstanding will never come.
-      when (conn == Cmd) (H.modify_ _ { queueAsk = quietAsk, plAsk = quietAsk })
+      when (conn == Cmd) (H.modify_ _ { statusAsk = quietAsk, currentAsk = quietAsk, queueAsk = quietAsk, plAsk = quietAsk })
       -- Nothing is said yet. A phone that was asleep, a wifi roam and a
       -- player restarting all look like this and are all over within a
       -- second or two; the dot in the corner shows it meanwhile. The
@@ -279,7 +283,7 @@ handle = case _ of
     -- The clock stops advancing while another view is up (see Tick), so
     -- it is resynced on the way back rather than kept warm the whole
     -- time at the cost of a re-render a second.
-    when (v == NowPlaying) (send Cmd RStatus "status")
+    when (v == NowPlaying) askStatus
     -- The queue is fetched when the Queue view opens and not before. On
     -- a few hundred entries that reply is the most expensive thing the
     -- page asks for, and every other view needs only its length, which
@@ -299,23 +303,22 @@ handle = case _ of
       when (st.role == Host) Playlists.refresh
   Measure -> Tags.measure
   Command c -> send Cmd RFire c
-  -- Play, pause and anything else that changes what is audible: eased
-  -- down, sent, eased back up (Net.softly).
+  -- Play, pause and anything else that changes what is audible: a cut,
+  -- which the deck runs in silence (Net.softly).
   Transport c -> softly [ c ]
-  -- Kissaten mode's two knobs. A turn is sent to the player as it is
-  -- made, so the next fade already has it; it is stored, and MPD's own
-  -- crossfade set to the same length, when the knob is let go.
-  -- The fade knob reports which of its stops it is on.
+  -- Kissaten mode's two knobs. A turn is sent to the deck as it is made,
+  -- so the next fade already has it. The deck keeps it, sets MPD's own
+  -- crossfade to match, and tells every page. The fade knob reports
+  -- which of its stops it is on.
   SetKissFade raw -> for_ (fromString raw >>= Array.index kissFades) \v -> do
     H.modify_ \s -> s { kiss = s.kiss { fade = v } }
-    sendTune
+    deckSend ("fade " <> show v)
   -- The key in the middle of the knob steps to the next curve, and
   -- round to the first.
   CycleKissOrder -> do
     st <- H.modify \s -> s
       { kiss = s.kiss { order = if s.kiss.order >= Array.length kissOrders then 1 else s.kiss.order + 1 } }
-    liftEffect (Layout.saveKiss st.kiss)
-    sendTune
+    deckSend ("curve " <> show st.kiss.order <> " " <> show st.kiss.pivot)
   -- A drag in the curve's window tunes the fade: sideways is its time,
   -- one stop of the knob at a time, and up or down is the pivot. Both
   -- are reckoned from where the drag started, so the curve is always
@@ -346,27 +349,20 @@ handle = case _ of
         stop = clamp 0 (Array.length kissFades - 1) (d.stop + Int.round ((toNumber (MouseEvent.clientX me) - d.x) / curveStopPx))
         pivot = clamp 0 100 (d.pivot + Int.round (toNumber (MouseEvent.clientY me) - d.y))
         fade = fromMaybe st.kiss.fade (Array.index kissFades stop)
+      when (fade /= st.kiss.fade) (deckSend ("fade " <> show fade))
+      when (pivot /= st.kiss.pivot) (deckSend ("curve " <> show st.kiss.order <> " " <> show pivot))
       when (fade /= st.kiss.fade || pivot /= st.kiss.pivot) do
         H.modify_ \s -> s { kiss = s.kiss { fade = fade, pivot = pivot } }
-        sendTune
+  -- Let go. The settings shown go back to being whatever the deck says.
   DropCurve -> do
     st <- H.get
     for_ st.curveDrag \d -> do
       for_ d.subs H.unsubscribe
       H.modify_ _ { curveDrag = Nothing }
-      liftEffect (Layout.saveKiss st.kiss)
-      sendCrossfade
-  CommitKiss -> do
-    st <- H.get
-    liftEffect (Layout.saveKiss st.kiss)
-    sendCrossfade
-  -- The helper said something. "ok dip" is what an ease is waiting for;
-  -- an error from a dip means the level could not be read and was not
-  -- moved, and the commands go ahead as they are.
-  VolChunk raw -> do
-    let
-      said = map trim (String.split (String.Pattern "\n") raw)
-    when (Array.elem "ok dip" said || Array.any (\l -> String.take 3 l == "err") said) softGo
+  -- What the deck said: the settings, the level, or why it refused.
+  DeckChunk raw ->
+    for_ (String.split (String.Pattern "\n") raw) \l ->
+      heard (Array.filter (_ /= "") (String.split (String.Pattern " ") (trim l)))
   SetVolume raw -> for_ (fromString raw) \v -> do
     top <- H.gets maxVolumeOf
     H.modify_ _ { volBeforeMute = Nothing }
@@ -485,15 +481,15 @@ handle = case _ of
           back = clamp volumeFloor (maxVolumeOf st) (fromMaybe unmuteFloor st.volBeforeMute)
         H.modify_ _ { volBeforeMute = Nothing }
         setVolume back
-  VolOpened -> do
-    H.modify_ \st -> st { volLink = map (_ { ready = true }) st.volLink }
-    sendTune
-  VolClosed -> do
-    H.modify_ _ { volLink = Nothing }
-    softAbandon
+  -- The deck says its settings and the level as soon as a page connects.
+  DeckOpened -> H.modify_ \st -> st { deck = map (_ { ready = true }) st.deck }
+  -- systemd restarts a deck that stops, within a second; the page tries
+  -- again after two.
+  DeckClosed -> do
+    H.modify_ _ { deck = Nothing, deckLevel = Nothing }
     H.liftAff (delay (Milliseconds 2000.0))
     path <- H.gets (\st -> st.caps >>= _.volumePath)
-    for_ path connectVolume
+    for_ path connectDeck
   ArtMissing -> H.modify_ \st -> st { artTry = st.artTry + 1 }
   DragSeek raw -> for_ (Number.fromString raw) \t ->
     H.modify_ _ { seekDraft = Just t }
@@ -750,20 +746,24 @@ handle = case _ of
       Just h -> s { hold = Nothing, swallow = h.seeking }
       Nothing -> s
     -- The scrub was silent (scrub, below). Land where it stopped, and
-    -- let the level come back once MPD is playing from there.
-    for_ st.hold \h -> when h.seeking (softly [ "seekcur " <> show st.status.elapsed ])
+    -- let the deck bring the level back once MPD is playing from there.
+    for_ st.hold \h -> when h.seeking do
+      softly [ "seekcur " <> show st.status.elapsed ]
+      deckSend "release"
   SkipClick dir -> do
     st <- H.get
     if st.swallow then H.modify_ _ { swallow = false }
     else softly [ if dir < 0 then "previous" else "next" ]
   SetBarTab t -> H.modify_ _ { barTab = t }
+  -- The deck holds the mode, so the switch asks it and the bar changes
+  -- when the deck says so, on every page at once. A host with no deck
+  -- (the null output) has nothing to fade, and the switch changes only
+  -- how this page adds from the library.
   ToggleAlbumMode -> do
-    st <- H.modify \s -> s { albumMode = not s.albumMode }
-    liftEffect (Layout.saveAlbumMode st.albumMode)
-    -- The bar's third tab holds the fade controls and goes with them.
-    when (not st.albumMode && st.barTab == TabKiss) (H.modify_ _ { barTab = TabVolume })
-    sendTune
-    when st.albumMode sendCrossfade
+    st <- H.get
+    case st.deck of
+      Just k | k.ready -> deckSend ("kissaten " <> (if st.albumMode then "0" else "1"))
+      _ -> modeShown (not st.albumMode)
   SetDest raw -> H.modify_ _ { dest = if raw == "" then ToQueue else ToPlaylist raw, libNote = Nothing }
   RoomOpened name serial -> Rooms.opened name serial
   RoomClosed name serial -> Rooms.closed name serial
@@ -778,26 +778,46 @@ handle = case _ of
 renumbered :: Array Mpd.Song -> Array Mpd.Song
 renumbered = Array.mapWithIndex \i s -> s { pos = Just i }
 
+-- | One line from the deck, as its words (nix/module/volume.nix lists
+-- | them).
+heard :: forall o m. MonadAff m => Array String -> M o m Unit
+heard = case _ of
+  [ "settings", on, fade, order, pivot ] ->
+    case fromString on, fromString fade, fromString order, fromString pivot of
+      Just k, Just f, Just o, Just p -> do
+        -- While the curve's window is being dragged the drag is what
+        -- the window shows; the deck's echo of it is a step behind.
+        H.modify_ \st -> st { kiss = if isJust st.curveDrag then st.kiss else { fade: f, order: o, pivot: p } }
+        modeShown (k == 1)
+      _, _, _, _ -> pure unit
+  [ "level", target, sounding, cutting ] ->
+    case fromString target, fromString sounding of
+      Just t, Just s -> H.modify_ \st ->
+        let
+          -- The cap stays where the hand put it until the deck has
+          -- taken that level as its target.
+          done = not st.volSending && arrived st.volDraft (Just t)
+        in
+          st
+            { deckLevel = Just { target: t, sounding: s, cutting: cutting == "1" }
+            , volDraft = if done then Nothing else st.volDraft
+            , volSent = if done then Nothing else st.volSent
+            }
+      _, _ -> pure unit
+  -- A cut MPD refused, or one the deck could not run. MPD's own refusal
+  -- reads as it would have on the command connection.
+  words | Array.head words == Just "err" ->
+    H.modify_ _ { error = Just (joinWith " " (Array.drop 1 words)) }
+  _ -> pure unit
+
+-- | Kissaten mode on or off, as shown. The bar's third tab holds the fade
+-- | controls and goes with them.
+modeShown :: forall o m. MonadAff m => Boolean -> M o m Unit
+modeShown on = do
+  st <- H.modify _ { albumMode = on }
+  when (not on && st.barTab == TabKiss) (H.modify_ _ { barTab = TabVolume })
+
 -- | Write the library's layout to the browser's store.
--- | Tell the player how the level should move: Kissaten mode's damper,
--- | fade time and shape while the mode is on, and the settings the
--- | player was built with while it is off. Sent when the mode or a knob
--- | changes and whenever the connection to the helper opens.
-sendTune :: forall o m. MonadAff m => M o m Unit
-sendTune = do
-  st <- H.get
-  for_ st.volLink \k -> when k.ready $ liftEffect $ WS.sendString k.socket
-    ( if st.albumMode then "tune " <> show kissDamperMs <> " " <> show st.kiss.fade <> " " <> show st.kiss.order <> " " <> show st.kiss.pivot
-      else "tune"
-    )
-
--- | MPD's own crossfade, the overlap at the natural end of a track, set
--- | to the fade knob's length in whole seconds.
-sendCrossfade :: forall o m. MonadAff m => M o m Unit
-sendCrossfade = do
-  st <- H.get
-  when st.albumMode $ send Cmd RFire ("crossfade " <> show (max 1 ((st.kiss.fade + 500) / 1000)))
-
 saveLayout :: forall o m. MonadAff m => M o m Unit
 saveLayout = H.gets _.browser >>= (liftEffect <<< Layout.save)
 
@@ -841,20 +861,28 @@ scrub press = do
     let
       seekable = st.status.duration > 0.0 && st.status.state /= Stopped
       by = (if h.steps >= holdFastAfter then holdStepFast else holdStep) * toNumber h.dir
-      to = clamp 0.0 (max 0.0 (st.status.duration - 1.0)) (st.status.elapsed + by)
-    when seekable do
+      last = max 0.0 (st.status.duration - 1.0)
+      to = clamp 0.0 last (st.status.elapsed + by)
+      -- A scrub that has reached the end it is heading for has nowhere
+      -- to go, and one that has gone on for holdMostSteps is one whose
+      -- release was lost (a phone that dropped the touch). Either ends
+      -- as a release would, so a scrub always ends.
+      atEnd = if h.dir > 0 then st.status.elapsed >= last else st.status.elapsed <= 0.0
+      over = atEnd || h.steps >= holdMostSteps
+    if seekable && not over then do
       H.modify_ \s -> s
         { hold = Just (h { seeking = true, steps = h.steps + 1 })
         , status = s.status { elapsed = to }
         }
       -- A scrub is a run of cuts, several a second. It is done in
-      -- silence: the first step eases the level down with its seek, the
-      -- later ones join that same ease (Net.softly), and the release
-      -- brings the level back. What the person follows meanwhile is the
-      -- position on the bar.
+      -- silence: the first step tells the deck to hold the level down
+      -- after its cuts, every step is a cut, and the release lets the
+      -- level come back (HoldEnd).
+      when (h.steps == 0) (deckSend "hold")
       softly [ "seekcur " <> show to ]
-    H.liftAff (delay (Milliseconds holdEveryMs))
-    scrub press
+      H.liftAff (delay (Milliseconds holdEveryMs))
+      scrub press
+    else when h.seeking (handle HoldEnd)
 
 -- | How many rows the reorderable list on screen has: the open
 -- | playlist's while one is open, the queue's otherwise.
@@ -879,6 +907,7 @@ showTags = do
 finished :: forall o m. MonadAff m => Conn -> String -> M o m Unit
 finished conn l
   | Mpd.isGreeting l = do
+      st0 <- H.get
       modifyLink conn _ { ready = true }
       H.modify_ _ { error = Nothing }
       held <- H.gets (maybe [] _.queued <<< linkOf conn)
@@ -896,7 +925,7 @@ finished conn l
             send Cmd RStickers stickerFind
             send Cmd RVetoes vetoFind
           when (st.role == Host && (st.view == Queue || st.view == Library)) Playlists.refresh
-        Idle -> send Idle RFire idleCommand
+        Idle -> send Idle RFire (idleCommand (withDeck st0))
         -- The library connection asks for nothing until a view wants
         -- something from it, and a socket opened to cancel stale work
         -- already carries what the click asked for in `queued`. Only a
@@ -915,7 +944,7 @@ finished conn l
       case conn of
         Idle -> do
           changed block
-          send Idle RFire idleCommand
+          send Idle RFire (idleCommand (withDeck st))
         _ -> case uncons (maybe [] _.asked (linkOf conn st)) of
           Nothing -> pure unit
           Just { head: req, tail } -> do
@@ -929,23 +958,27 @@ finished conn l
 -- | waiting.
 failed :: forall o m. MonadAff m => Req -> M o m Unit
 failed = case _ of
+  RStatus -> H.modify_ _ { statusAsk = quietAsk }
+  RCurrent -> H.modify_ _ { currentAsk = quietAsk }
   RQueue -> H.modify_ _ { queueAsk = quietAsk }
   RSaved -> Playlists.settle
   RPlaylistSongs _ -> Playlists.settle
   RAlbum _ -> Tags.albumFailed
   _ -> pure unit
 
--- | The idle connection's reply: which subsystems changed.
+-- | Whether this host has a deck: a sound output whose level and
+-- | transitions nixtune-deck owns.
+withDeck :: State -> Boolean
+withDeck st = isJust (st.caps >>= _.volumePath)
+
+-- | The idle connection's reply: which subsystems changed. `status` is
+-- | read after every report and the current song after a change of the
+-- | player or the queue, each one read in flight at a time, so a burst of
+-- | reports costs two reads and not two per report.
 changed :: forall o m. MonadAff m => Array String -> M o m Unit
 changed block = do
-  send Cmd RStatus "status"
-  send Cmd RCurrent "currentsong"
-  -- The player has done what an eased change asked of it, so the level
-  -- can come back (Net.softly). Not while previous or next is still held
-  -- down: every step of a scrub reports here, and the level stays down
-  -- until the release.
-  held <- H.gets (\s -> maybe false _.seeking s.hold)
-  when (elem "changed: player" block && not held) softRise
+  askStatus
+  when (elem "changed: player" block || elem "changed: playlist" block) askCurrent
   st <- H.get
   when (elem "changed: playlist" block && st.view == Queue) askQueue
   when (elem "changed: sticker" block && st.view == Queue) do
@@ -969,29 +1002,35 @@ changed block = do
 -- | A command connection's reply, read against what was asked.
 reply :: forall o m. MonadAff m => Req -> Array String -> M o m Unit
 reply req block = case req of
+  -- A status that something has overtaken is still shown: it is a true
+  -- picture a moment old, and the read that follows replaces it.
   RStatus -> do
     let
       status = Mpd.parseStatus block
-      done st = not st.volSending && arrived st.volDraft status.volume
+      -- On a host with no deck the draft is cleared when MPD reports the
+      -- level asked for, once the sender has stopped. With a deck the
+      -- deck's own report clears it (Main.heard).
+      done st = isNothing st.deck && not st.volSending && arrived st.volDraft status.volume
+    again <- H.gets _.statusAsk.again
     H.modify_ \st ->
       st
         { status = status
-        -- Cleared when MPD reports the level that was asked for, but
-        -- only once the glide has finished: a report arriving mid-glide
-        -- would otherwise end it early. One unit of slack, because the
-        -- mapped write lands on the nearest 0.5 dB step and reading that
-        -- back can round the other way.
         , volDraft = if done st then Nothing else st.volDraft
         , volSent = if done st then Nothing else st.volSent
+        , statusAsk = quietAsk
         }
+    when again askStatus
   RCurrent -> do
     let
       cur = head (Mpd.parseSongs block)
+    again <- H.gets _.currentAsk.again
     H.modify_ \st ->
       st
         { current = cur
         , artTry = if map _.file cur == map _.file st.current then st.artTry else 0
+        , currentAsk = quietAsk
         }
+    when again askCurrent
   -- A reply that something has overtaken is not shown: the read that
   -- follows it is already owed, and showing this one would put back a
   -- row the page has just removed until that read took it out again.

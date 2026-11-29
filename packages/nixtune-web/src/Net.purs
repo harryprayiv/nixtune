@@ -1,7 +1,7 @@
--- | The sockets. Three to MPD through websocat, and one to the volume
--- | helper when the host has one. Opening them, buffering what arrives on
--- | them, remembering what was asked, and the handful of requests the
--- | rest of the page sends by name.
+-- | The sockets. Three to MPD through websocat, and one to nixtune-deck
+-- | when the host has one. Opening them, buffering what arrives on them,
+-- | remembering what was asked, and the handful of requests the rest of
+-- | the page sends by name.
 -- |
 -- | THE BUFFER IS NOT COMPONENT STATE, and that is the single most
 -- | important thing in this module. Halogen renders the whole page
@@ -26,7 +26,6 @@ import Data.Foldable (for_)
 import Data.Maybe (Maybe(..), fromMaybe, maybe)
 import Data.String (Pattern(..), split, stripSuffix)
 import Effect (Effect)
-import Effect.Aff (Milliseconds(..), delay)
 import Effect.Aff.Class (class MonadAff)
 import Effect.Class (liftEffect)
 import Effect.Ref as Ref
@@ -34,7 +33,7 @@ import Foreign (readString)
 import Halogen as H
 import Halogen.Query.Event as HQE
 import Mpd as Mpd
-import Types (Action(..), Conn(..), Link, M, Req(..), SoftPhase(..), State, softAckFor, softHoldFor, softRiseMs)
+import Types (Action(..), Conn(..), Link, M, Req(..), State)
 import Web.HTML (window)
 import Web.HTML.Location as Location
 import Web.HTML.Window (location)
@@ -106,124 +105,63 @@ busy conn st = case linkOf conn st of
   Just k -> not (Array.null k.asked) || not (Array.null k.queued)
   Nothing -> false
 
--- | The volume socket. It carries one line per change of level, and the
--- | requests that ease the level around a change of what is playing
--- | (softly, below). The level the page SHOWS still comes from MPD, which
--- | reports the mixer whoever moved it; what is read off this socket is
--- | only the helper saying an ease has finished.
-connectVolume :: forall o m. MonadAff m => String -> M o m Unit
-connectVolume path = do
+-- | The deck's socket (nix/module/volume.nix, packages/nixtune-deck).
+-- | The page says what it wants on it: a level, a cut, a hold, Kissaten
+-- | mode's settings. The deck says where the level is and what the
+-- | settings are, to every page, and that is what the bar shows.
+connectDeck :: forall o m. MonadAff m => String -> M o m Unit
+connectDeck path = do
   url <- liftEffect (socketUrl path)
   socket <- liftEffect (WS.create url [])
   let
     target = WS.toEventTarget socket
-  void $ H.subscribe $ HQE.eventListener WSE.onOpen target (const (Just VolOpened))
-  void $ H.subscribe $ HQE.eventListener WSE.onClose target (const (Just VolClosed))
+  void $ H.subscribe $ HQE.eventListener WSE.onOpen target (const (Just DeckOpened))
+  void $ H.subscribe $ HQE.eventListener WSE.onClose target (const (Just DeckClosed))
   void $ H.subscribe $ HQE.eventListener WSE.onMessage target \ev -> do
     me <- ME.fromEvent ev
     s <- hush (runExcept (readString (ME.data_ me)))
-    pure (VolChunk s)
-  H.modify_ _ { volLink = Just { socket, ready: false } }
+    pure (DeckChunk s)
+  H.modify_ _ { deck = Just { socket, ready: false } }
+
+-- | One line to the deck, when it is there to hear it.
+deckSend :: forall o m. MonadAff m => String -> M o m Unit
+deckSend line = do
+  st <- H.get
+  for_ st.deck \k -> when k.ready (liftEffect (WS.sendString k.socket line))
 
 -- ---------------------------------------------------------------------
 -- Nothing starts or stops at full level
 --
 -- MPD cuts. A skip, a pause, a seek and a new queue each end the sound
 -- mid-waveform and begin the next at full level, and it has no fade for
--- any of them. So a command that changes what is audible is not sent
--- bare. The page asks the helper on the player to ease the level down
--- (nix/module/volume.nix), sends the command into the silence, and asks
--- for the level back when MPD reports the player has changed:
+-- any of them. So a command that changes what is audible is not sent to
+-- MPD by the page at all. It goes to the deck as a cut, and the deck
+-- fades the level down, runs the commands on its own connection to MPD,
+-- waits until MPD is seen playing the new sound, and fades back up. The
+-- page runs no timer for any of it. Three skips in a second are one
+-- silence, run in the order they were pressed.
 --
---   softly lines   phase Dipping   "dip", or "hush" when nothing is
---                                  playing and the level can simply be
---                                  put down
---   the helper says "ok dip", or softAckMs passes
---   softGo         phase Dipped    the lines, as one command list
---   MPD reports `player`, or softRiseMs passes
---   softRise       phase Level     "rise"
---
--- The eases themselves run on the player, so a phone that locks half way
--- through one cannot leave the room silent: the helper brings the level
--- back by itself when a page that dipped goes quiet or goes away.
---
--- More requests while one is under way join it. While dipping they wait
--- with the first; while dipped they are sent at once, into the same
--- silence, and the rise waits again. Three skips in a second are one dip
--- and one rise.
---
--- A host with no helper (the null output) gets the commands as they are.
+-- A host with no deck (the null output) has nothing to fade and gets the
+-- commands as they are. So does a page whose connection to the deck is
+-- down, for the second it takes systemd to restart it: a cut at level is
+-- the lesser evil beside a button that does nothing.
 
--- | Send commands that change what is audible, eased.
+-- | Send commands that change what is audible.
 softly :: forall o m. MonadAff m => Array String -> M o m Unit
-softly lines = do
+softly lines = unless (Array.null lines) do
   st <- H.get
-  case st.volLink of
-    Just k | k.ready -> do
-      let
-        token = st.soft.token + 1
-        level = case st.soft.level of
-          Just l -> Just l
-          Nothing -> st.status.volume
-      case st.soft.phase of
-        Dipped -> do
-          H.modify_ _ { soft = st.soft { token = token } }
-          -- Said again so the helper knows this page is still there: it
-          -- brings the level back by itself when a page that dipped has
-          -- been silent for a few seconds, and a long scrub is longer.
-          liftEffect (WS.sendString k.socket "dip")
-          sendList Cmd lines
-          softTimer softRiseMs token softRise
-        _ -> do
-          H.modify_ _ { soft = { phase: Dipping, waiting: Array.snoc st.soft.waiting lines, token, level } }
-          when (st.soft.phase == Level) $
-            liftEffect (WS.sendString k.socket (if st.status.state == Mpd.Playing then "dip" else "hush"))
-          softTimer (softAckFor st) token softGo
+  case st.deck of
+    -- One message per line. websocat makes each message one line on the
+    -- deck's side and turns a newline inside a message into a space, so
+    -- a cut sent as one message would arrive as one line. The deck
+    -- counts the lines after `cut K`, and a socket delivers in order.
+    Just k | k.ready -> liftEffect do
+      WS.sendString k.socket ("cut " <> show (Array.length lines))
+      Array.foldM (\_ l -> WS.sendString k.socket l) unit lines
     _ -> sendList Cmd lines
 
--- | The level is down, or has had long enough to be.
-softGo :: forall o m. MonadAff m => M o m Unit
-softGo = do
-  st <- H.get
-  when (st.soft.phase == Dipping) do
-    H.modify_ _ { soft = st.soft { phase = Dipped, waiting = [] } }
-    Array.foldM (\_ ls -> sendList Cmd ls) unit st.soft.waiting
-    softTimer softRiseMs st.soft.token softRise
-
--- | MPD has reported the player changed, or has had long enough to. The
--- | level comes back. The bar keeps showing the level it is coming back
--- | to until the ease is over (softDone).
-softRise :: forall o m. MonadAff m => M o m Unit
-softRise = do
-  st <- H.get
-  when (st.soft.phase == Dipped) do
-    H.modify_ _ { soft = st.soft { phase = Level } }
-    for_ st.volLink \k -> when k.ready (liftEffect (WS.sendString k.socket "rise"))
-    softTimer (softHoldFor st) st.soft.token softDone
-
-softDone :: forall o m. MonadAff m => M o m Unit
-softDone = H.modify_ \st ->
-  if st.soft.phase == Level then st { soft = st.soft { level = Nothing } } else st
-
--- | The helper's socket went away mid-ease. The helper brings the level
--- | back on its own; the page sends what was waiting and stops holding.
-softAbandon :: forall o m. MonadAff m => M o m Unit
-softAbandon = do
-  st <- H.get
-  H.modify_ _ { soft = { phase: Level, waiting: [], token: st.soft.token + 1, level: Nothing } }
-  Array.foldM (\_ ls -> sendList Cmd ls) unit st.soft.waiting
-
--- | Run a step after a while, unless a newer request has taken over in
--- | the meantime.
-softTimer :: forall o m. MonadAff m => Number -> Int -> M o m Unit -> M o m Unit
-softTimer ms token step = void $ H.fork do
-  H.liftAff (delay (Milliseconds ms))
-  now <- H.gets _.soft.token
-  when (now == token) step
-
--- | The YouTube helper's socket. Unlike the volume socket its replies
--- | are read: the helper says when a fetch starts, when the track is in
--- | the queue, and why when it is not.
+-- | The YouTube helper's socket. The helper says when a fetch starts,
+-- | when the track is in the queue, and why when it is not.
 connectYoutube :: forall o m. MonadAff m => String -> M o m Unit
 connectYoutube path = do
   url <- liftEffect (socketUrl path)
@@ -327,6 +265,27 @@ sendList conn lines = case lines of
         modifyLink conn \l -> l { asked = snoc l.asked RFire }
       _ -> Array.foldM (\_ l -> send conn RFire l) unit lines
 
+-- | Read the player's status, one request in flight at a time
+-- | (Types.Ask). Every idle report asks for it; a run of reports while
+-- | one read is out costs one more read, not one each.
+askStatus :: forall o m. MonadAff m => M o m Unit
+askStatus = do
+  a <- H.gets _.statusAsk
+  if a.out then H.modify_ _ { statusAsk = a { again = true } }
+  else do
+    H.modify_ _ { statusAsk = { out: true, again: false } }
+    send Cmd RStatus "status"
+
+-- | The same for the current song, which only a change of the player or
+-- | the queue can change.
+askCurrent :: forall o m. MonadAff m => M o m Unit
+askCurrent = do
+  a <- H.gets _.currentAsk
+  if a.out then H.modify_ _ { currentAsk = a { again = true } }
+  else do
+    H.modify_ _ { currentAsk = { out: true, again: false } }
+    send Cmd RCurrent "currentsong"
+
 -- | Read the queue, one request in flight at a time (Types.Ask). Called
 -- | for every change MPD reports while the Queue view is open.
 askQueue :: forall o m. MonadAff m => M o m Unit
@@ -353,8 +312,8 @@ queueTouched = H.modify_ \st -> if st.queueAsk.out then st { queueAsk = st.queue
 -- | track.
 refreshAll :: forall o m. MonadAff m => M o m Unit
 refreshAll = do
-  send Cmd RStatus "status"
-  send Cmd RCurrent "currentsong"
+  askStatus
+  askCurrent
   send Cmd RStats "stats"
   -- Whether MPD can match a regular expression. Multi-value selections
   -- in the tag browser depend on it; the answer changes only with a

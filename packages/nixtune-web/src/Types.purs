@@ -10,7 +10,6 @@ import Prelude
 import Browse (Axis, Browser, Widths, emptyBrowser, tagOf)
 import Caps (Caps, Station)
 import Data.Array as Array
-import Data.Int as Int
 import Data.Maybe (Maybe(..), isJust, maybe)
 import Data.Foldable (lookup)
 import Data.String (Pattern(..), indexOf, split, trim)
@@ -63,31 +62,14 @@ derive instance eqBarTab :: Eq BarTab
 -- |   steps    how many steps it has taken, which is what speeds it up
 type Hold = { dir :: Int, press :: Int, seeking :: Boolean, steps :: Int }
 
--- | Where an eased change of what is playing has got to (Net.softly).
+-- | The level as nixtune-deck last reported it (nix/module/volume.nix):
 -- |
--- |   Level    nothing under way; the level is where it was set
--- |   Dipping  the helper has been asked to ease the level down, and the
--- |            commands wait for it to say it has
--- |   Dipped   the commands have been sent into the silence, and the rise
--- |            waits for MPD to say the player has changed
-data SoftPhase = Level | Dipping | Dipped
-
-derive instance eqSoftPhase :: Eq SoftPhase
-
--- | An eased change of what is playing.
--- |
--- |   waiting  the command lists to send once the level is down
--- |   token    numbers each request, so a timer from an earlier one
--- |            does nothing
--- |   level    the level before the dip. The bar shows this while the
--- |            real one is down and coming back, so the slider does not
--- |            dive and climb with every skip.
-type Soft =
-  { phase :: SoftPhase
-  , waiting :: Array (Array String)
-  , token :: Int
-  , level :: Maybe Int
-  }
+-- |   target    where the level is going, on MPD's 0 to 100
+-- |   sounding  where it is now
+-- |   cutting   whether a skip, a pause, a seek or a new queue is under
+-- |             way, from the start of its fade down to the end of its
+-- |             fade back up
+type DeckLevel = { target :: Int, sounding :: Int, cutting :: Boolean }
 
 -- | A divider in the library: between two columns that sit side by
 -- | side, or under the columns, above the track list.
@@ -115,7 +97,9 @@ type ColDrag =
 -- | Kissaten mode's settings: how long a fade takes, in milliseconds;
 -- | the order of its curve, 1 (linear) to 5 (quintic); and the curve's
 -- | pivot, 0 to 100, the point along the fade where easing in turns
--- | into easing out.
+-- | into easing out. The deck holds them, the same for every page; the
+-- | page shows what the deck last said, and what a drag is making of it
+-- | while the drag lasts.
 type Kiss = { fade :: Int, order :: Int, pivot :: Int }
 
 -- | The fade's curve being tuned by a drag in its window: where the
@@ -352,9 +336,11 @@ type State =
   -- means the field shows the live level; a report from MPD arriving
   -- mid-keystroke must not overwrite what is being typed.
   , volText :: Maybe String
-  -- The socket volume changes are written to, when the host has one.
-  -- Null in capabilities.json means MPD takes them instead.
-  , volLink :: Maybe { socket :: WebSocket, ready :: Boolean }
+  -- The socket to nixtune-deck, when the host has one, and the level it
+  -- last reported. Null in capabilities.json (the null output) means
+  -- there is no deck: levels go to MPD as setvol and cuts go as they are.
+  , deck :: Maybe { socket :: WebSocket, ready :: Boolean }
+  , deckLevel :: Maybe DeckLevel
   -- Where the seek bar is being held. While this is set the one-second
   -- tick leaves elapsed alone, so the thumb does not fight the clock.
   , seekDraft :: Maybe Number
@@ -397,6 +383,8 @@ type State =
   -- The tag browser: its columns, their selections and the track list.
   , browser :: Browser
   -- The reads that follow every change, one in flight each (Ask).
+  , statusAsk :: Ask
+  , currentAsk :: Ask
   , queueAsk :: Ask
   , plAsk :: Ask
   -- Previous or next held down, the number of the last press, and
@@ -407,8 +395,11 @@ type State =
   , swallow :: Boolean
   -- Which folding group of the bar a narrow screen shows.
   , barTab :: BarTab
-  -- Album mode: adds from the library are put in album order, one copy
-  -- of each track, the best one (Album). And where adds go.
+  -- Kissaten mode (the code's albumMode): adds from the library are put
+  -- in album order, one copy of each track, the best one (Album); the
+  -- level follows the fader slowly; a change of what is playing fades
+  -- out and in. The deck holds it, the same for every page. And where
+  -- adds go.
   , albumMode :: Boolean
   , albumBusy :: Boolean
   , dest :: Dest
@@ -421,15 +412,13 @@ type State =
   -- the press that ends a drag is still to be ignored as a toggle.
   , colDrag :: Maybe ColDrag
   , colMoved :: Boolean
-  -- Kissaten mode's fade time and shape. This browser's, like the mode.
+  -- Kissaten mode's fade time and shape, as the deck last said.
   , kiss :: Kiss
   , curveDrag :: Maybe CurveDrag
   -- The Rooms view: one socket per declared room while it is open, a
   -- "bring it here" waiting for this room to join before the other one
   -- is silenced, and a Silence waiting for its second press.
   , rooms :: Array RoomLink
-  -- An eased change of what is playing.
-  , soft :: Soft
   , roomBring :: Maybe { origin :: String, source :: String }
   , roomArmed :: Maybe { room :: String, press :: Int }
   , roomTick :: Int
@@ -464,7 +453,8 @@ initial =
   , volBeforeMute: Nothing
   , volText: Nothing
   , seekDraft: Nothing
-  , volLink: Nothing
+  , deck: Nothing
+  , deckLevel: Nothing
   , artTry: 0
   , ytLink: Nothing
   , ytText: ""
@@ -484,6 +474,8 @@ initial =
   , plNote: Nothing
   , mode: Tags
   , browser: emptyBrowser 800.0
+  , statusAsk: quietAsk
+  , currentAsk: quietAsk
   , queueAsk: quietAsk
   , plAsk: quietAsk
   , hold: Nothing
@@ -500,7 +492,6 @@ initial =
   , kiss: kissDefault
   , curveDrag: Nothing
   , rooms: []
-  , soft: { phase: Level, waiting: [], token: 0, level: Nothing }
   , roomBring: Nothing
   , roomArmed: Nothing
   , roomTick: 0
@@ -525,8 +516,8 @@ data Action
   | DragRow Event
   | DropRow
   | GripKey Int KeyboardEvent
-  | VolOpened
-  | VolClosed
+  | DeckOpened
+  | DeckClosed
   | ArtMissing
   | DragSeek String
   | CommitSeek String
@@ -608,21 +599,21 @@ data Action
   | HoldEnd
   | SkipClick Int
   | SetBarTab BarTab
-  -- A transport command: one that changes what is audible, and so is
-  -- sent through the ease. Command is for the ones that do not.
+  -- A transport command: one that changes what is audible, and so goes
+  -- to the deck as a cut. Command is for the ones that do not.
   | Transport String
-  -- The crossfade length, stepped round its choices.
+  -- Kissaten mode's fade knob (the stop it is on), the key that steps
+  -- the curve, and a drag in the curve's window: grabbed, moved, let go.
   | SetKissFade String
   | CycleKissOrder
   | GrabCurve Event
   | DragCurve Event
   | DropCurve
-  | CommitKiss
   | GrabCol Axis Event
   | DragCol Event
   | DropCol
-  -- A line from the volume helper.
-  | VolChunk String
+  -- What the deck said.
+  | DeckChunk String
   | ToggleAlbumMode
   -- The "Add to" select: "" for the queue, a playlist's name otherwise.
   | SetDest String
@@ -640,8 +631,17 @@ data Action
 -- | The monad every handler and helper runs in.
 type M o m = H.HalogenM State Action () o m
 
-idleCommand :: String
-idleCommand = "idle player mixer playlist stored_playlist options database update sticker"
+-- | What the idle connection waits for. With a deck the page does not
+-- | wait for "mixer": the deck moves the card every 10 ms of every fade,
+-- | MPD reports each of those writes as a mixer change, and the page that
+-- | read `status` for every one of them was flooded through every
+-- | transition (that is what made the redesign branch stop answering).
+-- | The deck reports the level itself, at most ten times a second.
+idleCommand :: Boolean -> String
+idleCommand withDeck =
+  "idle player"
+    <> (if withDeck then "" else " mixer")
+    <> " playlist stored_playlist options database update sticker"
 
 stickerName :: String
 stickerName = "nixtune.added_by"
@@ -678,6 +678,12 @@ holdStepFast = 12.0
 
 holdFastAfter :: Int
 holdFastAfter = 12
+
+-- | The most steps a scrub takes before it ends as though released: a
+-- | little over a minute, past which a press still held is a release
+-- | that never arrived.
+holdMostSteps :: Int
+holdMostSteps = 300
 
 -- | How often a quiet connection is pinged. MPD closes a connection that
 -- | has sent nothing for connection_timeout, sixty seconds unless
@@ -718,51 +724,18 @@ volumeStep = 5
 unmuteFloor :: Int
 unmuteFloor = 20
 
--- | A press or a drag names a level, and the player moves there by
--- | itself, in decibels and with the motion of a weight
--- | (nix/module/volume-helper.sh). The page only says where to go, so
--- | it passes a drag on at most this often, in milliseconds. The last
--- | level named is always sent.
+-- | A press or a drag names a level, and the deck moves there by itself,
+-- | in the card's decibel steps and with the motion of a weight
+-- | (packages/nixtune-deck). The page only says where to go, so it passes
+-- | a drag on at most this often, in milliseconds. The last level named
+-- | is always sent.
 volumeSendMs :: Number
 volumeSendMs = 60.0
 
--- | How long the page waits for the helper to say the level is down
--- | before sending the commands anyway, how long it waits for MPD to
--- | report the player changed before asking for the rise anyway, and how
--- | long after the rise is asked for the bar goes back to showing the
--- | level MPD reports.
-softAckMs :: Number
-softAckMs = 900.0
-
-softRiseMs :: Number
-softRiseMs = 1500.0
-
-softHoldMs :: Number
-softHoldMs = 1400.0
-
--- | The same two waits in Kissaten mode, where the fade is as long as
--- | its knob says: long enough for the fade to finish, and a little.
-softAckFor :: State -> Number
-softAckFor st = if st.albumMode then Int.toNumber st.kiss.fade + 900.0 else softAckMs
-
-softHoldFor :: State -> Number
-softHoldFor st = if st.albumMode then Int.toNumber st.kiss.fade + 500.0 else softHoldMs
-
--- | Kissaten mode. The damper is how long the level takes to follow the
--- | fader, in milliseconds; the fade is how long the level takes to go
--- | down before a change of what is playing and to come back after it,
--- | and the length MPD overlaps one track's end with the next's start.
-kissDamperMs :: Int
-kissDamperMs = 2800
-
+-- | What the bar shows of Kissaten mode before the deck has said
+-- | anything: the deck's own defaults.
 kissDefault :: Kiss
 kissDefault = { fade: 2500, order: 3, pivot: 50 }
-
-kissFadeLeast :: Int
-kissFadeLeast = 500
-
-kissFadeMost :: Int
-kissFadeMost = 12000
 
 -- | The fade knob's stops, in milliseconds. The knob clicks from one to
 -- | the next and rests nowhere between. They are closer together at
@@ -786,9 +759,6 @@ curveStopPx = 16.0
 kissStop :: Int -> Int
 kissStop ms = max 0 (Array.length (Array.filter (_ <= ms) kissFades) - 1)
 
-kissKey :: String
-kissKey = "nixtune.kissaten"
-
 -- | How far a column button is dragged before it changes places with
 -- | its neighbour, in pixels: about one button.
 colSwapPx :: Number
@@ -797,28 +767,29 @@ colSwapPx = 42.0
 maxVolumeOf :: State -> Int
 maxVolumeOf st = maybe 100 _.maxVolume st.caps
 
--- | The level to show: the press just made, else what MPD last reported.
+-- | The level to show: the press just made, else where the deck says the
+-- | level is going, else (with no deck) what MPD last reported.
 shownVolume :: State -> Maybe Int
-shownVolume st = case st.volDraft, st.soft.level of
+shownVolume st = case st.volDraft, st.deckLevel of
   Just v, _ -> Just v
-  -- During an ease the real level is on its way down or back up. The
-  -- bar shows where it was, which is where it is going.
-  Nothing, Just held -> Just held
+  Nothing, Just l -> Just l.target
   Nothing, Nothing -> st.status.volume
 
--- | The level that is sounding now: what MPD reports, which follows
--- | the card as the player moves it. The bar lights its wedge and counts
--- | its figures from this while the cap sits where it was put, so the
--- | level is seen trailing the hand and catching up. During an eased
--- | change of what is playing the card goes quiet and comes back, and
--- | the bar shows the level it is coming back to.
+-- | The level that is sounding now: the deck's report of where the card
+-- | is, or MPD's on a host with no deck. The bar lights its wedge and
+-- | counts its figures from this while the cap sits where it was put, so
+-- | the level is seen trailing the hand and catching up. During a cut the
+-- | card goes quiet and comes back, and the bar shows the level it is
+-- | coming back to rather than diving and climbing with every skip.
 soundingVolume :: State -> Maybe Int
-soundingVolume st = case st.soft.level, st.status.volume of
-  Just held, _ -> Just held
-  Nothing, Just v -> Just v
-  Nothing, Nothing -> st.volDraft
+soundingVolume st = case st.deckLevel of
+  Just l -> Just (if l.cutting then l.target else l.sounding)
+  Nothing -> case st.status.volume of
+    Just v -> Just v
+    Nothing -> st.volDraft
 
--- | Has MPD reported the level the page asked for, give or take a step.
+-- | Has the level the page asked for been reported back, give or take a
+-- | step.
 arrived :: Maybe Int -> Maybe Int -> Boolean
 arrived want got = case want, got of
   Just a, Just b -> a - b <= 1 && b - a <= 1
@@ -838,14 +809,10 @@ isQuiet = case _ of
   RPlaylistSongs _ -> true
   _ -> false
 
--- | The browser's store keys for what the page remembers between visits
--- | besides the library index: the layout of the library, and the bar's
--- | switches that are the page's own.
+-- | The browser's store key for what the page remembers between visits
+-- | besides the library index: the layout of the library.
 layoutKey :: String
 layoutKey = "nixtune.layout"
-
-albumModeKey :: String
-albumModeKey = "nixtune.albumMode"
 
 -- | Every attribution in the database, in one command.
 stickerFind :: String
