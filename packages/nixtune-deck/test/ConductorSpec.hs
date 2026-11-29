@@ -1,5 +1,5 @@
 -- | The front door against a pretend MPD over real loopback sockets.
-module FrontDoorSpec (spec) where
+module ConductorSpec (spec) where
 
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.STM
@@ -8,7 +8,7 @@ import Data.ByteString.Char8 qualified as B
 import Data.Map.Strict qualified as M
 import Network.Socket
 import Nixtune.Deck.Engine
-import Nixtune.Deck.FrontDoor
+import Nixtune.Deck.Conductor
 import Nixtune.Deck.Lines
 import Nixtune.Deck.MpdLink (Addr (..), connectTcp)
 import Nixtune.Deck.MpdText (PlayState (..), Status (..), emptyStatus)
@@ -86,7 +86,7 @@ rig au = do
   bind probe (SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
   port <- fromIntegral <$> socketPort probe
   close probe
-  serveFrontDoor (Addr "127.0.0.1" port) door
+  serveConductor (Addr "127.0.0.1" port) door
   threadDelay 20000
   pure (Rig door seen wake posted audible port)
 

@@ -2,7 +2,7 @@
 module Main (main) where
 
 import EngineSpec qualified
-import FrontDoorSpec qualified
+import ConductorSpec qualified
 import MixerSpec qualified
 import RequestsSpec qualified
 import ShapeSpec qualified
@@ -16,4 +16,4 @@ main = hspec $ do
   describe "Translate" TranslateSpec.spec
   describe "Mixer" MixerSpec.spec
   describe "Engine" EngineSpec.spec
-  describe "FrontDoor" FrontDoorSpec.spec
+  describe "Conductor" ConductorSpec.spec

@@ -27,7 +27,7 @@ import GHC.Clock (getMonotonicTimeNSec)
 import Nixtune.Deck.Card qualified as Card
 import Nixtune.Deck.Engine
 import Nixtune.Deck.Feed
-import Nixtune.Deck.FrontDoor
+import Nixtune.Deck.Conductor
 import Nixtune.Deck.Mixer
 import Nixtune.Deck.MpdLink
 import Nixtune.Deck.Pages
@@ -203,7 +203,7 @@ runDeck o = do
   pages <- servePages (optPages o) post
   doorTarget' <- newTVarIO target
   let door = Door (optMpd o) post audible replies doorTarget' nowMs
-  serveFrontDoor (optFront o) door
+  serveConductor (optFront o) door
   card <- forM (optStream o) $ \so -> do
     feeds <- newTQueueIO
     serveFeed (soFeed so) (atomically . writeTQueue feeds)

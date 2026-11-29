@@ -912,7 +912,7 @@
 --   P67. THE PAGE'S MPD CONNECTION GOES THROUGH THE DECK. The MPD bridge
 --       (websocat on 8600) reaches <mpd.port> as before, and on a host
 --       with the deck that is the deck's front door (nixtune-deck.allium
---       contract FrontDoor), not MPD. Nothing in the page changed for it.
+--       contract Conductor), not MPD. Nothing in the page changed for it.
 --         a. `status` says the song the room hears and how far into it.
 --            MPD runs a few seconds ahead of the room while the deck
 --            holds the next stretch of the track; without this the

@@ -1160,7 +1160,7 @@ contract MpdBridge {
 contract Deck {
     level: (percent: Integer) -> Result
     cut: (lines: List<String>) -> Result
-    front_door: the MPD protocol on mpd.port (nixtune-deck.allium FrontDoor)
+    front_door: the MPD protocol on mpd.port (nixtune-deck.allium Conductor)
 
     @invariant NeverMpdSetvol
         -- On a host where volume.path is non-null, the page never sends
@@ -1182,7 +1182,7 @@ contract Deck {
         -- /run/nixtune-deck/feed.sock; nixtune-volume-ws bridges
         -- websockets on 8602 to 8601; nginx serves /volume. amixer is
         -- given the card as -D hw:CARD=<id>. nixtune-deck.allium
-        -- contracts DeckProtocol and FrontDoor are the protocols.
+        -- contracts DeckProtocol and Conductor are the protocols.
 }
 
 -- The YouTube helper (decision 27). The page's side of the line

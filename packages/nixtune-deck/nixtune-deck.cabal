@@ -34,7 +34,7 @@ library
     Nixtune.Deck.Card
     Nixtune.Deck.Engine
     Nixtune.Deck.Feed
-    Nixtune.Deck.FrontDoor
+    Nixtune.Deck.Conductor
     Nixtune.Deck.Lines
     Nixtune.Deck.Mixer
     Nixtune.Deck.MpdLink
@@ -74,7 +74,7 @@ test-suite deck-tests
   main-is:          DeckTests.hs
   other-modules:
     EngineSpec
-    FrontDoorSpec
+    ConductorSpec
     MixerSpec
     RequestsSpec
     ShapeSpec

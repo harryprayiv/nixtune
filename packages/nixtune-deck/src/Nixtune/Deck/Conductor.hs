@@ -22,9 +22,9 @@
 --   still hears the end of the last song, is that last song.
 -- * @idle@ also wakes when the song the room hears changes, or the level
 --   does, since MPD's own idle cannot know either.
-module Nixtune.Deck.FrontDoor
+module Nixtune.Deck.Conductor
   ( Door (..)
-  , serveFrontDoor
+  , serveConductor
   , answerClient
   , isCut
   , rewriteStatus
@@ -74,8 +74,8 @@ listMost = 2048 * 1024
 cutWaitMicros :: Int
 cutWaitMicros = (mpdPatience + waiterPatience) * 1000
 
-serveFrontDoor :: Addr -> Door -> IO ()
-serveFrontDoor (Addr host port) door = do
+serveConductor :: Addr -> Door -> IO ()
+serveConductor (Addr host port) door = do
   next <- newTVarIO (1 :: Int)
   let hints = defaultHints {addrFlags = [AI_PASSIVE], addrSocketType = Stream}
   infos <- getAddrInfo (Just hints) (Just host) (Just (show port))

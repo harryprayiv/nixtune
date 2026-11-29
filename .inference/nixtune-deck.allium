@@ -196,7 +196,7 @@ contract DeckProtocol {
         -- with a verb outside the list is refused whole.
 }
 
-contract FrontDoor {
+contract Conductor {
     -- The MPD protocol on mpd.port, for every client. MPD itself is on
     -- mpd.backendPort on loopback; one backend connection per client.
 
@@ -531,7 +531,7 @@ rule LevelingAdopts {
 }
 
 ------------------------------------------------------------
--- The front door's rules (FrontDoor.hs)
+-- The front door's rules (Conductor.hs)
 ------------------------------------------------------------
 
 rule ClientCut {
@@ -659,7 +659,7 @@ invariant BoundedWaits {
 -- no lookahead, a tail never forgotten, new sound starting loud, the
 -- heard position ignoring the card's buffer, and never discarding while
 -- MPD streams.
--- FrontDoorSpec, against a pretend MPD on loopback: status and
+-- ConductorSpec, against a pretend MPD on loopback: status and
 -- currentsong as the room hears them; setvol, volume, getvol; a skip
 -- handed to the deck and answered when it is; a skip passed straight to
 -- MPD while paused; command lists; a binary reply byte for byte; idle
