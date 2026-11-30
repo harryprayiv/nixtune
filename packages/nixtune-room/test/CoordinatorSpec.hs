@@ -137,10 +137,10 @@ spec = do
       fmap resumeIntent (resumption <$> interruption st) `shouldBe` Just Own
 
   describe "a room alone" $ do
-    it "pauses and resumes MPD around AirPlay, as nixtune does without multiroom" $ do
+    it "cuts MPD for AirPlay with no fade and resumes it after, as nixtune does without multiroom" $ do
       let (st, es) =
             scenario kitchen [(0, MpdPlaying True), (10, req 1 (ReqInterruptionStarts AirPlay)), (20, MpdPlaying False), (5000, req 2 (ReqInterruptionEnds AirPlay))]
-      es !! 1 `shouldBe` [PauseMpd, Act DisableAlsa, ok 1, StatusChanged]
+      es !! 1 `shouldBe` [YieldMpd, Act DisableAlsa, ok 1, StatusChanged]
       last es `shouldBe` [Act EnableAlsa, ResumeMpd, ok 2, StatusChanged]
       path st `shouldBe` Direct
     it "treats silence with nobody listening as own and paused" $ do

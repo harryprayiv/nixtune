@@ -5,7 +5,7 @@
 -- another port, where only the deck connects.
 --
 -- Almost everything passes straight through, one request and its reply
--- at a time, byte for byte. The Conductor steps in for five things, so
+-- at a time, byte for byte. The Conductor steps in for six things, so
 -- that every client changes what the room hears the way the page does:
 --
 -- * A command that changes what the room hears while MPD is playing (a
@@ -13,8 +13,14 @@
 --   handed to the engine as a cut, so it crossfades or fades by the
 --   engine's laws ("Nixtune.Deck.Fades"), exactly as one from the page.
 --   The client's answer is MPD's own answer, sent once the change has
---   settled; for a pause that means once the card is free, which is what
---   the AirPlay hook needs before AirPlay opens the card.
+--   settled; for a pause that means once the card is free.
+-- * @nixtune_yield@, which is not MPD's but the Conductor's own, is how
+--   something else asks for the card: AirPlay, through its hook or
+--   through the multiroom coordinator. MPD is paused and what sounds is
+--   cut, in 'yieldMs' and not along a fade, and the answer comes once
+--   the card is free: @yielded: playing@ or @yielded: silent@, whether
+--   MPD was playing, then @OK@. The Conductor is the one place that
+--   decides who has the card.
 -- * @setvol@, @volume@ and @getvol@ are the deck's level, and it moves
 --   along the same motion as a level from the page: in Kissaten mode,
 --   the glide chosen there ("Nixtune.Deck.Level"). MPD's own volume
@@ -31,6 +37,8 @@ module Nixtune.Deck.Conductor
   , serveConductor
   , answerClient
   , isCut
+  , yieldVerb
+  , askYield
   , rewriteStatus
   , heardCurrent
   ) where
@@ -185,6 +193,7 @@ request con cid client backend nextLine lines' l = do
               say (B.concat [x <> "\n" | x <- maybe id (rewriteStatus now) au' (replyLines rp)] <> "OK\n")
           | otherwise -> say (replyRaw rp)
     "currentsong" | Just block <- au >>= heardCurrent -> say (block <> "OK\n")
+    _ | verb == yieldVerb -> waitFor (ClientYield cid)
     _
       | maybe False (`isCut` l) au -> cutWith Bare [l]
       | otherwise -> relay
@@ -219,15 +228,44 @@ request con cid client backend nextLine lines' l = do
           | x == "command_list_end" -> pure (Just (reverse acc))
           | sum (map B.length acc) > listMost -> pure Nothing
           | otherwise -> collect (x : acc)
-    cutWith framing ls = do
+    cutWith framing ls = waitFor (ClientCut cid framing ls)
+    waitFor ev = do
       box <- newEmptyTMVarIO
       atomically $ modifyTVar' (cdReplies con) (M.insert cid box)
-      cdPost con (ClientCut cid framing ls)
+      cdPost con ev
       timeout <- registerDelay cutWaitMicros
       answer <- atomically $ (Just <$> takeTMVar box) `orElse` (readTVar timeout >>= check >> pure Nothing)
       atomically $ modifyTVar' (cdReplies con) (M.delete cid)
       sendBytes client (fromMaybe "ACK [5@0] {} MPD did not answer\n" answer)
       pure True
+
+-- | The Conductor's own command for giving the card to something else.
+yieldVerb :: B.ByteString
+yieldVerb = "nixtune_yield"
+
+-- | Ask a Conductor for the card, as a client: Right True when MPD was
+-- playing, Right False when it was not, Left with why when the card
+-- could not be promised. What @nixtune-deck yield@ runs.
+askYield :: Addr -> IO (Either String Bool)
+askYield addr = do
+  r <- try $ do
+    conn <- connectTcp addr >>= wrap
+    ( do
+        greeting <- recvLine lineMost conn
+        case greeting of
+          Nothing -> pure (Left "the Conductor closed the connection")
+          Just _ -> do
+            sendLines conn [yieldVerb]
+            answer <- readReply conn
+            pure $ case answer of
+              Nothing -> Left "the Conductor closed the connection"
+              Just rp
+                | Just ack <- replyAck rp -> Left (B.unpack ack)
+                | "yielded: playing" `elem` replyLines rp -> Right True
+                | otherwise -> Right False
+      )
+      `finally` (try (closeConn conn) :: IO (Either SomeException ()))
+  pure (either (\(e :: SomeException) -> Left (show e)) id r)
 
 readDelta :: B.ByteString -> Maybe Int
 readDelta v = case B.uncons v of

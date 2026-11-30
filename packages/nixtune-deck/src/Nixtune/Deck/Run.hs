@@ -98,6 +98,11 @@ usage =
     , ""
     , "nixtune-deck feed --socket PATH"
     , "  What MPD's pipe output runs: hands its standard input to the deck."
+    , ""
+    , "nixtune-deck yield --conductor HOST:PORT"
+    , "  Ask the deck for the card, for something else that wants it (AirPlay)."
+    , "  MPD is paused and the sound cut at once, without a fade. Returns when"
+    , "  the card is free and prints playing or silent: whether MPD was playing."
     ]
 
 -- | Read the command line after @run@.
@@ -136,17 +141,28 @@ parseOptions ws = do
     pairsOf (('-' : '-' : k) : v : rest) = ((k, v) :) <$> pairsOf rest
     pairsOf [] = Right []
     pairsOf (w : _) = Left ("unexpected: " <> w)
-    parseAddr k v = case break (== ':') (reverse v) of
-      (p, ':' : h) | Just port <- readMaybe (reverse p) -> Right (Addr (reverse h) port)
-      _ -> Left ("--" <> k <> " is HOST:PORT, not " <> v)
 
--- | The deck's process: @run@, or @feed@ for MPD's pipe output.
+-- | HOST:PORT, for the option named.
+parseAddr :: String -> String -> Either String Addr
+parseAddr k v = case break (== ':') (reverse v) of
+  (p, ':' : h) | Just port <- readMaybe (reverse p) -> Right (Addr (reverse h) port)
+  _ -> Left ("--" <> k <> " is HOST:PORT, not " <> v)
+
+-- | The deck's process: @run@, @feed@ for MPD's pipe output, or @yield@
+-- for a renderer's hook.
 main :: IO ()
 main = do
   hSetBuffering stdout LineBuffering
   args <- getArgs
   case args of
     ["feed", "--socket", path] -> feedMain path
+    ["yield", "--conductor", hp] -> case parseAddr "conductor" hp of
+      Left why -> hPutStrLn stderr why >> exitFailure
+      Right addr -> do
+        r <- askYield addr
+        case r of
+          Right was -> putStrLn (if was then "playing" else "silent")
+          Left why -> hPutStrLn stderr ("nixtune-deck: the card was not yielded: " <> why) >> exitFailure
     ("run" : rest) -> case parseOptions rest of
       Right o -> runDeck o
       Left why -> hPutStrLn stderr (why <> "\n\n" <> usage) >> exitFailure

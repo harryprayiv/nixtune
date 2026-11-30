@@ -334,7 +334,7 @@
 --      unauthenticated client on the LAN with full MPD rights, which is
 --      decision 8's trust model.
 --        AMENDED BY 46: HA still speaks the MPD protocol on 6600, which is
---      now nixtune-deck's front door. Its skips, pauses and seeks fade
+--      now nixtune-deck's Conductor. Its skips, pauses and seeks fade
 --      like the page's, and its volume is the deck's level, so it no
 --      longer mutes the DAC2 HD. The trust model stands.
 --
@@ -644,6 +644,8 @@
 --      seamless.replayGain ("auto") is MPD's replaygain mode and acts
 --      only on tagged files. seamless.enable = false restores the
 --      bit-perfect path, the clicks and crossfade's limits.
+--        AMENDED BY 47 c: while the deck streams, seamless.crossfade is
+--      the deck's crossfade and MPD's is held at 0.
 --        This is at odds with nixtune-multiroom.allium's "a room alone
 --      keeps the bit-perfect direct path". With seamless on, a room
 --      alone keeps the DIRECT path (MPD to the card, no stream) and it
@@ -759,6 +761,8 @@
 --      only rises: the library has no overshooting curves, and none
 --      would be taken, because a level that passes its target and
 --      comes back is a jump in loudness. Tested against the mock card.
+--        SUPERSEDED BY 47: a fade's curve is no longer chosen; the curve a
+--      person chooses shapes only the level, and is one of five glides.
 --
 -- Decision taken 2026-11-29, after the redesign branch failed in use
 -- (nixtune-asbuilt-redesign.allium):
@@ -856,6 +860,109 @@
 --           that.
 --      UNTESTED ON HARDWARE as of this writing (nixtune-deck.allium
 --      KnownIssue deck_unheard).
+--        AMENDED BY 47: b's fades follow their context and not the
+--      Kissaten curve, and MPD's crossfade is held at 0 while the deck
+--      streams; d's front door is the Conductor.
+--        AMENDED BY 48: f is withdrawn for AirPlay. The hook no longer
+--      pauses MPD through a fade; it asks the Conductor for the card and
+--      gets a cut.
+--
+-- Decision taken 2026-11-29, the same day, from Harry's notes on the
+-- curves: context decides how a sound fades, and a person's choice of
+-- curve belongs to the level.
+--
+--  47. FADES FOLLOW THEIR CONTEXT; THE CHOSEN CURVE IS THE LEVEL'S; THE
+--      DECK CROSSFADES THE NATURAL END; THE FRONT DOOR IS THE CONDUCTOR.
+--      Replaces 44 and the curve of 45 d and 46 b. nixtune-deck.allium
+--      has the curves, the laws and the glides; nixtune-page.allium P68
+--      the page's side.
+--        a. Wherever two sounds overlap, one going and one coming, both
+--           fade by equal power (sin and cos of the same angle), so the
+--           room's loudness holds through the whole overlap. One sound
+--           going to silence or coming up from it fades with even
+--           loudness (gain t^(5/3), Stevens' law: half way is half as
+--           loud). Nothing else is used for a fade, and nothing about
+--           either is chosen: a crossfade with a perceptual quirk in it is
+--           a fault.
+--        b. The curve a person chooses is a GLIDE, used only when the
+--           level moves in Kissaten mode: sneak (the default; an S-curve
+--           in decibels at 1 dB a second, too slow and smooth to notice),
+--           straight, ease, settle and linger (gain along a line, an
+--           S-curve, t^0.5 and t^2, at 10 dB a second). Outside Kissaten
+--           mode the level moves promptly: an S-curve in decibels, never
+--           more than half a decibel in 10 ms. The glides are taken from
+--           the table of curves Harry gave; equal gain, dipped and his
+--           slow fade are in the code and used for nothing (the slow
+--           fade's formula is 0.707 at its middle, not the 0.5 the table
+--           gives, and steepest at its very end).
+--        c. MPD's crossfade weighs the tracks by sin^2 and cos^2, which
+--           dips the room 3 dB at its middle (src/pcm/Mix.cxx). While the
+--           deck streams it makes the natural end's crossfade itself, by
+--           a, and holds MPD's crossfade at 0. seamless.crossfade is the
+--           length outside Kissaten mode; Kissaten mode's fade is its
+--           length there. With seamless off the deck carries no sound and
+--           any crossfade is MPD's: Kissaten mode's fade in Kissaten mode,
+--           and outside it whatever MPD last had (39's limits apply).
+--        d. The deck's MPD protocol port is the Conductor: the same
+--           contract under its own name. volume.nix's flag is
+--           --conductor.
+--        e. The deck tells the pages, sound by sound, what the room
+--           hears, so the queue can show two playheads through a
+--           crossfade and the record can change with it.
+--      Stored settings from before carry over with the default glide.
+--
+-- Decision taken 2026-11-30, from Harry's test of 46 and 47 on the
+-- kitchen Pi: AirPlay 2 video would not start cleanly over playing
+-- music. The hook's pause was faded like a listener's and the sender was
+-- kept waiting for it, which is the likely cause and not yet confirmed
+-- there. And the multiroom design and the deck each assume they are the
+-- top of the room.
+--
+--  48. THE CARD IS THE CONDUCTOR'S TO GIVE, AND WHAT TAKES IT GETS A CUT;
+--      THE CONDUCTOR IS THE TOP OF A ROOM AND THE COORDINATOR THE TOP OF
+--      THE HOME.
+--        a. BUILT. Harry had asked for AirPlay to cut in, not fade: it is
+--           less to go wrong, and a DJ would not fade for it either.
+--           Anything that wants the card asks the Conductor with its own
+--           command, nixtune_yield (`nixtune-deck yield`): MPD is paused,
+--           what sounds is gone in 30 ms (no click, and too short to hear
+--           as a fade), cuts still waiting are refused, and the answer
+--           comes when the card is free, saying whether MPD was playing.
+--           The AirPlay hook uses it; with multiroom on, the coordinator
+--           uses it for an interruption of a room alone
+--           (nixtune-multiroom.allium, effect YieldMpd). The resume after
+--           AirPlay is an ordinary play and fades in. Fades are for
+--           changes somebody chose by ear. nixtune-deck.allium rule Yield.
+--        b. NOT BUILT; the design the next work follows. Two programs
+--           stay two programs: the deck writes the card every 10 ms and
+--           must never wait on a network, and the coordinator is all
+--           network (peers, keys, Sendspin). What changes is that each
+--           question has one owner. The Conductor owns everything about
+--           this room's sound: the mix, every fade, the level, and who
+--           has the card. The coordinator owns everything between rooms:
+--           who follows whom, the stream, the clock, the delays. So:
+--             - MPD keeps one output, the deck's pipe, in every mode. The
+--               multiroom fifo output of MPD goes away.
+--             - In a group the source room's deck mixes exactly as it
+--               does alone and writes the mix (fades and crossfades in
+--               it, the level not) to the room's stream, where the
+--               Sendspin server reads it. A fade is then part of the
+--               sound before it is timestamped, so every room hears the
+--               same fade at the same moment, lined up by the delays
+--               multiroom already has (M13, M14). No fade is timed per
+--               room.
+--             - The level stays per room (M6) and is applied after the
+--               stream, at each room's card: its control where it has
+--               one, moved by that room's deck along its glide; the
+--               player's software volume where it has none.
+--             - The coordinator stops switching MPD's outputs. It asks
+--               its Conductor: card to the deck, card to the player,
+--               stream on, stream off; and waits for the answer, as it
+--               waits for a yield now.
+--             - The Conductor remembers that the card is lent (to
+--               AirPlay, to the player) and what a play means meanwhile.
+--           Until this is built a group plays past the deck
+--           (nixtune-deck.allium KnownIssue group_bypasses_the_deck).
 
 -- Earlier decisions still in force: AirPlay on, UPnP off until upmpdcli
 -- builds, hardware facts from the datasheet and the kernel source. "SD
@@ -901,7 +1008,7 @@ external entity Nas {
 
 -- Anything on the LAN speaking the MPD protocol to port 6600: Home
 -- Assistant, mpc, a phone client. Since decision 46 port 6600 is
--- nixtune-deck's front door. It has no page and no nickname, and the
+-- nixtune-deck's Conductor (decision 47). It has no page and no nickname, and the
 -- player cannot tell it from any other client.
 external entity ProtocolClient {
     kind: home_assistant | mpc | other
@@ -1025,7 +1132,7 @@ contract PlayerModule {
         --   library.export              "host:/path" or null
         --   wifi.ssid, wifi.pskFile     pskFile is a runtime path to an
         --                               environment file, PSK=<value>
-        --   mpd.port                    6600 (the deck's front door
+        --   mpd.port                    6600 (the deck's Conductor
         --                               when the deck runs)
         --   mpd.backendPort             6599 (MPD itself, loopback,
         --                               behind the deck)
@@ -1071,7 +1178,7 @@ contract PlayerModule {
 contract MpdService {
     @invariant LoopbackUnlessExposed
         -- With the deck (decision 46): MPD on 127.0.0.1:<mpd.backendPort>
-        -- always, and the deck's front door on <mpd.port>, on 0.0.0.0
+        -- always, and the deck's Conductor on <mpd.port>, on 0.0.0.0
         -- with the firewall port open when mpd.exposeOnLan. Without it:
         -- bind_to_address 127.0.0.1, or "any" with the firewall port open
         -- when mpd.exposeOnLan.
@@ -1095,8 +1202,9 @@ contract MpdService {
     @invariant ReleasesTheCardOnPause
         -- close_on_pause = "yes" on the ALSA output, so a renderer can
         -- open the card while MPD is paused. With the deck streaming the
-        -- deck holds the card and lets it go once a pause has faded out
-        -- (decision 46 f). AirPlay arbitration depends on it.
+        -- deck holds the card and lets it go once a pause has faded out,
+        -- or at once for a yield (decision 48 a), which is what AirPlay
+        -- arbitration uses.
 
     @invariant NoAutoUpdate
         -- auto_update false; library.nix's timer runs `mpc update`.
@@ -1137,7 +1245,7 @@ contract MpdBridge {
         -- nginx on 0.0.0.0:<ui.port>; websocat on 127.0.0.1:8600, the
         -- volume bridge on 127.0.0.1:8602 and the YouTube bridge on
         -- 127.0.0.1:8604; the deck's page side door on 127.0.0.1:8601
-        -- and MPD on loopback; the front door on loopback unless
+        -- and MPD on loopback; the Conductor on loopback unless
         -- mpd.exposeOnLan.
 
     @invariant NoRoleEnforcement
@@ -1160,7 +1268,7 @@ contract MpdBridge {
 contract Deck {
     level: (percent: Integer) -> Result
     cut: (lines: List<String>) -> Result
-    front_door: the MPD protocol on mpd.port (nixtune-deck.allium Conductor)
+    conductor: the MPD protocol on mpd.port (nixtune-deck.allium Conductor)
 
     @invariant NeverMpdSetvol
         -- On a host where volume.path is non-null, the page never sends
@@ -2011,7 +2119,7 @@ default KnownIssue mpd_setvol_mutes_dac2hd = {
     repo: nixtune,
     name: "MPD's dB write path hard-mutes the HiFiBerry DAC2 HD",
     status: open,
-    effect: "every setvol MPD makes on this card lands on raw 0. Since decision 46 no client can make MPD do it on a host with the deck: the front door answers setvol, volume and getvol with the deck's level, and while the deck streams MPD has no mixer at all. A host without the deck (no page) is still exposed",
+    effect: "every setvol MPD makes on this card lands on raw 0. Since decision 46 no client can make MPD do it on a host with the deck: the Conductor answers setvol, volume and getvol with the deck's level, and while the deck streams MPD has no mixer at all. A host without the deck (no page) is still exposed",
     closes_when: "MPD is patched or configured to take the raw write path on a control with a wide dB range"
 }
 
@@ -2378,7 +2486,7 @@ rule ProtocolClientSetsVolume {
     requires: host.expose_mpd_on_lan
     ensures:
         if host.volume_path != null:
-            -- decision 46: the front door
+            -- decision 46: the Conductor
             DeckTarget(level)             -- nixtune-deck.allium ClientLevel
         else:
             MpdProtocol.apply(player, "setvol " + level)
@@ -2407,8 +2515,12 @@ rule AirplayAcquiresOutput {
 
     @guidance
         -- shairport-sync's run_this_before_play_begins, with
-        -- wait_for_completion: `mpc status`, and if it says [playing],
-        -- touch /run/shairport-sync/nixtune-paused-mpd and `mpc pause`.
+        -- wait_for_completion. With the deck (decision 48 a):
+        -- `nixtune-deck yield --conductor 127.0.0.1:<mpd.port>`, a cut
+        -- with no fade that returns once the card is free, and if it
+        -- prints playing, touch /run/shairport-sync/nixtune-paused-mpd.
+        -- Without the deck: `mpc status`, and if it says [playing], the
+        -- marker and `mpc pause`.
         -- The same hooks for AirPlay 1 and AirPlay 2 (decision 33); with
         -- 2, nqptp.service is wanted by and ordered before
         -- shairport-sync.
@@ -2604,7 +2716,7 @@ surface Automation {
 
     @guarantee NothingIsAdded
         -- Home Assistant speaks the MPD protocol on port 6600, which is
-        -- the deck's front door (decision 46). The module contributes one
+        -- the deck's Conductor (decisions 46, 47). The module contributes one
         -- boolean, mpd.exposeOnLan, and a firewall port. There is no
         -- nixtune-specific integration, no API and no second protocol.
 
@@ -2757,7 +2869,7 @@ deferred Fleet.rows                 -- see: neoblade-config.allium
 -- Open Questions
 ------------------------------------------------------------
 
-open question "Whether page-side role limits (decision 8) stay acceptable once the player is used by people outside the household. The filtering proxy the upgrade needs now exists as the deck's front door (decision 46); it enforces nothing about roles yet."
+open question "Whether page-side role limits (decision 8) stay acceptable once the player is used by people outside the household. The filtering proxy the upgrade needs now exists as the deck's Conductor (decision 46); it enforces nothing about roles yet."
 open question "Whether shairport-sync's own mixer writes hold on the DAC2 HD, or hit the same dB-path mute MPD's do. airplay.nix gives it the hardware mixer today and nobody has moved the volume from an AirPlay sender and read the control back."
 open question "Whether DSP should be a declared option with a rebuild to change it, or a declared option plus a coefficient file in a persisted path that something on the Pi can write. The second is better to use and is the first crack in decision 1."
 open question "Whether the DJ console is built beside nixtune sharing its library and hardware layer, or whether nixtune's page grows a second mode and the no-backend decision is dropped. The spec assumes the first; nothing has been built either way."

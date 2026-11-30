@@ -68,6 +68,10 @@ data Effect
   = Act Action
   | Reply ReplyTo (Either Refusal ())
   | PauseMpd
+  | -- | Something else wants the DAC (AirPlay): pause MPD and have the
+    -- sound gone at once, with no fade. nixtune-deck's Conductor does
+    -- this and answers once the DAC is free.
+    YieldMpd
   | ResumeMpd
   | -- | PauseClears: clear every player's buffer and seek MPD back by the
     -- audio that was sent and not yet heard.
@@ -261,7 +265,7 @@ interruptionStarts r by st = case interruption st of
         playingAlone = alone && mpdPlaying st1
         saved = Resumption {resumeIntent = intent st1, resumeMpdPlaying = playingAlone}
      in ( st1 {interruption = Just (Interruption by saved)}
-        , out1 <> before [PauseMpd | playingAlone] <> reply r (Right ())
+        , out1 <> before [YieldMpd | playingAlone] <> reply r (Right ())
         )
 
 interruptionEnds :: ReplyTo -> Interrupter -> RoomState -> (RoomState, Out)

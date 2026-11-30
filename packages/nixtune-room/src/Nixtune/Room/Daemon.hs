@@ -250,6 +250,15 @@ runEffect d = \case
       pure (Map.lookup n m)
     maybe (pure ()) ($ renderReply x) sink
   PauseMpd -> void (Mpd.command (mpdCommands d) "pause 1")
+  -- The Conductor's own command (nixtune-deck): MPD paused, the sound
+  -- cut with no fade, answered once the DAC is free. An MPD with no
+  -- Conductor in front of it does not know the command and is paused,
+  -- which with close_on_pause frees the DAC as well.
+  YieldMpd -> do
+    r <- Mpd.command (mpdCommands d) "nixtune_yield"
+    case r of
+      Failed _ -> void (Mpd.command (mpdCommands d) "pause 1")
+      Done _ -> pure ()
   ResumeMpd -> void (Mpd.command (mpdCommands d) "pause 0")
   FlushAndSeekBack -> serverFlushAndSeekBack (server d)
   ServerHold r -> serverHold (server d) r

@@ -178,6 +178,43 @@ spec = do
     seen <- readTVarIO (rigSeen r)
     filter (== "next") seen `shouldBe` []
 
+  it "takes nixtune_yield as its own: the deck is asked, MPD never sees it" $ do
+    r <- rig (playingAt 5)
+    c <- dial r
+    sendLines c ["nixtune_yield"]
+    posted <- waitFor (rigPosted r) (any isYield)
+    case [cid | ClientYield cid <- posted] of
+      (cid : _) -> do
+        threadDelay 50000
+        answerClient (rigConductor r) cid (yieldReply True)
+      [] -> expectationFailure "no yield"
+    answer c `shouldReturn` ["yielded: playing", "OK"]
+    seen <- readTVarIO (rigSeen r)
+    filter (B.isPrefixOf "nixtune_yield") seen `shouldBe` []
+    filter (B.isPrefixOf "pause") seen `shouldBe` []
+
+  it "takes a yield whether or not MPD is playing" $ do
+    r <- rig (playingAt 5) {auStatus = Just emptyStatus {stState = Paused}}
+    c <- dial r
+    sendLines c ["nixtune_yield"]
+    posted <- waitFor (rigPosted r) (any isYield)
+    mapM_ (\cid -> answerClient (rigConductor r) cid (yieldReply False)) [cid | ClientYield cid <- posted]
+    answer c `shouldReturn` ["yielded: silent", "OK"]
+
+  it "asks for the card as nixtune-deck yield does, and says what MPD was doing" $ do
+    r <- rig (playingAt 5)
+    void $ forkIO $ do
+      posted <- waitFor (rigPosted r) (any isYield)
+      mapM_ (\cid -> answerClient (rigConductor r) cid (yieldReply True)) [cid | ClientYield cid <- posted]
+    askYield (Addr "127.0.0.1" (rigPort r)) `shouldReturn` Right True
+
+  it "says why when the card cannot be promised" $ do
+    r <- rig (playingAt 5)
+    void $ forkIO $ do
+      posted <- waitFor (rigPosted r) (any isYield)
+      mapM_ (\cid -> answerClient (rigConductor r) cid "ACK [5@0] {} MPD is not connected\n") [cid | ClientYield cid <- posted]
+    askYield (Addr "127.0.0.1" (rigPort r)) >>= (`shouldSatisfy` either (const True) (const False))
+
   it "passes a skip straight to MPD when nothing is playing" $ do
     r <- rig (playingAt 5) {auStatus = Just emptyStatus {stState = Paused}}
     c <- dial r
@@ -246,4 +283,7 @@ spec = do
   where
     isCut' = \case
       ClientCut {} -> True
+      _ -> False
+    isYield = \case
+      ClientYield {} -> True
       _ -> False

@@ -51,12 +51,21 @@
 # second resumes MPD only if the marker is there and
 # arbitration.resumeAfterRenderer is set.
 #
-# The hooks' mpc reaches MPD through nixtune-deck's Conductor (volume.nix).
-# With seamless on the deck holds the card, so the pause is a cut like any
-# other: what was playing fades to silence, and mpc gets MPD's answer only
-# once the fade is over and the deck has let go of the card, so the card
-# is free when AirPlay opens it. The resume fades back in. With seamless off MPD
-# holds the card itself and closes it on pause (close_on_pause in mpd.nix).
+# AirPlay gets the card with a cut, never a fade. With nixtune-deck
+# running (volume.nix) the first hook asks the deck's Conductor for the
+# card (`nixtune-deck yield`): MPD is paused, what was playing is gone in
+# 30 ms, and the hook returns as soon as the deck has let go of the card,
+# about a fifth of a second in all. The hook used to pause MPD with mpc,
+# which the deck fades like any pause, up to the whole Kissaten fade, and
+# shairport-sync waits for the hook. On the kitchen Pi (2026-11-29) a
+# video sent over AirPlay 2 would not start cleanly over playing music
+# that way. Nobody is choosing this change by ear, so there is nothing
+# for a fade to serve. The resume after AirPlay is an ordinary play and
+# fades in, since sound must never start abruptly from silence.
+#
+# With seamless off the deck still answers the yield, by pausing MPD,
+# which holds the card itself and closes it on pause (close_on_pause in
+# mpd.nix). With no deck at all the hook pauses MPD with mpc.
 #
 # AirPlay sets its volume on the card's own control. The deck puts that
 # control back to 0 dB each time it opens the card again, since its own
@@ -68,11 +77,12 @@
 # With multiroom on, pausing MPD is the coordinator's job, because AirPlay
 # in a source room must not pause the whole group (KnownIssue
 # renderer_hooks_pause_group). The hooks tell the coordinator the
-# interruption starts and ends, and it pauses and resumes MPD when the room
-# is alone, as here. When the coordinator does not answer, the first hook
-# falls back to pausing MPD itself, and the marker it leaves makes the
-# second hook resume MPD itself, so a coordinator that is down never
-# leaves AirPlay without the DAC.
+# interruption starts and ends, and it takes the card from MPD and gives
+# it back when the room is alone, as here, with the same yield. When the
+# coordinator does not answer, the first hook falls back to taking the
+# card itself, and the marker it leaves makes the second hook resume MPD
+# itself, so a coordinator that is down never leaves AirPlay without the
+# DAC.
 {
   config,
   lib,
@@ -104,12 +114,21 @@ let
     to = 6011;
   };
 
-  pauseMpd = ''
-    if ${mpc} status | grep -q '^\[playing\]'; then
-      touch ${mark}
-      ${mpc} pause
-    fi
-  '';
+  # Take the card from MPD and leave the marker if MPD was playing.
+  pauseMpd =
+    if cfg.deck.active then
+      ''
+        if [ "$(${cfg.deck.yieldCommand} || true)" = playing ]; then
+          touch ${mark}
+        fi
+      ''
+    else
+      ''
+        if ${mpc} status | grep -q '^\[playing\]'; then
+          touch ${mark}
+          ${mpc} pause
+        fi
+      '';
 
   beforePlay = pkgs.writeShellApplication {
     name = "nixtune-airplay-before-play";

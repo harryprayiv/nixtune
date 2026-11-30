@@ -11,6 +11,7 @@ module Nixtune.Deck.Vocabulary
   , SrcId (..)
   , Origin (..)
   , Framing (..)
+  , Haste (..)
 
     -- * Configuration
   , Config (..)
@@ -40,6 +41,8 @@ module Nixtune.Deck.Vocabulary
   , publishEvery
   , waiterPatience
   , marginMs
+  , yieldMs
+  , yieldReply
   , shortestCrossfadeMs
   , naturalEndSlack
   ) where
@@ -72,6 +75,15 @@ data Origin
     FromPage ConnId
   | -- | A client of the Conductor.
     FromClient ClientId
+  deriving stock (Eq, Show)
+
+-- | How quickly a cut takes the old sound away.
+data Haste
+  = -- | Along the fade out, as a listener asked for it.
+    Faded
+  | -- | At once, for something that wants the card: 'yieldMs' and no
+    -- more.
+    Abrupt
   deriving stock (Eq, Show)
 
 -- | How a Conductor client framed its commands, which decides the shape
@@ -173,6 +185,17 @@ publishEvery = 1000
 waiterPatience :: Int
 waiterPatience = 15000
 
+-- | How long a yield takes the sound away over. Too short to be heard
+-- as a fade, long enough that the waveform is not broken off mid-swing,
+-- which would be a click.
+yieldMs :: Int
+yieldMs = 30
+
+-- | What a client that asked for the card is answered: whether MPD was
+-- playing when it asked, in the shape of an MPD reply.
+yieldReply :: Bool -> B.ByteString
+yieldReply was = "yielded: " <> (if was then "playing" else "silent") <> "\nOK\n"
+
 -- | Lookahead beyond the longest fade: time for MPD's report of a new
 -- song to reach the deck before the crossfade into it is due.
 marginMs :: Int
@@ -204,6 +227,10 @@ data Event
     Refused ConnId B.ByteString
   | -- | A Conductor client sent commands that change what is audible.
     ClientCut ClientId Framing [B.ByteString]
+  | -- | A Conductor client wants the card for something else (AirPlay):
+    -- MPD is paused, what sounds is cut, and the client is answered once
+    -- the card is free.
+    ClientYield ClientId
   | -- | A Conductor client went away.
     ClientGone ClientId
   | -- | The deck's idle connection to MPD came up or went down.

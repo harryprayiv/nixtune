@@ -69,8 +69,17 @@
 # longer mutes the DAC2 HD); and status and currentsong say the song the
 # room is hearing and how far into it, not MPD's, which runs ahead by the
 # stretch the deck holds. A pause is answered once the fade is over and
-# the card is free, which is what lets the AirPlay hook pause MPD and hand
-# the card to AirPlay.
+# the card is free.
+#
+# The Conductor is also the one place that decides who has the card.
+# Something else that wants it (AirPlay, through its hook in airplay.nix
+# or through the multiroom coordinator) asks with the Conductor's own
+# command, nixtune_yield, which `nixtune-deck yield` sends. MPD is paused
+# and the sound is cut at once: gone in 30 ms, which is too short to hear
+# as a fade and long enough not to click. No fade, because nobody chose
+# this change by ear and a renderer kept waiting starts late. The answer
+# comes once the card is free, about a fifth of a second later (the
+# card's buffer plays out), and says whether MPD was playing.
 #
 # ============================================================================
 # THE PAGES' SIDE DOOR
@@ -213,6 +222,18 @@ in
         description = ''
           Whether the deck carries the samples: MPD's output is a pipe
           into the deck, and the deck writes the card. Read by mpd.nix.
+        '';
+      };
+      yieldCommand = lib.mkOption {
+        type = lib.types.str;
+        readOnly = true;
+        internal = true;
+        default = "${lib.getExe deck} yield --conductor 127.0.0.1:${toString cfg.mpd.port}";
+        description = ''
+          What a renderer's hook runs to take the card from the deck: MPD
+          is paused and the sound cut with no fade, and the command
+          returns once the card is free, printing playing or silent.
+          Read by airplay.nix.
         '';
       };
       feedCommand = lib.mkOption {

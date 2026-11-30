@@ -155,7 +155,10 @@ data Engine = Engine
   , eLink :: !Bool
   , eBooted :: !Bool
   , ePhase :: !Phase
-  , eQueue :: !(Seq (Origin, Framing, [B.ByteString]))
+  , eQueue :: !(Seq (Origin, Framing, Haste, [B.ByteString]))
+  , -- | The cut with MPD that is a yield, and whether MPD was playing
+    -- when it began.
+    eYield :: !(Maybe (JobId, Bool))
   , eHolders :: !(M.Map ConnId Int)
   , eNextJob :: !Int
   , eNextSrc :: !Int
@@ -240,6 +243,7 @@ new cfg settings target now =
           , eBooted = False
           , ePhase = Open
           , eQueue = Seq.empty
+          , eYield = Nothing
           , eHolders = M.empty
           , eNextJob = 1
           , eNextSrc = 1
@@ -532,10 +536,11 @@ take' now = \case
       FromClient _ -> pure ()
     asked origin req
   ClientCut c framing ls -> cut (FromClient c) framing ls
+  ClientYield c -> yield c
   ClientGone c -> modify $ \st ->
     st
       { eWaiters = [w | w@(c', _, _) <- eWaiters st, c' /= c]
-      , eQueue = Seq.filter (\(o, _, _) -> o /= FromClient c) (eQueue st)
+      , eQueue = Seq.filter (\(o, _, _, _) -> o /= FromClient c) (eQueue st)
       }
   Link up -> linked up
   Report st block -> report st block
@@ -696,8 +701,34 @@ cut origin framing ls = do
   if not (eLink e)
     then refuse origin "MPD is not connected"
     else do
-      modify $ \st -> st {eQueue = eQueue st |> (origin, framing, ls)}
+      modify $ \st -> st {eQueue = eQueue st |> (origin, framing, Faded, ls)}
       when (ePhase e == Open) runNext
+
+-- | Something else wants the card: AirPlay, through its hook or through
+-- the multiroom coordinator. MPD is paused, and what sounds is taken
+-- away over 'yieldMs', not along the fade out: nobody is listening to
+-- this change, the video that wants the card is waiting for it, and a
+-- renderer that is kept waiting starts out of step with its picture.
+-- Cuts still waiting their turn are refused, since any of them would
+-- start MPD playing into a card that is no longer the deck's. A cut
+-- already with MPD is waited for, but what it left fading is hurried at
+-- once.
+yield :: ClientId -> M ()
+yield c = do
+  e <- get
+  if not (eLink e)
+    then refuse (FromClient c) "MPD is not connected"
+    else do
+      abandonQueue "the card was given to something else"
+      modify $ \st -> st {eQueue = Seq.singleton (FromClient c, Bare, Abrupt, ["pause 1"])}
+      if ePhase e == Open then runNext else when (isStreaming e) hurry
+
+-- | Every sound but the one still waiting for MPD's stream is gone in
+-- 'yieldMs'.
+hurry :: M ()
+hurry = do
+  e <- get
+  forM_ [sid | sid <- M.keys (eSources e), eIntake e /= Into sid] (detach Solo (msFrames e yieldMs))
 
 refuse :: Origin -> B.ByteString -> M ()
 refuse origin why = case origin of
@@ -708,7 +739,7 @@ abandonQueue :: B.ByteString -> M ()
 abandonQueue why = do
   q <- gets eQueue
   modify $ \st -> st {eQueue = Seq.empty}
-  forM_ q $ \(origin, _, _) -> refuse origin why
+  forM_ q $ \(origin, _, _, _) -> refuse origin why
 
 -- | Whether MPD is left sounding after commands, or silent: the last of
 -- them that decides it wins. A list that decides nothing leaves it as it
@@ -734,7 +765,7 @@ runNext = do
   e <- get
   case viewl (eQueue e) of
     EmptyL -> pure ()
-    (origin, framing, ls) :< rest -> do
+    (origin, framing, haste, ls) :< rest -> do
       -- What the commands mean is decided against what the room hears
       -- now, before the source it hears becomes a tail.
       let tr =
@@ -742,40 +773,49 @@ runNext = do
               then translate (heard e) (fromMaybe emptyStatus' (eMpd e)) ls
               else Translated ls Nothing
           law = if leavesSound (tLines tr) then Crossfade else Solo
+          out = msFrames e (fadeOutMs e)
       modify $ \st -> st {eQueue = rest}
       -- A track playing out after MPD's stream ended (the end of the
       -- queue) is old sound once anything is asked for, and fades too.
       when (isStreaming e) $
-        forM_ [sid | (sid, s) <- M.toList (eSources e), srcEnded s, not (falling s), eIntake e /= Into sid] (detach law)
+        forM_ [sid | (sid, s) <- M.toList (eSources e), srcEnded s, not (falling s), eIntake e /= Into sid] (detach law out)
       -- With MPD streaming, what it sends until it has answered is the
       -- old sound. With nothing streaming there is no old sound, and the
       -- source waiting for sound keeps waiting, so a track started from
       -- silence keeps its first frame.
       when (isStreaming e && eFeedOpen e) $ do
         case eIntake e of
-          Into sid -> detach law sid
+          Into sid -> detach law out sid
           _ -> pure ()
         modify $ \st -> st {eIntake = Discarding}
+      -- A yield: whatever now fades, this cut's tails and any older
+      -- ones, is gone in 'yieldMs' instead.
+      when (isStreaming e && haste == Abrupt) hurry
       e' <- get
       let job = JobId (eNextJob e')
-      modify $ \st -> st {eNextJob = eNextJob st + 1, ePhase = Running job origin (eNow st)}
-      journal ("cut " <> B.unwords (map verbOf (tLines tr)))
+      modify $ \st ->
+        st
+          { eNextJob = eNextJob st + 1
+          , ePhase = Running job origin (eNow st)
+          , eYield = if haste == Abrupt then Just (job, mpdPlaying e) else eYield st
+          }
+      journal ((if haste == Abrupt then "yield: " else "") <> "cut " <> B.unwords (map verbOf (tLines tr)))
       emit (Run job (DoCut (CutJob (tLines tr) framing (tResume tr))))
   where
     emptyStatus' = Status Stopped Nothing Nothing Nothing Nothing Nothing Nothing Nothing
 
 -- | Turn a source into a tail: it fades out from where it is, along the
--- law given, over the fade out or what it has left, whichever is
+-- law given, over the frames given or what it has left, whichever is
 -- shorter.
-detach :: Law -> SrcId -> M ()
-detach law sid = do
+detach :: Law -> Int -> SrcId -> M ()
+detach law out sid = do
   e <- get
   forM_ (M.lookup sid (eSources e)) $ \s -> do
     let clock = eClock e
         g0 = case srcEnv s of
           Ramping env -> max 0 (min 1 (gainAt env clock))
           _ -> 0
-        len = min (msFrames e (fadeOutMs e)) (srcAvail s)
+        len = min out (srcAvail s)
     if g0 <= 0 || len <= 0 || eOutput e /= Opened
       then do
         modify $ \st -> st {eSources = M.delete sid (eSources st)}
@@ -851,7 +891,13 @@ finished job result = do
     else case ePhase e of
       Running j origin _ | j == job -> do
         let failure = either Just crError result
-            replyBytes = either (\why -> "ACK [5@0] {} " <> why <> "\n") crReply result
+            yielded = case eYield e of
+              Just (j', was) | j' == job -> Just was
+              _ -> Nothing
+            replyBytes = case (result, yielded) of
+              (Right r, Just was) | isNothing (crError r) -> yieldReply was
+              _ -> either (\why -> "ACK [5@0] {} " <> why <> "\n") crReply result
+        when (isJust yielded) $ modify $ \st -> st {eYield = Nothing}
         forM_ (either (const Nothing) crStatus result) $ \st -> modify $ \x -> x {eMpd = Just st}
         case origin of
           FromPage c -> forM_ failure $ \why -> emit (Send c ("err " <> why))
@@ -929,7 +975,7 @@ feedOpened = do
   case eIntake e of
     Into sid | Just s <- M.lookup sid (eSources e), srcArrived s > 0 -> do
       journal "MPD opened a new stream"
-      detach Crossfade sid
+      detach Crossfade (msFrames e (fadeOutMs e)) sid
       freshSource
       -- What the new stream is playing, so the room's song is known.
       modify $ \st -> st {ePollDue = Just (eNow st)}
@@ -948,7 +994,7 @@ feedEnded = do
         then modify $ \st -> st {eSources = M.insert sid s {srcEnded = True} (eSources st)}
         else do
           journal "MPD stopped streaming"
-          detach Solo sid
+          detach Solo (msFrames e (fadeOutMs e)) sid
       freshSource
     _ -> pure ()
 

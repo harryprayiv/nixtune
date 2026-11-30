@@ -42,6 +42,10 @@ kissatenOn = defaultSettings {kissaten = True, fadeMs = 2500}
 playing :: Setup -> World
 playing su = ticks 300 (pageCut ["play"] (start su))
 
+-- | A Conductor client asks for the card, as the AirPlay hook does.
+yields :: Int -> World -> World
+yields c = deliver (ClientYield (ClientId c))
+
 head' :: [Block] -> Block
 head' (b : _) = b
 head' [] = Block 0 [] Nothing Nothing (1, 1)
@@ -305,6 +309,70 @@ spec = do
       wAnswers w2 `shouldBe` [(ClientId 7, "OK\n")]
       wOutput w2 `shouldBe` False
 
+  describe "a yield of the card (AirPlay)" $ do
+    it "cuts the sound in 30 ms and frees the card, however long the fade is set" $ do
+      let w0 = playing defaultSetup {suSettings = kissatenOn {fadeMs = 12000}}
+          -- 300 ms: MPD's answer, the 30 ms, and the card's buffer.
+          w = ticks 30 (yields 7 w0)
+          since = drop (length (blocks w0)) (blocks w)
+          sounding = [b | b <- since, any (\(_, _, a, _) -> a > 0) (bEntries b)]
+      rules w `shouldBe` []
+      length sounding `shouldSatisfy` (<= 3)
+      wOutput w `shouldBe` False
+      wAnswers w `shouldBe` [(ClientId 7, "yielded: playing\nOK\n")]
+      filter (== ["pause 1"]) (wCutsRun w) `shouldBe` [["pause 1"]]
+
+    it "does not answer before the card is free" $ do
+      let w0 = playing defaultSetup {suLatencies = [200]}
+          w1 = ticks 10 (yields 7 w0)
+          w2 = ticks 60 w1
+      wAnswers w1 `shouldBe` []
+      wOutput w2 `shouldBe` False
+      wAnswers w2 `shouldBe` [(ClientId 7, "yielded: playing\nOK\n")]
+
+    it "hurries a fade already under way" $ do
+      let w0 = playing defaultSetup {suSettings = kissatenOn {fadeMs = 8000}}
+          w1 = ticks 100 (pageCut ["pause"] w0)
+          w = ticks 40 (yields 7 w1)
+          sounding = [b | b <- drop (length (blocks w1)) (blocks w), any (\(_, _, a, _) -> a > 0) (bEntries b)]
+      rules w `shouldBe` []
+      length sounding `shouldSatisfy` (<= 3)
+      wOutput w `shouldBe` False
+      wAnswers w `shouldBe` [(ClientId 7, "yielded: silent\nOK\n")]
+
+    it "hurries both tracks of a crossfade while a skip is still with MPD" $ do
+      let w0 = playing defaultSetup {suSettings = kissatenOn {fadeMs = 8000}, suLatencies = [300]}
+          w1 = ticks 5 (pageCut ["next"] w0)
+          w = ticks 120 (yields 7 w1)
+          late = [b | b <- drop (length (blocks w1) + 4) (blocks w), any (\(_, _, a, _) -> a > 0) (bEntries b)]
+      rules w `shouldBe` []
+      late `shouldSatisfy` null
+      wOutput w `shouldBe` False
+      map fst (wAnswers w) `shouldBe` [ClientId 7]
+
+    it "refuses the cuts still waiting their turn, which would start MPD into a card that is gone" $ do
+      let w0 = playing defaultSetup {suLatencies = [300]}
+          w1 = client 4 ["seekcur 20"] (ticks 2 (pageCut ["next"] w0))
+          w = ticks 200 (yields 7 w1)
+      rules w `shouldBe` []
+      wOutput w `shouldBe` False
+      [a | (ClientId 4, a) <- wAnswers w] `shouldBe` ["ACK [5@0] {} the card was given to something else\n"]
+      [a | (ClientId 7, a) <- wAnswers w] `shouldBe` ["yielded: playing\nOK\n"]
+      filter (== ["seekcur 20"]) (wCutsRun w) `shouldBe` []
+
+    it "says silent when MPD was not playing, and leaves it so" $ do
+      let w = ticks 40 (yields 7 (start defaultSetup))
+      wAnswers w `shouldBe` [(ClientId 7, "yielded: silent\nOK\n")]
+      wOutput w `shouldBe` False
+
+    it "comes back with a fade in when MPD is played again" $ do
+      let w1 = ticks 60 (yields 7 (playing defaultSetup))
+          w2 = ticks 200 (pageCut ["play"] w1)
+          rises = [a | b <- drop (length (blocks w1)) (blocks w2), (_, _, a, _) <- bEntries b]
+      rules w2 `shouldBe` []
+      take 1 rises `shouldSatisfy` all (< 0.05)
+      rises `shouldSatisfy` any (> 0.95)
+
   describe "a scrub" $ do
     it "stays silent while held and fades in on release" $ do
       let w0 = playing defaultSetup
@@ -398,6 +466,15 @@ spec = do
           [a | Answer _ a <- fx2] `shouldBe` ["OK\n"]
           phaseName e2 `shouldBe` "open"
         [] -> expectationFailure "no job"
+    it "yields by pausing MPD, which lets go of the card itself, and answers when MPD has" $ do
+      let (e1, fx1) = step 100 (Just (ClientYield (ClientId 3))) (fst linked)
+          jobs = [(j, cjLines c) | Run j (DoCut c) <- fx1]
+      map snd jobs `shouldBe` [["pause 1"]]
+      case jobs of
+        ((j, _) : _) -> do
+          let (_, fx2) = step 130 (Just (Finished j (Right (CutResult "OK\n" Nothing (Just playingStatus {stState = Paused}))))) e1
+          [a | Answer _ a <- fx2] `shouldBe` ["yielded: playing\nOK\n"]
+        [] -> expectationFailure "no job"
     it "glides in Kissaten mode: sneak drifts there over seconds, in steps no one hears" $ do
       let cfgK = cfg
           linkedK =
@@ -414,7 +491,7 @@ spec = do
           (_, fx2) = step 1001 (Just (PageOpened (ConnId 9))) e1
       [l | Send _ l <- fx2] `shouldContain` ["level 20 20 0"]
 
-  describe "random sessions" $
+  describe "random sessions" $ do
     it "keep every rule" $ property $ \(Session acts lats lefts kiss xfade) ->
       let su =
             defaultSetup
@@ -427,11 +504,34 @@ spec = do
           w = foldl act (playing su) acts
        in counterexample (unlines (take 5 (rules w))) (null (rules w) && isJust (Just (wEngine w)))
 
+    it "end with the card free and the yield answered once when they end in a yield, whatever came before" $
+      property $ \(Session acts lats lefts kiss xfade) ->
+        let su =
+              defaultSetup
+                { suSettings = if kiss then kissatenOn else defaultSettings
+                , suLatencies = lats
+                , suLeftovers = lefts
+                , suCrossfadeOff = xfade
+                , suSongs = [(i, 12) | i <- [1 .. 12]]
+                }
+            w0 = foldl act (playing su) acts
+            -- Every cut still waiting is answered first, each as slowly
+            -- as this MPD ever is.
+            patienceTicks = (maximum lats * (2 + length acts) + 300) `div` 10 + 1
+            w = ticks patienceTicks (yields 99 w0)
+            mine = [a | (ClientId 99, a) <- wAnswers w]
+         in counterexample (show (mine, wOutput w, phaseName (wEngine w))) $
+              null (rules w)
+                && not (wOutput w)
+                && not (outputOpened (wEngine w))
+                && length mine == 1
+                && all (B.isPrefixOf "yielded: ") mine
+
 -- ---------------------------------------------------------------------
 -- Random sessions
 -- ---------------------------------------------------------------------
 
-data Act = Wait Int | Next | Previous | SeekTo Int | SeekBy Int | Pause | Play | Scrub [Int] | Fade' Int | Kiss Bool | GlideTo Glide | LevelTo Int
+data Act = Wait Int | Next | Previous | SeekTo Int | SeekBy Int | Pause | Play | Scrub [Int] | Fade' Int | Kiss Bool | GlideTo Glide | LevelTo Int | Yield
   deriving stock (Show)
 
 data Session = Session [Act] [Int] [Int] Bool (Maybe Int)
@@ -454,6 +554,7 @@ instance Arbitrary Session where
           , (2, SeekBy <$> chooseInt (-10, 10))
           , (2, pure Pause)
           , (2, pure Play)
+          , (1, pure Yield)
           , (1, Scrub <$> listOf1 (chooseInt (0, 25)))
           , (1, Fade' <$> chooseInt (500, 5000))
           , (1, Kiss <$> arbitrary)
@@ -471,6 +572,7 @@ act w = \case
   SeekBy d -> ticks 5 (pageCut ["seekcur " <> (if d >= 0 then "+" else "-") <> B.pack (show (abs d))] w)
   Pause -> ticks 5 (pageCut ["pause 1"] w)
   Play -> ticks 5 (pageCut ["play"] w)
+  Yield -> ticks 5 (yields 9 w)
   Scrub ts -> ticks 30 (page Release (foldl (\x t -> ticks 25 (pageCut ["seekcur " <> B.pack (show t)] x)) (page Hold w) ts))
   Fade' ms -> ticks 2 (page (Fade ms) w)
   Kiss on -> ticks 2 (page (Kissaten on) w)
