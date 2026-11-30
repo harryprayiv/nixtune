@@ -21,6 +21,7 @@ import Control.Monad (foldM, forM, forM_, unless, when)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as B
 import Data.IORef
+import Data.List (partition)
 import Data.Map.Strict qualified as M
 import Data.Maybe (fromMaybe, isJust)
 import Data.Word (Word32)
@@ -324,13 +325,19 @@ sleep env e = do
   pure e
 
 -- | One block: the engine's plan, the samples mixed, the card written.
+-- When this block is the last before the card is let go, the letting go
+-- comes after the block is written. Done before it, the block found the
+-- card closed and started a second aplay while the first was still
+-- playing out, which failed with "Device or resource busy", or, had the
+-- first just exited, took the card with nothing left to close it.
 block :: Env -> Engine -> IO Engine
 block env e = do
   now <- nowMs
   let n = envBlock env
       (plan, e', fx) = mixBlock n now e
+      (closing, first) = partition (== CloseOutput) fx
   phases e e'
-  effects env fx
+  effects env first
   parts <- forM plan $ \p -> do
     slices <- takeFrames (envBuffers env) (peSource p) (peFrames p * envFrameBytes env)
     pure (slices, peFrom p, peTo p)
@@ -346,6 +353,7 @@ block env e = do
     written <- cardWrite card bytes
     -- Without a card to pace the loop, real time does.
     unless written (threadDelay (n * 1000000 `div` envRate env))
+  effects env closing
   pure e'
 
 effects :: Env -> [Effect] -> IO ()

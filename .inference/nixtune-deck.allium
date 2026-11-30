@@ -1027,6 +1027,14 @@ default KnownIssue group_bypasses_the_deck = {
     closes_when: "the design in nixtune.allium decision 48 b is built: MPD keeps one output, the deck; the deck's mix, fades and crossfades in it and no level, also goes to the room's stream; every room's level is applied at its own card; the coordinator asks the Conductor for the card and the stream and no longer touches MPD's outputs"
 }
 
+default KnownIssue second_aplay_on_close = {
+    repo: nixtune,
+    name: "the deck started a second aplay each time it let the card go",
+    status: fixed,
+    effect: "seen on the kitchen Pi 2026-11-30 as 'aplay: audio open error: Device or resource busy' at the end of every pause. The block that ended a fade closed the card before writing itself, found the card closed, and started aplay again while the first was still playing out its buffer. The second one failed, or, had the first just exited, would have taken the card with nothing left to close it, and AirPlay would then have found the card busy. The last block is now written first and the card let go after it (Run.block). Measured against a pretend card: four plays and pauses started aplay eight times before and four times after",
+    closes_when: "closed; reopen if the journal shows the busy line again"
+}
+
 default KnownIssue play_while_lent = {
     repo: nixtune,
     name: "MPD can be played while AirPlay has the card",
