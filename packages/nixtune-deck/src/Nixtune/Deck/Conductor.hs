@@ -16,9 +16,10 @@
 --   settled; for a pause that means once the card is free.
 -- * @nixtune_yield@, which is not MPD's but the Conductor's own, is how
 --   something else asks for the card: AirPlay, through its hook or
---   through the multiroom coordinator. MPD is paused and what sounds is
---   cut, in 'yieldMs' and not along a fade, and the answer comes once
---   the card is free: @yielded: playing@ or @yielded: silent@, whether
+--   through the multiroom coordinator. It is a hard cut: the sound
+--   stops where it is with no fade, the card is dropped, and the answer
+--   comes as soon as the card is free, without waiting for MPD, which is
+--   paused meanwhile: @yielded: playing@ or @yielded: silent@, whether
 --   MPD was playing, then @OK@. The Conductor is the one place that
 --   decides who has the card.
 -- * @setvol@, @volume@ and @getvol@ are the deck's level, and it moves

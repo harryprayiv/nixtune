@@ -143,6 +143,18 @@ data Voice = Voice
   , vLeftMs :: !Int
   }
 
+-- | A cut waiting its turn with MPD: who asked, how it was framed, its
+-- commands, and, for a yield's pause, whether MPD was playing and what
+-- the room was hearing when the sound was cut, which is where a resume
+-- picks up.
+data Queued = Queued !Origin !Framing ![B.ByteString] !(Maybe (Bool, Maybe Heard))
+
+qOrigin :: Queued -> Origin
+qOrigin (Queued o _ _ _) = o
+
+qYield :: Queued -> Maybe (Bool, Maybe Heard)
+qYield (Queued _ _ _ y) = y
+
 -- | The deck's state. Opaque: read it through the functions below.
 data Engine = Engine
   { eCfg :: !Config
@@ -155,10 +167,17 @@ data Engine = Engine
   , eLink :: !Bool
   , eBooted :: !Bool
   , ePhase :: !Phase
-  , eQueue :: !(Seq (Origin, Framing, Haste, [B.ByteString]))
-  , -- | The cut with MPD that is a yield, and whether MPD was playing
-    -- when it began.
+  , eQueue :: !(Seq Queued)
+  , -- | The cut with MPD that is a yield's pause, and whether MPD was
+    -- playing when the yield was asked.
     eYield :: !(Maybe (JobId, Bool))
+  , -- | The card has been given to something else: the deck does not
+    -- open it, whatever MPD is doing, until MPD starts a stream again
+    -- or somebody asks for a cut.
+    eLent :: !Bool
+  , -- | Clients that asked for the card and are answered when it is
+    -- free, each with whether MPD was playing.
+    eCardWaiters :: ![(ClientId, Bool)]
   , eHolders :: !(M.Map ConnId Int)
   , eNextJob :: !Int
   , eNextSrc :: !Int
@@ -244,6 +263,8 @@ new cfg settings target now =
           , ePhase = Open
           , eQueue = Seq.empty
           , eYield = Nothing
+          , eLent = False
+          , eCardWaiters = []
           , eHolders = M.empty
           , eNextJob = 1
           , eNextSrc = 1
@@ -316,6 +337,7 @@ falling s = case srcEnv s of
 outputWanted :: Engine -> Bool
 outputWanted e =
   isStreaming e
+    && not (eLent e)
     && ( any (\s -> srcAvail s > 0) (M.elems (eSources e))
           || (eFeedOpen e && mpdPlaying e)
        )
@@ -540,7 +562,9 @@ take' now = \case
   ClientGone c -> modify $ \st ->
     st
       { eWaiters = [w | w@(c', _, _) <- eWaiters st, c' /= c]
-      , eQueue = Seq.filter (\(o, _, _, _) -> o /= FromClient c) (eQueue st)
+      , eCardWaiters = [w | w@(c', _) <- eCardWaiters st, c' /= c]
+      , -- A yield's pause stays: MPD must still be paused.
+        eQueue = Seq.filter (\q -> qOrigin q /= FromClient c || isJust (qYield q)) (eQueue st)
       }
   Link up -> linked up
   Report st block -> report st block
@@ -549,7 +573,11 @@ take' now = \case
   FeedOpened -> feedOpened
   FeedEnded -> feedEnded
   Drained -> drained
-  OutputClosed -> modify $ \st -> st {eOutput = Closed}
+  OutputClosed -> do
+    ws <- gets eCardWaiters
+    modify $ \st -> st {eOutput = Closed, eCardWaiters = []}
+    unless (null ws) $ journal "yield: the card is free"
+    forM_ ws $ \(c, was) -> emit (Answer c (yieldReply was))
 
 asked :: Origin -> Request -> M ()
 asked origin = \case
@@ -609,7 +637,8 @@ linked up = do
       e <- get
       modify $ \st -> st {eMpd = Nothing, eXfadeJob = Nothing, ePollOut = Nothing, ePollDue = Nothing}
       case ePhase e of
-        Running _ origin _ -> refuse origin "MPD went away"
+        -- A yield has had its answer already.
+        Running job origin _ -> unless (isStreaming e && fmap fst (eYield e) == Just job) $ refuse origin "MPD went away"
         _ -> pure ()
       abandonQueue "MPD went away"
       when (ePhase e /= Open) $ do
@@ -701,45 +730,79 @@ cut origin framing ls = do
   if not (eLink e)
     then refuse origin "MPD is not connected"
     else do
-      modify $ \st -> st {eQueue = eQueue st |> (origin, framing, Faded, ls)}
+      modify $ \st -> st {eQueue = eQueue st |> Queued origin framing ls Nothing}
       when (ePhase e == Open) runNext
 
 -- | Something else wants the card: AirPlay, through its hook or through
--- the multiroom coordinator. MPD is paused, and what sounds is taken
--- away over 'yieldMs', not along the fade out: nobody is listening to
--- this change, the video that wants the card is waiting for it, and a
--- renderer that is kept waiting starts out of step with its picture.
--- Cuts still waiting their turn are refused, since any of them would
--- start MPD playing into a card that is no longer the deck's. A cut
--- already with MPD is waited for, but what it left fading is hurried at
--- once.
+-- the multiroom coordinator. A hard cut. Every sound stops where it is,
+-- with no fade of any length; the card is dropped, what it still held
+-- thrown away; and the client is answered the moment the card is free.
+-- None of that waits for MPD. MPD is paused as well. Cuts still waiting
+-- their turn are refused, since any of them would start MPD playing
+-- again, and the pause puts MPD back to what the room was hearing when
+-- the sound stopped, so the resume picks up there.
+-- Until MPD starts a stream again or a cut is asked for, the deck leaves
+-- the card alone.
+--
+-- Leveling, the deck has no sound and no card: the yield is MPD's own
+-- pause, which is a hard cut and closes the card, and is answered when
+-- MPD has.
 yield :: ClientId -> M ()
 yield c = do
   e <- get
-  if not (eLink e)
-    then refuse (FromClient c) "MPD is not connected"
-    else do
-      abandonQueue "the card was given to something else"
-      modify $ \st -> st {eQueue = Seq.singleton (FromClient c, Bare, Abrupt, ["pause 1"])}
-      if ePhase e == Open then runNext else when (isStreaming e) hurry
+  let was = mpdPlaying e
+      -- With a cut already with MPD, what the room hears is about to be
+      -- something else, and MPD is paused where that cut leaves it.
+      resumeAt = if ePhase e == Open then heard e else Nothing
+  abandonQueue "the card was given to something else"
+  when (isStreaming e) $ do
+    silence
+    modify $ \st -> st {eLent = True}
+    case eOutput e of
+      Closed -> do
+        journal "yield: the card was free already"
+        emit (Answer c (yieldReply was))
+      _ -> do
+        journal "yield: hard cut, the card is dropped"
+        modify $ \st -> st {eOutput = Closing, eCardWaiters = eCardWaiters st <> [(c, was)]}
+        emit DropOutput
+  if eLink e
+    then do
+      modify $ \st -> st {eQueue = Seq.singleton (Queued (FromClient c) Bare ["pause 1"] (Just (was, resumeAt)))}
+      when (ePhase e == Open) runNext
+    else unless (isStreaming e) $ refuse (FromClient c) "MPD is not connected"
 
--- | Every sound but the one still waiting for MPD's stream is gone in
--- 'yieldMs'.
-hurry :: M ()
-hurry = do
+-- | Every sound is gone, now. The source taking MPD's stream goes too if
+-- it has taken any, and what MPD sends from here on is discarded until
+-- the yield's pause has run and the pipe is drained.
+silence :: M ()
+silence = do
   e <- get
-  forM_ [sid | sid <- M.keys (eSources e), eIntake e /= Into sid] (detach Solo (msFrames e yieldMs))
+  let keep sid s = eIntake e == Into sid && srcArrived s == 0
+      gone = [sid | (sid, s) <- M.toList (eSources e), not (keep sid s)]
+      intakeGone = case eIntake e of
+        Into sid -> sid `elem` gone
+        _ -> False
+  modify $ \st -> st {eSources = foldr M.delete (eSources st) gone}
+  forM_ gone (emit . Forget)
+  when intakeGone $
+    if eLink e
+      then modify $ \st -> st {eIntake = Discarding}
+      else freshSource
 
 refuse :: Origin -> B.ByteString -> M ()
 refuse origin why = case origin of
   FromPage c -> emit (Send c ("err " <> why))
   FromClient c -> emit (Answer c ("ACK [5@0] {} " <> why <> "\n"))
 
+-- | Refuse every cut still waiting. A yield's pause is dropped without
+-- a word while streaming: its client was answered when the card came
+-- free.
 abandonQueue :: B.ByteString -> M ()
 abandonQueue why = do
-  q <- gets eQueue
+  e <- get
   modify $ \st -> st {eQueue = Seq.empty}
-  forM_ q $ \(origin, _, _, _) -> refuse origin why
+  forM_ (eQueue e) $ \x -> unless (isStreaming e && isJust (qYield x)) $ refuse (qOrigin x) why
 
 -- | Whether MPD is left sounding after commands, or silent: the last of
 -- them that decides it wins. A list that decides nothing leaves it as it
@@ -765,16 +828,18 @@ runNext = do
   e <- get
   case viewl (eQueue e) of
     EmptyL -> pure ()
-    (origin, framing, haste, ls) :< rest -> do
+    Queued origin framing ls yielding :< rest -> do
       -- What the commands mean is decided against what the room hears
       -- now, before the source it hears becomes a tail.
       let tr =
             if isStreaming e && framing /= Listed True
-              then translate (heard e) (fromMaybe emptyStatus' (eMpd e)) ls
+              then translate (maybe (heard e) snd yielding) (fromMaybe emptyStatus' (eMpd e)) ls
               else Translated ls Nothing
           law = if leavesSound (tLines tr) then Crossfade else Solo
           out = msFrames e (fadeOutMs e)
-      modify $ \st -> st {eQueue = rest}
+      -- Anything asked for after the card was lent means the deck is
+      -- wanted again.
+      modify $ \st -> st {eQueue = rest, eLent = eLent st && isJust yielding}
       -- A track playing out after MPD's stream ended (the end of the
       -- queue) is old sound once anything is asked for, and fades too.
       when (isStreaming e) $
@@ -788,18 +853,15 @@ runNext = do
           Into sid -> detach law out sid
           _ -> pure ()
         modify $ \st -> st {eIntake = Discarding}
-      -- A yield: whatever now fades, this cut's tails and any older
-      -- ones, is gone in 'yieldMs' instead.
-      when (isStreaming e && haste == Abrupt) hurry
       e' <- get
       let job = JobId (eNextJob e')
       modify $ \st ->
         st
           { eNextJob = eNextJob st + 1
           , ePhase = Running job origin (eNow st)
-          , eYield = if haste == Abrupt then Just (job, mpdPlaying e) else eYield st
+          , eYield = maybe (eYield st) (\(was, _) -> Just (job, was)) yielding
           }
-      journal ((if haste == Abrupt then "yield: " else "") <> "cut " <> B.unwords (map verbOf (tLines tr)))
+      journal ((if isJust yielding then "yield: " else "") <> "cut " <> B.unwords (map verbOf (tLines tr)))
       emit (Run job (DoCut (CutJob (tLines tr) framing (tResume tr))))
   where
     emptyStatus' = Status Stopped Nothing Nothing Nothing Nothing Nothing Nothing Nothing
@@ -901,10 +963,11 @@ finished job result = do
         forM_ (either (const Nothing) crStatus result) $ \st -> modify $ \x -> x {eMpd = Just st}
         case origin of
           FromPage c -> forM_ failure $ \why -> emit (Send c ("err " <> why))
-          FromClient c ->
-            if isStreaming e
-              then modify $ \st -> st {eWaiters = eWaiters st <> [(c, replyBytes, eNow st)]}
-              else emit (Answer c replyBytes)
+          FromClient c
+            -- A yield was answered when the card came free.
+            | isStreaming e && isJust yielded -> pure ()
+            | isStreaming e -> modify $ \st -> st {eWaiters = eWaiters st <> [(c, replyBytes, eNow st)]}
+            | otherwise -> emit (Answer c replyBytes)
         modify $ \st -> st {ePhase = Open}
         q <- gets eQueue
         intakeNow <- gets eIntake
@@ -970,7 +1033,9 @@ maybeRelease = do
 -- output itself), so the old one fades out under the new one.
 feedOpened :: M ()
 feedOpened = do
-  modify $ \st -> st {eFeedOpen = True}
+  -- MPD starting a stream is somebody playing music again: whatever had
+  -- the card is taken to be done with it.
+  modify $ \st -> st {eFeedOpen = True, eLent = False}
   e <- get
   case eIntake e of
     Into sid | Just s <- M.lookup sid (eSources e), srcArrived s > 0 -> do
@@ -1038,8 +1103,9 @@ patience :: M ()
 patience = do
   e <- get
   case ePhase e of
-    Running _ origin since | eNow e >= since + mpdPatience -> do
-      refuse origin "MPD did not answer"
+    Running job origin since | eNow e >= since + mpdPatience -> do
+      -- A yield has had its answer already.
+      unless (isStreaming e && fmap fst (eYield e) == Just job) $ refuse origin "MPD did not answer"
       abandonQueue "MPD did not answer"
       journal "MPD did not answer a cut"
       if isStreaming e
@@ -1103,8 +1169,9 @@ output = do
 -- playing is answered as soon as the new sound is being taken in, while
 -- the crossfade is still under way. A cut that leaves MPD paused or
 -- stopped is answered once the fade out is over and the card released,
--- so a renderer that paused MPD (the AirPlay hook) can open the card the
--- moment it has its answer.
+-- so a client that pauses MPD to use the card itself can open it the
+-- moment it has its answer. A yield is not answered here but when the
+-- card comes free ('OutputClosed').
 settleWaiters :: M ()
 settleWaiters = do
   e <- get

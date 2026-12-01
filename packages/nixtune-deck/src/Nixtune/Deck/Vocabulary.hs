@@ -11,7 +11,6 @@ module Nixtune.Deck.Vocabulary
   , SrcId (..)
   , Origin (..)
   , Framing (..)
-  , Haste (..)
 
     -- * Configuration
   , Config (..)
@@ -41,7 +40,6 @@ module Nixtune.Deck.Vocabulary
   , publishEvery
   , waiterPatience
   , marginMs
-  , yieldMs
   , yieldReply
   , shortestCrossfadeMs
   , naturalEndSlack
@@ -75,15 +73,6 @@ data Origin
     FromPage ConnId
   | -- | A client of the Conductor.
     FromClient ClientId
-  deriving stock (Eq, Show)
-
--- | How quickly a cut takes the old sound away.
-data Haste
-  = -- | Along the fade out, as a listener asked for it.
-    Faded
-  | -- | At once, for something that wants the card: 'yieldMs' and no
-    -- more.
-    Abrupt
   deriving stock (Eq, Show)
 
 -- | How a Conductor client framed its commands, which decides the shape
@@ -185,12 +174,6 @@ publishEvery = 1000
 waiterPatience :: Int
 waiterPatience = 15000
 
--- | How long a yield takes the sound away over. Too short to be heard
--- as a fade, long enough that the waveform is not broken off mid-swing,
--- which would be a click.
-yieldMs :: Int
-yieldMs = 30
-
 -- | What a client that asked for the card is answered: whether MPD was
 -- playing when it asked, in the shape of an MPD reply.
 yieldReply :: Bool -> B.ByteString
@@ -228,8 +211,9 @@ data Event
   | -- | A Conductor client sent commands that change what is audible.
     ClientCut ClientId Framing [B.ByteString]
   | -- | A Conductor client wants the card for something else (AirPlay):
-    -- MPD is paused, what sounds is cut, and the client is answered once
-    -- the card is free.
+    -- a hard cut. The sound stops where it is with no fade, the card is
+    -- dropped, and the client is answered as soon as the card is free,
+    -- without waiting for MPD, which is paused meanwhile.
     ClientYield ClientId
   | -- | A Conductor client went away.
     ClientGone ClientId
@@ -321,6 +305,9 @@ data Effect
     OpenOutput
   | -- | Stop writing the card and let it go.
     CloseOutput
+  | -- | Let the card go at once: what it still holds is thrown away,
+    -- not played out. For a yield.
+    DropOutput
   | -- | Leveling: the card's level in dB, or silence
     -- ('Nixtune.Deck.Level.muteDb').
     SetCard Double

@@ -924,10 +924,15 @@
 --        a. BUILT. Harry had asked for AirPlay to cut in, not fade: it is
 --           less to go wrong, and a DJ would not fade for it either.
 --           Anything that wants the card asks the Conductor with its own
---           command, nixtune_yield (`nixtune-deck yield`): MPD is paused,
---           what sounds is gone in 30 ms (no click, and too short to hear
---           as a fade), cuts still waiting are refused, and the answer
---           comes when the card is free, saying whether MPD was playing.
+--           command, nixtune_yield (`nixtune-deck yield`). It is a hard
+--           cut, corrected 2026-11-30 after the first build of this
+--           faded for 30 ms and played the card's buffer out, which
+--           Harry rejected: "One element doesn't fade in a hard cut."
+--           The sound stops where it is, the deck kills its aplay so the
+--           card's buffer is not played, cuts still waiting are refused,
+--           and the answer comes as soon as the card is free, saying
+--           whether MPD was playing. None of it waits for MPD, which is
+--           paused meanwhile and put back to what the room was hearing.
 --           The AirPlay hook uses it; with multiroom on, the coordinator
 --           uses it for an interruption of a room alone
 --           (nixtune-multiroom.allium, effect YieldMpd). The resume after

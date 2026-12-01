@@ -51,17 +51,16 @@
 # second resumes MPD only if the marker is there and
 # arbitration.resumeAfterRenderer is set.
 #
-# AirPlay gets the card with a cut, never a fade. With nixtune-deck
-# running (volume.nix) the first hook asks the deck's Conductor for the
-# card (`nixtune-deck yield`): MPD is paused, what was playing is gone in
-# 30 ms, and the hook returns as soon as the deck has let go of the card,
-# about a fifth of a second in all. The hook used to pause MPD with mpc,
-# which the deck fades like any pause, up to the whole Kissaten fade, and
-# shairport-sync waits for the hook. On the kitchen Pi (2026-11-29) a
-# video sent over AirPlay 2 would not start cleanly over playing music
-# that way. Nobody is choosing this change by ear, so there is nothing
-# for a fade to serve. The resume after AirPlay is an ordinary play and
-# fades in, since sound must never start abruptly from silence.
+# AirPlay gets the card with a hard cut. With nixtune-deck running
+# (volume.nix) the first hook asks the deck's Conductor for the card
+# (`nixtune-deck yield`): the music stops where it is, with no fade of
+# any length, the deck kills its aplay so the card's buffer is not
+# played out, and the hook returns as soon as the card is free, a few
+# hundredths of a second. The deck does not wait for MPD to do any of
+# that; MPD is paused meanwhile. The hook used to pause MPD with mpc,
+# which the deck fades like any pause, up to the whole Kissaten fade,
+# while shairport-sync waited for the hook. The resume after AirPlay is
+# an ordinary play and fades in.
 #
 # With seamless off the deck still answers the yield, by pausing MPD,
 # which holds the card itself and closes it on pause (close_on_pause in

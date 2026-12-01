@@ -74,12 +74,14 @@
 # The Conductor is also the one place that decides who has the card.
 # Something else that wants it (AirPlay, through its hook in airplay.nix
 # or through the multiroom coordinator) asks with the Conductor's own
-# command, nixtune_yield, which `nixtune-deck yield` sends. MPD is paused
-# and the sound is cut at once: gone in 30 ms, which is too short to hear
-# as a fade and long enough not to click. No fade, because nobody chose
-# this change by ear and a renderer kept waiting starts late. The answer
-# comes once the card is free, about a fifth of a second later (the
-# card's buffer plays out), and says whether MPD was playing.
+# command, nixtune_yield, which `nixtune-deck yield` sends. It is a hard
+# cut. The sound stops where it is, with no fade of any length; aplay is
+# killed, so what the card still held is not played; and the answer
+# comes as soon as the card is free, a few hundredths of a second, and
+# says whether MPD was playing. None of it waits for MPD, which is
+# paused meanwhile and put back to what the room was hearing, so the
+# music picks up from there afterwards. The deck then leaves the card
+# alone until MPD starts a stream again.
 #
 # ============================================================================
 # THE PAGES' SIDE DOOR

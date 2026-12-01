@@ -12,8 +12,9 @@
 -- The card is written through aplay, one process for as long as there
 -- is sound, reading raw samples on its standard input. aplay owns the
 -- card's buffer, recovers from an underrun by itself, and lets go of the
--- card when its input ends, which is how the deck hands the card to
--- AirPlay or to a multiroom player.
+-- card when its input ends, once it has played out what it holds. For a
+-- hard cut (AirPlay taking the card) aplay is killed instead, and what
+-- it held is not played.
 module Nixtune.Deck.Mixer
   ( Sample (..)
   , sampleBytes
@@ -28,6 +29,7 @@ module Nixtune.Deck.Mixer
   , CardOut
   , newCardOut
   , cardOpen
+  , cardDrop
   , cardIsOpen
   , cardWrite
   , cardClose
@@ -212,16 +214,17 @@ data Card = Card
     cardBufferUs :: Int
   }
 
--- | The card, and the aplay writing it while there is sound.
-data CardOut = CardOut Card (IORef (Maybe (Handle, ProcessHandle)))
+-- | The card, the aplay writing it while there is sound, and any aplay
+-- that has been told to finish and is still playing out its buffer.
+data CardOut = CardOut Card (IORef (Maybe (Handle, ProcessHandle))) (IORef (Int, [(Int, ProcessHandle)]))
 
 -- | The card, not yet open.
 newCardOut :: Card -> IO CardOut
-newCardOut card = CardOut card <$> newIORef Nothing
+newCardOut card = CardOut card <$> newIORef Nothing <*> newIORef (0, [])
 
 -- | Start aplay. False if it could not be started.
 cardOpen :: CardOut -> IO Bool
-cardOpen (CardOut Card {..} ref) = do
+cardOpen (CardOut Card {..} ref _) = do
   let args =
         [ "-q"
         , "-D"
@@ -252,11 +255,11 @@ cardOpen (CardOut Card {..} ref) = do
 
 -- | Whether aplay is running.
 cardIsOpen :: CardOut -> IO Bool
-cardIsOpen (CardOut _ ref) = maybe False (const True) <$> readIORef ref
+cardIsOpen (CardOut _ ref _) = maybe False (const True) <$> readIORef ref
 
 -- | Write a block. False if aplay has gone; it is then closed.
 cardWrite :: CardOut -> BS.ByteString -> IO Bool
-cardWrite out@(CardOut _ ref) bs = do
+cardWrite out@(CardOut _ ref _) bs = do
   m <- readIORef ref
   case m of
     Nothing -> pure False
@@ -269,12 +272,34 @@ cardWrite out@(CardOut _ ref) bs = do
 -- | End aplay's input; aplay plays what it has and exits, and then the
 -- card is free and the action runs.
 cardClose :: CardOut -> IO () -> IO ()
-cardClose (CardOut _ ref) after = do
+cardClose (CardOut _ ref ending) after = do
   m <- readIORef ref
   writeIORef ref Nothing
   case m of
     Nothing -> after
+    Just (h, ph) -> do
+      n <- atomicModifyIORef' ending (\(k, ps) -> ((k + 1, (k, ph) : ps), k))
+      void $ forkIO $ do
+        _ <- try (hClose h) :: IO (Either SomeException ())
+        _ <- try (waitForProcess ph) :: IO (Either SomeException ExitCode)
+        atomicModifyIORef' ending (\(k, ps) -> ((k, filter ((/= n) . fst) ps), ()))
+        after
+
+-- | Let the card go at once, for a hard cut: aplay is killed, so what
+-- the card still held is not played, and the action runs when the card
+-- is free. An aplay that was already playing out its buffer after
+-- 'cardClose' is killed too; the action given to that close still runs,
+-- so this one's does not run a second time for it.
+cardDrop :: CardOut -> IO () -> IO ()
+cardDrop (CardOut _ ref ending) after = do
+  (_, old) <- readIORef ending
+  forM_ old $ \(_, ph) -> try (terminateProcess ph) :: IO (Either SomeException ())
+  m <- readIORef ref
+  writeIORef ref Nothing
+  case m of
+    Nothing -> when (null old) after
     Just (h, ph) -> void $ forkIO $ do
+      _ <- try (terminateProcess ph) :: IO (Either SomeException ())
       _ <- try (hClose h) :: IO (Either SomeException ())
       _ <- try (waitForProcess ph) :: IO (Either SomeException ExitCode)
       after

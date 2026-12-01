@@ -310,45 +310,72 @@ spec = do
       wOutput w2 `shouldBe` False
 
   describe "a yield of the card (AirPlay)" $ do
-    it "cuts the sound in 30 ms and frees the card, however long the fade is set" $ do
-      let w0 = playing defaultSetup {suSettings = kissatenOn {fadeMs = 12000}}
-          -- 300 ms: MPD's answer, the 30 ms, and the card's buffer.
-          w = ticks 30 (yields 7 w0)
-          since = drop (length (blocks w0)) (blocks w)
-          sounding = [b | b <- since, any (\(_, _, a, _) -> a > 0) (bEntries b)]
-      rules w `shouldBe` []
-      length sounding `shouldSatisfy` (<= 3)
+    let sounding' bs = [bTime b | b <- bs, any (\(_, _, a, _) -> a > 0) (bEntries b)]
+    it "is a hard cut: not one more block sounds, the card is dropped, and it does not wait for MPD" $ do
+      -- A 12 s fade is set, and MPD takes 2.5 s to answer the pause.
+      let w0 = playing defaultSetup {suSettings = kissatenOn {fadeMs = 12000}, suLatencies = [2500]}
+          w = ticks 3 (yields 7 w0)
+      sounding' (drop (length (blocks w0)) (blocks w)) `shouldBe` []
+      wDrops w `shouldBe` 1
       wOutput w `shouldBe` False
       wAnswers w `shouldBe` [(ClientId 7, "yielded: playing\nOK\n")]
-      filter (== ["pause 1"]) (wCutsRun w) `shouldBe` [["pause 1"]]
+      rules w `shouldBe` []
 
-    it "does not answer before the card is free" $ do
-      let w0 = playing defaultSetup {suLatencies = [200]}
-          w1 = ticks 10 (yields 7 w0)
-          w2 = ticks 60 w1
+    it "is answered when the card is free and not before" $ do
+      let w1 = yields 7 (playing defaultSetup)
+          w2 = ticks 2 w1
       wAnswers w1 `shouldBe` []
-      wOutput w2 `shouldBe` False
       wAnswers w2 `shouldBe` [(ClientId 7, "yielded: playing\nOK\n")]
 
-    it "hurries a fade already under way" $ do
+    it "pauses MPD as well, and leaves the card alone while MPD is slow to do it" $ do
+      let w0 = playing defaultSetup {suLatencies = [2500]}
+          steps = take 60 (drop 1 (iterate (ticks 5) (yields 7 w0)))
+          w = last steps
+      map wOutput steps `shouldSatisfy` all not
+      filter (== ["pause 1"]) (wCutsRun w) `shouldBe` [["pause 1"]]
+      map fst (wAnswers w) `shouldBe` [ClientId 7]
+      rules w `shouldBe` []
+
+    it "cuts a fade already under way" $ do
       let w0 = playing defaultSetup {suSettings = kissatenOn {fadeMs = 8000}}
           w1 = ticks 100 (pageCut ["pause"] w0)
           w = ticks 40 (yields 7 w1)
-          sounding = [b | b <- drop (length (blocks w1)) (blocks w), any (\(_, _, a, _) -> a > 0) (bEntries b)]
       rules w `shouldBe` []
-      length sounding `shouldSatisfy` (<= 3)
+      sounding' (drop (length (blocks w1)) (blocks w)) `shouldBe` []
+      wDrops w `shouldBe` 1
       wOutput w `shouldBe` False
       wAnswers w `shouldBe` [(ClientId 7, "yielded: silent\nOK\n")]
 
-    it "hurries both tracks of a crossfade while a skip is still with MPD" $ do
+    it "cuts both tracks of a crossfade while a skip is still with MPD" $ do
       let w0 = playing defaultSetup {suSettings = kissatenOn {fadeMs = 8000}, suLatencies = [300]}
           w1 = ticks 5 (pageCut ["next"] w0)
           w = ticks 120 (yields 7 w1)
-          late = [b | b <- drop (length (blocks w1) + 4) (blocks w), any (\(_, _, a, _) -> a > 0) (bEntries b)]
       rules w `shouldBe` []
-      late `shouldSatisfy` null
+      sounding' (drop (length (blocks w1)) (blocks w)) `shouldBe` []
       wOutput w `shouldBe` False
       map fst (wAnswers w) `shouldBe` [ClientId 7]
+
+    it "drops a card that was already playing out its buffer" $ do
+      -- The pause's fade has ended and the card is closing when the
+      -- yield comes.
+      let w0 = playing defaultSetup
+          closing = until (not . wOutput) (ticks 1) (client 3 ["pause"] w0)
+          w = ticks 3 (yields 7 closing)
+      wDrops w `shouldBe` 1
+      [a | (ClientId 7, a) <- wAnswers w] `shouldBe` ["yielded: silent\nOK\n"]
+
+    it "resumes from what the room was hearing when the sound was cut" $ do
+      let w0 = playing defaultSetup {suSettings = kissatenOn}
+          at = maybe (-1) snd (bTruth (last (blocks w0)))
+          w1 = ticks 100 (yields 7 w0)
+          w2 = ticks 300 (pageCut ["play"] w1)
+          resumed = [rs | b <- drop (length (blocks w1)) (blocks w2), (_, _, _, rs) <- bEntries b, not (null rs)]
+          firstFrame = case concat resumed of
+            (r : _) | spanSong r /= 0 -> Just (fromIntegral (spanStart r) / fromIntegral rate :: Double)
+            (_ : r : _) -> Just (fromIntegral (spanStart r) / fromIntegral rate)
+            _ -> Nothing
+      rules w2 `shouldBe` []
+      firstFrame `shouldSatisfy` maybe False (\t -> abs (t - at) < 0.1)
 
     it "refuses the cuts still waiting their turn, which would start MPD into a card that is gone" $ do
       let w0 = playing defaultSetup {suLatencies = [300]}

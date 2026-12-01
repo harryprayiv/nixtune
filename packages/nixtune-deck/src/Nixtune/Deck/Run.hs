@@ -378,6 +378,9 @@ effects env = mapM_ one
       CloseOutput -> case envCard env of
         Just card -> cardClose card (atomically (writeTQueue (envQueue env) (InEvent OutputClosed)))
         Nothing -> atomically (writeTQueue (envQueue env) (InEvent OutputClosed))
+      DropOutput -> case envCard env of
+        Just card -> cardDrop card (atomically (writeTQueue (envQueue env) (InEvent OutputClosed)))
+        Nothing -> atomically (writeTQueue (envQueue env) (InEvent OutputClosed))
       SetCard db -> forM_ (envWriter env) $ \w -> Card.writeDb w (isMute db) db
       Publish au -> atomically $ do
         writeTVar (envAudible env) (Just au)

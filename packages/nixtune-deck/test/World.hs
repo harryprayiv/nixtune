@@ -150,6 +150,8 @@ data World = World
   , wJobs :: [(Int, JobId, Work)]
   , wEvents :: [(Int, Event)]
   , wOutput :: Bool
+  , -- | How many times the card was dropped.
+    wDrops :: Int
   , wBlocks :: [Block]
   , wAudible :: Maybe Audible
   , wSent :: [(ConnId, B.ByteString)]
@@ -195,6 +197,7 @@ start su =
           , wJobs = []
           , wEvents = []
           , wOutput = False
+          , wDrops = 0
           , wBlocks = []
           , wAudible = Nothing
           , wSent = []
@@ -273,6 +276,8 @@ effects fx w0 = foldl one w0 fx
          in w {wBuffers = M.insert to back (M.insert from (Seq.fromList front) (wBuffers w)), wSplits = wSplits w <> [(from, to, k)]}
       OpenOutput -> w {wOutput = True}
       CloseOutput -> w {wOutput = False, wEvents = wEvents w <> [(wTime w + 150, OutputClosed)]}
+      -- Killed, not played out: free in the time a process takes to die.
+      DropOutput -> w {wOutput = False, wDrops = wDrops w + 1, wEvents = wEvents w <> [(wTime w + 10, OutputClosed)]}
       SetCard _ -> w
       Publish au -> w {wAudible = Just au}
       Journal _ -> w

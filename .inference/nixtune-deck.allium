@@ -34,7 +34,7 @@
 --
 -- REVISED 2026-11-30 (decision 48): THE CARD IS THE CONDUCTOR'S TO GIVE.
 -- Something else that wants the card (AirPlay) asks the Conductor for it
--- (rule Yield) and gets it with a cut, not a fade: on the kitchen Pi the
+-- (rule Yield) and gets it with a hard cut, no fade of any length: on the kitchen Pi the
 -- AirPlay hook's pause was faded like a listener's, up to the whole
 -- Kissaten fade, with shairport-sync waiting for it, and a video sent
 -- over AirPlay 2 would not start cleanly over playing music. The wait is
@@ -116,7 +116,9 @@ entity Deck {
     output: closed | opened | closing      -- aplay, and with it the card
     clock: Frames                          -- frames written to the card
     waiters: List<{client, answer, since}> -- Conductor clients owed an answer
-    yielding: {job, was_playing}?          -- the cut with MPD that is a yield (also while leveling)
+    yielding: {job, was_playing}?          -- the cut with MPD that is a yield's pause (also while leveling)
+    lent: Boolean                          -- the card has been given to something else; the deck does not open it
+    card_waiters: List<{client, was_playing}> -- clients that asked for the card, answered when it is free
     voices_sent: List<{songid, state}>?    -- what the pages were last told
 }
 
@@ -146,7 +148,7 @@ value Mark {
 value CutRequest {
     origin: page(Page) | client(Client)
     framing: bare | listed(ok: Boolean)
-    haste: faded | abrupt                  -- abrupt only for a yield
+    yield: {was_playing, resume_at: Heard?}?  -- only for a yield's pause
     lines: List<String>
 }
 
@@ -167,7 +169,7 @@ config {
     block: Duration = 10.milliseconds        -- one mix, while the card is open
     tick: Duration = 10.milliseconds         -- a leveling deck's level, stepped while it moves
     card_buffer: Duration = 150.milliseconds -- aplay's buffer (volume.nix bufferMs)
-    yield: Duration = 30.milliseconds        -- how long a yield takes the sound away over: too short to hear as a fade, long enough not to click
+    -- a yield has no length: it is a hard cut (rule Yield)
     pipe: Integer = 16384                    -- bytes the pipe from MPD is shrunk to
     margin: Duration = 500.milliseconds      -- lookahead beyond the longest fade: time for MPD's report of a new song
     shortest_crossfade: Duration = 300.milliseconds  -- a natural crossfade shorter than this is not made
@@ -362,8 +364,9 @@ contract Conductor {
         -- playing or silent) and the multiroom coordinator for an
         -- interruption of a room alone. Rule Yield. The answer is
         -- "yielded: playing" or "yielded: silent" (whether MPD was
-        -- playing when the yield ran) and OK, sent once the card is
-        -- free; or an ACK when MPD is not connected or did not answer.
+        -- playing when it was asked) and OK, sent as soon as the card is
+        -- free, without waiting for MPD. Leveling only: an ACK when MPD
+        -- is not connected or did not answer.
 
     @invariant IdleWakesForTheRoom
         -- An idle wanting player (or everything) also ends when the song
@@ -393,34 +396,76 @@ rule CutAsked {
         if not deck.link:
             Refuse(origin, "MPD is not connected")
         else:
-            deck.queue = deck.queue + [{origin, framing, faded, lines}]
+            deck.queue = deck.queue + [{origin, framing, null, lines}]
             if deck.phase = open: RunNext()
 }
 
 rule Yield {
-    -- Something else wants the card. MPD is paused and what sounds is
-    -- gone in config.yield, not along the fade out: nobody chose this
-    -- change by ear, and a renderer kept waiting starts late. Cuts still
-    -- waiting their turn are refused, since any of them would start MPD
-    -- playing into a card that is no longer the deck's. A cut already
-    -- with MPD is waited for, and what it left fading is hurried
-    -- meanwhile. Leveling, the yield is the pause alone: MPD holds the
-    -- card and closes it on pause.
+    -- Something else wants the card. A HARD CUT (Harry, 2026-11-30: "One
+    -- element doesn't fade in a hard cut"). Every sound stops where it
+    -- is, with no fade of any length; the card is dropped, so what it
+    -- still held is not played; and the client is answered the moment
+    -- the card is free. None of that waits for MPD. MPD is paused as
+    -- well: cuts still waiting their turn are refused, since any of
+    -- them would start MPD playing again, and the pause puts MPD back
+    -- to what the room was hearing when the sound stopped, so a resume
+    -- picks up there. With a cut already with MPD, MPD is paused where
+    -- that cut leaves it. The deck then leaves the card alone (lent)
+    -- until MPD starts a stream again or a cut is asked for.
+    --
+    -- Leveling, the deck has no sound and no card: the yield is MPD's
+    -- own pause, which is a hard cut and closes the card, answered when
+    -- MPD has.
     when: ClientYield(client)
+    let was = deck.mpd.state = play
+    let resume_at = if deck.phase = open then Heard() else null
     ensures:
-        if not deck.link:
-            Refuse(client, "MPD is not connected")
-        else:
-            for c in deck.queue: Refuse(c.origin, "the card was given to something else")
-            deck.queue = [{client(client), bare, abrupt, ["pause 1"]}]
+        for c in deck.queue: Refuse(c.origin, "the card was given to something else")
+        if deck.mode = streaming:
+            Silence()
+            deck.lent = true
+            if deck.output = closed:
+                Answer(client, Yielded(was)); Journal("yield: the card was free already")
+            else:
+                deck.output = closing
+                deck.card_waiters = deck.card_waiters + [{client, was}]
+                KillAplay()                 -- also one already playing out its buffer
+                Journal("yield: hard cut, the card is dropped")
+        if deck.link:
+            deck.queue = [{client(client), bare, {was, resume_at}, ["pause 1"]}]
             if deck.phase = open: RunNext()
-            else if deck.mode = streaming: Hurry()
+        else if deck.mode = leveling:
+            Refuse(client, "MPD is not connected")
 }
 
-rule Hurry {
-    when: Hurry()
+rule Silence {
+    -- Every source is forgotten, now, but one still waiting for MPD's
+    -- first sound. If the source taking MPD's stream goes, what MPD
+    -- sends from here on is discarded until the yield's pause has run
+    -- and the pipe is drained.
+    when: Silence()
     ensures:
-        for s in deck.sources where deck.intake != into(s): Detach(s, solo, config.yield)
+        for s in deck.sources where not (deck.intake = into(s) and s.arrived = 0): Forget(s)
+        if the intake's source went: deck.intake = if deck.link then discarding else into(FreshSource())
+}
+
+rule CardFreed {
+    when: OutputClosed()
+    ensures:
+        deck.output = closed
+        for w in deck.card_waiters: Answer(w.client, Yielded(w.was_playing))
+        if deck.card_waiters != []: Journal("yield: the card is free")
+        deck.card_waiters = []
+}
+
+rule Lent {
+    -- While lent the card is not wanted, whatever MPD is doing: MPD may
+    -- take seconds to pause, and the deck must not take the card back
+    -- from under AirPlay meanwhile.
+    when: every step
+    ensures:
+        OutputWanted() implies not deck.lent
+        deck.lent becomes false on FeedOpened and when a cut that is not a yield's pause runs
 }
 
 rule RunNext {
@@ -430,7 +475,7 @@ rule RunNext {
     -- What the commands mean is read against what the room hears NOW,
     -- before the source it hears becomes a tail (Translate).
     let t = if c.framing = listed(ok: true) then {lines: c.lines, resume: null}
-            else Translate(Heard(), deck.mpd, c.lines)
+            else Translate(if c.yield != null then c.yield.resume_at else Heard(), deck.mpd, c.lines)
     let law = if t.lines leave MPD sounding then crossfade else solo
     ensures:
         deck.queue = deck.queue.rest
@@ -440,9 +485,10 @@ rule RunNext {
             -- MPD is streaming: what it sends until it answers is old
             if deck.intake = into(s): Detach(s, law, FadeOut())
             deck.intake = discarding
-        if c.haste = abrupt:
-            Hurry()               -- every tail, this cut's and older ones, is gone in config.yield instead
-            deck.yielding = {job, was_playing: deck.mpd.state = play}
+        if c.yield != null:
+            deck.yielding = {job, was_playing: c.yield.was_playing}
+        else:
+            deck.lent = false
         -- with nothing streaming there is no old sound: the source
         -- waiting for sound keeps waiting, so a track started from
         -- silence keeps its first frame
@@ -454,8 +500,7 @@ rule RunNext {
 rule Detach {
     -- A source becomes a tail: it keeps playing from its own lookahead
     -- and fades out from the gain it has, along the law given, over the
-    -- length given (the fade out, or config.yield for a yield) or what
-    -- it holds, whichever is shorter. With nothing to fade (no sound
+    -- length given or what it holds, whichever is shorter. With nothing to fade (no sound
     -- held, already silent, the card closed) it is forgotten. A tail
     -- detached again starts over from the gain it has.
     when: Detach(s, law, over)
@@ -610,9 +655,8 @@ rule ClientAnswered {
     -- A cut that leaves MPD playing is answered as soon as the new sound
     -- is being taken in. One that leaves MPD paused or stopped is
     -- answered once nothing is fading and the card is free. A yield is
-    -- such a cut, so it is answered when AirPlay can open the card: with
-    -- its 30 ms and the card's buffer playing out, about a fifth of a
-    -- second after it was asked, plus the time MPD takes to pause.
+    -- not answered here: streaming, it was answered when the card came
+    -- free (rule CardFreed), and its pause's own answer goes to nobody.
     when: every step
     requires: deck.phase = open
     ensures:
@@ -868,13 +912,16 @@ invariant OneAuthority {
     true
 }
 
-invariant AYieldIsACut {
-    -- R6. After a yield, whatever was sounding (one track, both halves
-    -- of a crossfade, a pause's fade already under way) is silent within
-    -- 30 ms of the block it arrived in, at any fade setting; no jump
-    -- (R1) on the way. With MPD answering in 12 ms the card is closed and
-    -- the yield answered within 300 ms of the asking. Nothing asked for
-    -- before the yield opens the card again after it.
+invariant AYieldIsAHardCut {
+    -- R6. After a yield not one more block sounds: whatever was playing
+    -- (one track, both halves of a crossfade, a pause's fade already
+    -- under way) is gone with no fade. The card is dropped, not played
+    -- out, and the yield is answered when the card is free, however long
+    -- MPD takes to pause and whatever the fades are set to. The card
+    -- stays closed until MPD starts a stream again or a cut is asked
+    -- for. Measured with the real deck against a pretend MPD that takes
+    -- 1.5 s to pause: the card was free 23 ms after the asking, and
+    -- 10 ms of sound reached the card after it.
     true
 }
 
@@ -932,10 +979,14 @@ invariant BoundedWaits {
 --   a pause releases the card once the fade is done
 --   a Conductor client gets a skip answered as soon as the new sound is coming
 --   a Conductor client gets a pause answered once the sound has faded and the card is free
---   a yield cuts the sound in 30 ms and frees the card, with a 12 s fade set
---   a yield is not answered before the card is free
---   a yield hurries a fade already under way
---   a yield hurries both tracks of a crossfade while a skip is still with MPD
+--   a yield is a hard cut: not one more block sounds, the card is dropped, and it
+--     does not wait for MPD (12 s fade set, MPD 2.5 s to answer)
+--   a yield is answered when the card is free and not before
+--   a yield pauses MPD as well, and the card stays closed while MPD is slow to do it
+--   a yield cuts a fade already under way
+--   a yield cuts both tracks of a crossfade while a skip is still with MPD
+--   a yield drops a card that was already playing out its buffer
+--   a resume after a yield picks up from what the room was hearing when the sound was cut
 --   a yield refuses the cuts still waiting their turn
 --   a yield says silent when MPD was not playing, and leaves it so
 --   after a yield, play comes back with a fade in
@@ -976,7 +1027,7 @@ invariant BoundedWaits {
 -- playing, and a refusal. RequestsSpec: the protocol both ways and the stored
 -- line in both forms. TranslateSpec, MixerSpec (a split included): their
 -- own.
--- Twenty-three deliberate faults were each caught when the tests were last
+-- Twenty-five deliberate faults were each caught when the tests were last
 -- written (a script copies the package, puts one fault in, and runs the
 -- tests): no drain after a cut, a tail fading from full gain, no
 -- translation, no lookahead, new sound starting loud, the heard position
@@ -987,9 +1038,10 @@ invariant BoundedWaits {
 -- every new target, a skip's new sound by the solo law, a pause by the
 -- crossfade law, no voices, a prompt level too fast for half-decibel
 -- steps, sneak at an ordinary speed, a tail never forgotten, a yield
--- that does not hurry what fades, a yield behind a cut not hurrying what
--- fades, a yield keeping the cuts that wait, and a yield answered with
--- MPD's own answer.
+-- that leaves the sound to play, a yield that lets the card play out, a
+-- yield keeping the cuts that wait, the card opened again while it is
+-- lent, a resume from MPD's place and not the room's, and a yield
+-- answered again when MPD has paused.
 
 ------------------------------------------------------------
 -- Known issues
