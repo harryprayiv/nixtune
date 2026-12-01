@@ -39,6 +39,9 @@
 -- says what was wrong and why. Revised again the same day: P67, after
 -- P66, when the deck came to carry the sound and to stand in front of
 -- MPD (nixtune.allium decision 46). The page's code did not change.
+-- Revised again the same day: P68, after P67, with nixtune.allium
+-- decision 47: the glides, the voices, the LED display and the record
+-- that changes with the crossfade.
 --
 -- FACTS THIS SPEC IS WRITTEN AGAINST, checked 2026-10-31:
 --   - nixpkgs 6510408d builds mpd 0.24.15 with features = null, which
@@ -282,17 +285,52 @@
 --
 --   P21. TRACKS CAN BE PICKED. A click on a track row's body picks it:
 --       plain picks that row alone, ctrl/meta adds or removes it, shift
---       takes the run from the anchor. Picks are held by URI, so they
---       survive scrolling away and the rows being refetched, and a shift
---       run covers only rows the page holds (a row it has never fetched
---       has no URI). Any change to the columns, the query or the sort
---       clears the picks, because they belonged to the list that was
---       replaced. The row's own add control still queues that one track.
---       With picks, the bulk actions name their count ("Add 3") and act
---       on the picks in TABLE order, not click order, one `add` per URI.
---       With none, they act on the whole filter. With neither picks nor
---       a filter they are not offered, because they would mean the whole
---       library.
+--       takes the run from the anchor, shift with ctrl/meta adds that
+--       run. Any change to the columns, the query or the sort clears the
+--       picks, because they belonged to the list that was replaced. The
+--       row's own add control still queues that one track. With picks,
+--       the bulk actions name their count ("Add 3") and act on the picks
+--       in TABLE order, not click order. With none, they act on the
+--       whole filter. With neither picks nor a filter they are not
+--       offered, because they would mean the whole library.
+--
+--   P21a. PICKS ARE ROWS OF THE RESULT, NOT ROWS THE PAGE HOLDS.
+--       Corrected 2026-12-01. Picks were held as the URIs of fetched
+--       rows, and the add sent only the picked rows still in the held
+--       run. A shift run covered only held rows, a jump of the scrollbar
+--       dropped the run the picks were in, and the count above the list
+--       went on naming rows that were never sent. There was no select
+--       all.
+--         Picks are now runs of row numbers in the result's own
+--       numbering (module Picks): sorted, not touching. Select all (the
+--       check in the strip, or ctrl/meta A in the list) is the one run
+--       0..total; Escape clears. What is drawn and what is fetched have
+--       no bearing on what is picked.
+--         Turning picks into tracks is the add's job:
+--         a. every row picked is the whole filter, one command, and is
+--            the one way to act on the whole library with no filter
+--         b. to the queue: each run is `findadd <F> window a:b`
+--            (`searchadd any "" window a:b` with no filter), the same
+--            walk of the database the listing was, so row N is row N; a
+--            run of at most held_most rows that the page holds goes by
+--            URI. All one command list.
+--         c. to a playlist, or in album mode: the tracks are needed. If
+--            the page holds every picked row they are used; otherwise
+--            every run is fetched (`find <F> window a:b`, one command
+--            list on the lib link) and sent when the reply lands. More
+--            than config.album_fetch_limit picked rows to fetch is
+--            refused with the reason (P4). MPD has no exact add to a
+--            playlist by filter and window: searchaddpl folds case, so
+--            its rows are not the listing's rows.
+--         KnownIssue rows_move_during_a_scan: while MPD scans, rows not
+--       held can shift before the player counts to them.
+--
+--   P21b. THE NOTE UNDER THE STRIP IS ALWAYS AN ELEMENT. Corrected
+--       2026-12-01. It was added to the markup with the first add, which
+--       shifted the browser among its siblings; the renderer built a new
+--       browser whose track list sat at its top while the state held the
+--       old scroll position, so the list showed blank space after the
+--       first add made from a scrolled list.
 --
 --   P22. A SOCKET IS THE CANCEL. MPD cannot cancel a command it has
 --       started and answers one at a time per connection. When a column
@@ -823,12 +861,16 @@
 --       fills from left to right as the track plays. Both of the half
 --       circle's tones are the cover blurred to its colours, bright
 --       for played and dark for unplayed; nothing reads pixels.
+--       SUPERSEDED BY P68 b: the half circle and its fill are gone.
 --
 --   P63. THE PLAYHEAD IS IN THE QUEUE. The row that is playing is lit
 --       from its left as far as elapsed / duration, with a line at the
 --       place. While MPD is crossfading (less than status.xfade seconds
 --       left, playing, shuffle off) the next row has a playhead too,
 --       at (xfade - left) / its own duration.
+--       AMENDED BY P68 c: with a deck that streams, both playheads come
+--       from the deck's voices; the reckoning from xfade is kept for a
+--       host whose deck does not stream.
 --
 --   P64. THE TRACK LIST KEEPS ITS REF. A defect since P46: the table's
 --       heading row was added and removed as the list crossed
@@ -859,6 +901,8 @@
 --            MPD's crossfade set, when the drag or the knob is let go;
 --            a press of the key stores at once.
 --         e. The light behind the fader (P59) has this curve's outline.
+--       SUPERSEDED BY P68: the window and the key step through the glides;
+--       there is no order, pivot or drag.
 --
 -- Decision taken 2026-11-29, from the redesign failing in use. Built.
 --
@@ -911,7 +955,7 @@
 --
 --   P67. THE PAGE'S MPD CONNECTION GOES THROUGH THE DECK. The MPD bridge
 --       (websocat on 8600) reaches <mpd.port> as before, and on a host
---       with the deck that is the deck's front door (nixtune-deck.allium
+--       with the deck that is the deck's Conductor (nixtune-deck.allium
 --       contract Conductor), not MPD. Nothing in the page changed for it.
 --         a. `status` says the song the room hears and how far into it.
 --            MPD runs a few seconds ahead of the room while the deck
@@ -925,9 +969,62 @@
 --         c. P66 a stands: a change of what is audible still goes to the
 --            deck's side door as `cut K`, so `clear`, `add`, `play` is one
 --            crossfade. A transport command sent to MPD over the bridge
---            would be faded by the front door too, one command at a time.
+--            would be faded by the Conductor too, one command at a time.
 --         d. The level shown is still the deck's report (P66 b); `status`
 --            says the deck's target as volume.
+--
+-- Decision taken 2026-11-29, with nixtune.allium decision 47. Built.
+--
+--   P68. THE PAGE SHOWS THE CROSSFADE AND CHOOSES THE GLIDE.
+--       SUPERSEDES P65 a to e and P62's half circle; AMENDS P58 b, P59,
+--       P63 and P66 c.
+--         a. THE GLIDE. The key in the middle of the fade knob and the
+--            window beside it both step to the next of config.glides and
+--            round to the first, sending `glide NAME`. The window draws
+--            the glide, level against time, with its name; the light
+--            behind the fader (P59) has its outline while Kissaten mode is
+--            on, and a straight taper otherwise. There is no drag in the
+--            window. The fade knob is the crossfade's length, as before,
+--            and the crossfade's shape is not chosen: the deck fades in
+--            equal power wherever two sounds overlap and with even
+--            loudness to and from silence (nixtune.allium decision 47 a).
+--         b. THE RECORD. The half of the disc out of the sleeve blurs as
+--            the track plays: a blur behind a mask that sweeps from the
+--            top round to the bottom, as far round as elapsed / duration.
+--            The label in the middle turns while MPD plays. Where the
+--            browser has no backdrop blur the swept part is darkened
+--            instead.
+--         c. THE QUEUE'S PLAYHEADS. While the deck streams it sends
+--            `voices`, one group per sound the room hears (nixtune-
+--            deck.allium DeckProtocol). Each row with a voice has a
+--            playhead at its elapsed / duration, counted on by the page's
+--            clock between reports, with the light's strength the voice's
+--            equal-power gain through its fade: the going row's dims as
+--            the coming row's brightens. A row is not shown as played
+--            while it has a voice.
+--         d. THE CHANGE. When the song the room hears changes, the record
+--            and the display turn from the old song into the new one over
+--            the longest time left in the coming voice's fade in or a
+--            going voice's fade out (300 ms to 12 s), or config.morph_ms
+--            with no voices. The old cover, label and blur fade out over
+--            the new ones; the new blur starts from nothing.
+--         e. THE DISPLAY. The title and the artist and album line are a
+--            row of LED cells in a monospaced face, one cell to each
+--            character as it is read (a letter with its accents, an emoji
+--            with its modifiers, a flag), two cells wide for the wide
+--            characters of Chinese, Japanese and Korean and for emoji. In
+--            a change each cell whose character changes flaps through a
+--            short run of characters drawn from both texts and lands on
+--            the new one, the cells going over one after another in
+--            reading order within the change's time; a cell that is the
+--            same in both stays still. Text holding a script that cannot
+--            sit in cells (Arabic, Hebrew, the Indic scripts, Thai, Khmer
+--            and the like) is one line in the same style and changes by a
+--            wipe in its reading direction. Screen readers get the text,
+--            not the cells. A line too long for its box fades out at its
+--            end instead of an ellipsis.
+--         f. The big record beside the queue (P62) has no gauge in its
+--            middle; the label turns there as on the small one.
 --
 -- IMPLEMENTATION STATUS on the youtube branch, 2026-10-31:
 --
@@ -1113,7 +1210,7 @@ contract MpdBridge {
     @invariant LoopbackOnly
         -- websocat and MPD listen on loopback; nginx proxies /ws. 6600
         -- on the LAN is mpd.exposeOnLan's business and not the page's.
-        -- With the deck, websocat's <mpd.port> is the deck's front door
+        -- With the deck, websocat's <mpd.port> is the deck's Conductor
         -- and MPD is behind it (P67).
 
     @invariant NoRoleEnforcement
@@ -1135,7 +1232,7 @@ contract Deck {
     release: () -> Unit
     kissaten: (on: Boolean) -> Unit
     fade: (ms: Integer) -> Unit
-    curve: (order: Integer, pivot: Integer) -> Unit
+    glide: (name: String) -> Unit                       -- P68 a
 
     @invariant NeverSetvolOnADeckHost
         -- When caps.volume_path is non-null the page never sends setvol.
@@ -1153,7 +1250,7 @@ contract Deck {
     @guidance
         -- nixtune-deck.allium contract DeckProtocol is the line protocol.
         -- Since P67 the page's MPD bridge also reaches the deck, at its
-        -- front door; this contract is the side door.
+        -- Conductor; this contract is the side door.
 }
 
 contract ArtCache {
@@ -1397,7 +1494,9 @@ entity Page {
     deck_level: { target: Integer, sounding: Integer, cutting: Boolean }?
     -- P39, P40, P66 c.
     album_mode: Boolean = false         -- shown as Kissaten mode (P52); the deck's
-    kiss: { fade: Duration, order: Integer, pivot: Integer }  -- P65; the deck's
+    kiss: { fade: Duration, glide: String }  -- P68 a; the deck's
+    voices: List<{ songid: Integer, elapsed: Duration, duration: Duration?, state: coming | going | steady, fade: Duration, left: Duration }>  -- P68 c
+    morph: { title: String, line: String, art: String?, sweep: Number, ms: Duration }?  -- P68 d: the song being left
     column_order: List<Axis>            -- P53; genre, artist, album to begin
     album_pending: Boolean = false
     dest: DestKind = to_queue
@@ -1562,7 +1661,7 @@ entity TrackTable {
     gen: Integer
     sort: TrackSort?
     vp: Viewport
-    picked: Set<String>
+    picked: Picks
     anchor: Integer?
     source: RowSource = windowed
 }
@@ -1659,7 +1758,8 @@ config {
     hold_step_fast: Number = 12.0
     hold_fast_after: Integer = 12
     min_share: Number = 0.15                 -- P36
-    album_fetch_limit: Integer = 4000        -- P39
+    album_fetch_limit: Integer = 4000        -- P39, P21a c
+    held_most: Integer = 64                  -- P21a b
     bar_wide_breakpoint: String = "56rem"    -- P30
     scan_poll_every: Duration = 10.seconds
     volume_floor: Integer = 1
@@ -1668,8 +1768,8 @@ config {
     volume_send_interval: Duration = 60.milliseconds  -- P49
     hold_most_steps: Integer = 300                    -- P66 d
     kiss_fades: List<Integer> = [500, 750, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000, 10000, 12000]  -- P58, ms
-    kiss_orders: List<String> = ["linear", "quad", "cubic", "quart", "quint"]  -- P65
-    curve_stop_distance: Number = 16.0                -- P65, pixels
+    glides: List<String> = ["sneak", "straight", "ease", "settle", "linger"]  -- P68 a
+    morph_ms: Duration = 700.milliseconds             -- P68 d, with no voices
     col_swap_distance: Number = 42.0                  -- P53, pixels
     table_width: Number = 700.0                       -- P46
     table_row_height: Number = 30.0
@@ -2215,17 +2315,30 @@ rule TrackSorted {
 rule TrackPicked {
     when: PickTrack(row, modifier)
     let t = library.tracks
-    let s = t.held.rows[row - t.held.from]
-    requires: s != null
+    requires: row >= 0 and row < t.total
     ensures:
         t.picked =
-            if modifier = shift: UrisOfHeldRows(t.anchor or row, row)
-            else if modifier = toggle: Toggled(s.uri, t.picked)
-            else: {s.uri}
-        t.anchor = if modifier = shift: t.anchor or row else: row
+            if modifier = shift_toggle: RunAdded(t.anchor or row, row, t.picked)
+            else if modifier = shift: Run(t.anchor or row, row)
+            else if modifier = toggle: RowToggled(row, t.picked)
+            else: Run(row, row)
+        t.anchor = if modifier = shift or modifier = shift_toggle: t.anchor or row else: row
 
     @guidance
-        -- P21. On the guest page there is no picking (P15).
+        -- P21, P21a. The row need not be held: a pick is a row number.
+        -- On the guest page there is no picking (P15).
+}
+
+rule AllTracksPicked {
+    when: PickAll()
+    requires: library.tracks.total > 0
+    ensures:
+        library.tracks.picked = Run(0, library.tracks.total - 1)
+        library.tracks.anchor = 0
+
+    @guidance
+        -- P21a. The check in the strip, or ctrl/meta A with the focus in
+        -- the track list. Escape there is ClearPicks.
 }
 
 rule PicksCleared {
@@ -2414,26 +2527,46 @@ rule TracksAdded {
     when: AddFromTable(play)
     requires: page.role = host or (page.dest = to_queue and not play)
     requires: page.dest = to_queue or not play
-    let picks = library.tracks.picked
+    let t = library.tracks
+    let picks = t.picked
     let F = TrackFilter(library)
+    let whole = picks.count = 0 or picks = Run(0, t.total - 1)
     ensures:
         if picks.count = 0 and F = null:
             Nothing()
-        else if page.album_mode and picks.count = 0:
-            if library.tracks.total > config.album_fetch_limit:
+        else if whole and page.album_mode:
+            if t.total > config.album_fetch_limit:
                 Said("album mode refuses more than album_fetch_limit tracks")
             else:
                 page.album_pending = true
-                Sent(lib, Request{kind: album_fetch, gen: library.tracks.gen},
-                     "find " + Quote(F) + " window 0:" + config.album_fetch_limit)
-        else if page.album_mode:
-            Delivered(AlbumOrder(HeldRows(picks)), play)
-        else if picks.count > 0:
-            Delivered(InTableOrder(picks), play)
-        else if page.dest = to_queue:
-            SentAsList(cmd, (if play then ["clear"] else []) + ["findadd " + Quote(F)] + (if play then ["play"] else []))
+                Sent(lib, Request{kind: album_fetch, gen: t.gen, albums: true},
+                     Finder(F) + " window 0:" + config.album_fetch_limit)
+        else if whole and page.dest = to_queue:
+            SentAsList(cmd, (if play then ["clear"] else []) + [Adder(F)] + (if play then ["play"] else []))
+        else if whole:
+            Sent(cmd, "searchaddpl " + Quote(page.dest_playlist) + " " + (if F = null then "any \"\"" else Quote(F)))
+        else if not page.album_mode and page.dest = to_queue:
+            -- P21a b
+            SentAsList(cmd, (if play then ["clear"] else [])
+                + [for run in picks.runs:
+                     if Held(run) and run.count <= config.held_most: ["add " + Quote(s.uri) for s in HeldRows(run)]
+                     else: [Adder(F) + " window " + run.from + ":" + run.to]]
+                + (if play then ["play"] else []))
+        else if AllHeld(picks):
+            Delivered(if page.album_mode then AlbumOrder(HeldRows(picks)) else HeldRows(picks), play)
+        else if picks.count > config.album_fetch_limit:
+            Said("more picked rows than album_fetch_limit to fetch")
         else:
-            Sent(cmd, "searchaddpl " + Quote(page.dest_playlist) + " " + Quote(F))
+            -- P21a c
+            page.album_pending = true
+            SentAsList(lib, Request{kind: album_fetch, gen: t.gen, albums: page.album_mode},
+                       [Finder(F) + " window " + run.from + ":" + run.to for run in picks.runs])
+
+    @guidance
+        -- Finder(F) is `find <F>`, or `search any ""` with no filter;
+        -- Adder(F) is `findadd <F>`, or `searchadd any ""`. Each pair
+        -- walks the database the same way, which is what makes a row
+        -- number mean the same track in the listing and in the add.
 }
 
 rule AlbumFetchArrives {
@@ -2442,7 +2575,7 @@ rule AlbumFetchArrives {
     ensures:
         page.album_pending = false
         if request.gen = library.tracks.gen:
-            Delivered(AlbumOrder(ParseSongs(lines)), request.play)
+            Delivered(if request.albums then AlbumOrder(ParseSongs(lines)) else ParseSongs(lines), request.play)
         else:
             Said("the selection changed, so nothing was added")
 
@@ -2450,7 +2583,9 @@ rule AlbumFetchArrives {
         -- AlbumOrder is P39's arithmetic and performs nothing. Delivered
         -- sends one command list: `add <uri>` each for the queue, with
         -- `clear` before and `play` after when playing; `playlistadd
-        -- <name> <uri>` each for a playlist.
+        -- <name> <uri>` each for a playlist. The reply to a command list
+        -- of finds is their tracks end to end, which is the picks in
+        -- table order.
 }
 
 rule DestChosen {
@@ -2500,7 +2635,9 @@ rule RowActed {
         --   a folder             add <uri> (position not supported for
         --                        a directory; Play next on a folder
         --                        uses findadd "(base '<uri>')" position +0)
-        --   picked tracks        add <uri> per pick in table order, or
+        --   picked tracks        as P21a for Add and Replace (TracksAdded);
+        --                        for the unbuilt Play next: add <uri> per
+        --                        pick in table order, or
         --                        addid <uri> +i for Play next, i counting
         --                        from 0, so they land after the current
         --                        song in table order
@@ -2827,11 +2964,11 @@ rule Cut {
 
 -- P66 c. Replaces KissatenTuned and KissatenCrossfade.
 rule KissatenAsked {
-    when: ToggleAlbumMode() or KissFadeSet(ms) or KissOrderStepped() or CurveDragged(stop, pivot)
+    when: ToggleAlbumMode() or KissFadeSet(ms) or GlideStepped()
     requires: page.role = host
     ensures:
         if page.deck_link:
-            DeckSent(one of "kissaten 0|1", "fade MS", "curve ORDER PIVOT")
+            DeckSent(one of "kissaten 0|1", "fade MS", "glide NAME")
         else if ToggleAlbumMode():
             page.album_mode = not page.album_mode   -- adds only: nothing to fade
 }
@@ -2839,10 +2976,11 @@ rule KissatenAsked {
 rule DeckSaid {
     when: DeckLine(words)
     ensures:
-        if words = ["settings", k, fade, order, pivot]:
+        if words = ["settings", k, fade, glide]:
             page.album_mode = k = 1
-            if page.curve_drag = null:
-                page.kiss = { fade: fade, order: order, pivot: pivot }
+            page.kiss = { fade: fade, glide: glide }
+        if words.first = "voices":
+            page.voices = the groups of six that follow, each read as one voice
         if words = ["level", target, sounding, cutting]:
             page.deck_level = { target, sounding, cutting: cutting = 1 }
             if Draft{kind: volume} is within 1 of target and the sender is idle:
@@ -2958,9 +3096,18 @@ invariant NeverSetvolOnHelperHost {
 }
 
 invariant PicksBelongToTheList {
-    -- P21.
-    for p in library.tracks.picked:
-        WasHeldInGeneration(p, library.tracks.gen)
+    -- P21, P21a. A pick is a row of the current listing: the picks are
+    -- emptied when a listing starts, and cut to the result's length
+    -- when a short page shows the result ends sooner than counted.
+    for run in library.tracks.picked.runs:
+        run.from >= 0 and run.to <= library.tracks.total
+}
+
+invariant AnAddSendsEveryPick {
+    -- P21a. What an add sends is the picked rows, all of them, in
+    -- table order, whatever part of the result the page holds.
+    for add in AddsFromTable:
+        TracksSent(add) = RowsOfListing(library.tracks.picked, add.gen)
 }
 
 invariant StaleSocketEventsIgnored {
@@ -3040,8 +3187,7 @@ surface HostPage {
         SkipLetGo(direction)
         ToggleAlbumMode()
         KissFadeSet(ms)
-        KissOrderStepped()
-        CurveDragged(stop, pivot)
+        GlideStepped()
         SetBarTab(tab)
         VolumeTarget(level)
         KeyDown(key, focus)

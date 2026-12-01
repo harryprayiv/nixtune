@@ -12,6 +12,7 @@ import Browse
   , ColRow(..)
   , Tracks
   , activeAxis
+  , allPicked
   , axisLabel
   , columnOf
   , hasRail
@@ -441,7 +442,6 @@ tagColumn st axis =
       , HE.onClick \_ -> JumpTo axis l
       ]
       [ HH.text l ]
-
 -- | One track in the tag browser's list, where a row is a thing to pick
 -- | as well as a thing to queue.
 -- |
@@ -455,7 +455,8 @@ tagColumn st axis =
 -- |
 -- | The body of the row selects: plain picks it alone, the platform's
 -- | modifier adds or removes it, shift takes the run from the last row
--- | picked. The plus at the end sends that one track wherever adds are
+-- | picked, whether or not the rows in between have been scrolled past.
+-- | The plus at the end sends that one track wherever adds are
 -- | going, so the quickest path is unchanged and the slower path of
 -- | gathering a few tracks and adding them together exists beside it.
 trackRow :: forall m. State -> Tracks -> Int -> Song -> H.ComponentHTML Action () m
@@ -470,7 +471,7 @@ trackRow st t row s =
     -- same markup.
     , HH.button
         [ cls "grow cells"
-        , HP.title "Click to select, ctrl or cmd click to add to the selection, shift click for a run"
+        , HP.title "Click to select, ctrl or cmd click to add to the selection, shift click for a run, ctrl or cmd A for all"
         , HE.onClick (ChooseTrack row)
         ]
         [ HH.span [ cls "c-title" ] [ HH.text (Mpd.songTitle s) ]
@@ -489,7 +490,7 @@ trackRow st t row s =
         [ iconSized "sm" "plus" ]
     ]
   where
-  on = isPicked t s
+  on = isPicked t row
 
 -- | The headings over the table. Same cells, same widths, as a row.
 trackHead :: forall w i. HH.HTML w i
@@ -523,15 +524,31 @@ statusStrip st =
   [ HH.div [ cls "row-actions trackhead status" ]
       ( [ HH.span [ cls "crumb-static" ] [ HH.text (trackScope br) ]
         , HH.span [ cls "count" ]
-            [ HH.text (if picked > 0 then show picked <> " of " <> show total <> " selected" else show total <> " songs") ]
+            [ HH.text
+                ( if picked > 0 && allPicked t then "All " <> show total <> " selected"
+                  else if picked > 0 then show picked <> " of " <> show total <> " selected"
+                  else show total <> " songs"
+                )
+            ]
         , HH.div [ cls "grow-space" ] []
         ]
           <> (if st.albumMode then [ HH.span [ cls "savedchip albumchip", HP.title "Kissaten mode is on (the disc in the bar below): adds go in as whole albums, each track once, its best copy, in playing order" ] [ iconSized "sm" "album" ] ] else [])
+          <> pickAll
           <> destSelect
           <> bulk
       )
   ]
-    <> maybe [] (\n -> [ HH.p [ cls "note libnote" ] [ HH.text n ] ]) st.libNote
+    -- The note is always an element here, empty and not drawn when
+    -- there is nothing to say. If it came and went, the browser after
+    -- it would change position among its siblings, the renderer would
+    -- build a new browser, and the new track list would sit at its top
+    -- while the state still said where the old one was scrolled to:
+    -- the first add after scrolling left the list showing blank space.
+    <>
+      [ HH.p
+          ([ cls "note libnote" ] <> (if isJust st.libNote then [] else [ HP.style "display:none" ]))
+          [ HH.text (fromMaybe "" st.libNote) ]
+      ]
   where
   br = st.browser
   t = br.tracks
@@ -558,12 +575,25 @@ statusStrip st =
     _ -> saved
   saved = map _.name st.saved
 
-  -- With rows picked the buttons act on exactly those. With none they
-  -- act on the whole filter rather than on the rows that happen to be
-  -- loaded, so adding four artists does not stop at two hundred
-  -- tracks. With nothing picked and no filter they would mean "the
-  -- entire library", which nobody wants by accident, so they are not
-  -- offered at all.
+  -- Select all picks every track the list is of, however few of them
+  -- have been fetched (Picks). It is not offered once they all are.
+  pickAll =
+    if total == 0 || allPicked t then []
+    else
+      [ HH.button
+          [ cls "ghost"
+          , HP.title ("Select all " <> show total <> " (ctrl or cmd A in the list)")
+          , HE.onClick \_ -> PickAllTracks
+          ]
+          [ iconSized "sm" "check" ]
+      ]
+
+  -- With rows picked the buttons act on exactly those, fetched or not
+  -- (Tags.filterCommand). With none they act on the whole filter, so
+  -- adding four artists does not stop at two hundred tracks. With
+  -- nothing picked and no filter they would mean "the entire library",
+  -- which nobody wants by accident, so they are not offered at all:
+  -- select all first.
   picked = pickedCount t
   bulk
     | picked > 0 =
@@ -608,6 +638,9 @@ trackList st =
           , HP.ref tracksRef
           , HP.style (rowVar pitch <> ";flex-grow:" <> show ((1.0 - br.split) * 100.0))
           , HE.handler (EventType "scroll") ScrolledTracks
+          -- The rows are buttons, so a click in the list puts the focus
+          -- inside it and the keys pressed after that arrive here.
+          , HE.onKeyDown TrackKey
           ]
           body
       ]

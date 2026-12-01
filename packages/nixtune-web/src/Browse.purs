@@ -36,9 +36,12 @@ import Data.String (joinWith, toLower)
 import Data.String as String
 import Data.String.CodeUnits as CodeUnits
 import Data.String.Common (localeCompare)
+import Data.Traversable (traverse)
 import Filter as Filter
 import Mpd (Song)
 import Mpd as Mpd
+import Picks (Picks)
+import Picks as Picks
 
 -- | The three axes. AxArtist is the album artist.
 data Axis = AxGenre | AxArtist | AxAlbum
@@ -87,9 +90,10 @@ type Column =
 -- |             the song count from `stats` for the whole library, and
 -- |             corrected by any page that comes back short
 -- |   counted   whether total is known rather than awaited
--- |   picked    what the user has selected in the list, by URI rather
--- |             than by row, so a selection survives scrolling away and
--- |             back and the rows being refetched
+-- |   picked    what the user has selected in the list, as rows of the
+-- |             whole result (Picks) and not as the tracks the page
+-- |             happens to hold, so a selection can be all seventy
+-- |             thousand rows, or a run whose middle was never fetched
 -- |   anchor    the row a shift click extends from
 type Tracks =
   { rows :: Array Song
@@ -99,7 +103,7 @@ type Tracks =
   , counted :: Boolean
   , gen :: Int
   , vp :: Viewport
-  , picked :: Array String
+  , picked :: Picks
   , anchor :: Maybe Int
   }
 
@@ -167,7 +171,7 @@ emptyTracks height =
   , counted: false
   , gen: 0
   , vp: { top: 0.0, height }
-  , picked: []
+  , picked: Picks.none
   , anchor: Nothing
   }
 
@@ -504,7 +508,6 @@ spanBetween a b values = case Array.elemIndex a values, Array.elemIndex b values
 -- | with the platform's modifier means.
 toggled :: String -> Array String -> Array String
 toggled v vs = if Array.elem v vs then Array.filter (_ /= v) vs else Array.snoc vs v
-
 -- ---------------------------------------------------------------------
 -- Rows and the slice of them that is drawn
 
@@ -695,32 +698,62 @@ heldTo t = t.from + Array.length t.rows
 trackAt :: Tracks -> Int -> Maybe Song
 trackAt t row = Array.index t.rows (row - t.from)
 
-isPicked :: Tracks -> Song -> Boolean
-isPicked t s = Array.elem s.file t.picked
+-- | Whether a row of the result is picked. Asked by row and not by
+-- | track: what is picked is rows of the whole result (Picks), most of
+-- | which the page holds no track for.
+isPicked :: Tracks -> Int -> Boolean
+isPicked t row = Picks.has row t.picked
 
 -- | What a click on a track row selects.
 -- |
 -- | Plain picks that one row, the platform's modifier adds or removes
--- | it, and shift takes the run between the anchor and this row. A shift
--- | range covers the rows actually held: the user had to scroll past
--- | both ends to click them, so in practice that is the whole range, and
--- | a row the page has never seen is one it has no URI for.
-pickedBy :: Tracks -> Int -> Boolean -> Boolean -> Array String
-pickedBy t row shift extend = case trackAt t row of
-  Nothing -> t.picked
-  Just s
-    | shift -> rangeFrom (fromMaybe row t.anchor) row
-    | extend -> toggled s.file t.picked
-    | otherwise -> [ s.file ]
-  where
-  rangeFrom a b =
-    Array.nub (Array.mapMaybe (map _.file <<< trackAt t) (Array.range (min a b) (max a b)))
+-- | it, shift takes the run between the anchor and this row, and shift
+-- | with the modifier adds that run to what is picked. The run is rows
+-- | of the result, so it covers every row between the two whether or
+-- | not the page has fetched them.
+pickedBy :: Tracks -> Int -> Boolean -> Boolean -> Picks
+pickedBy t row shift extend
+  | row < 0 || row >= t.total = t.picked
+  | shift && extend = Picks.addBetween (fromMaybe row t.anchor) row t.picked
+  | shift = Picks.between (fromMaybe row t.anchor) row
+  | extend = Picks.toggle row t.picked
+  | otherwise = Picks.only row
 
 pickedCount :: Tracks -> Int
-pickedCount t = Array.length t.picked
+pickedCount t = Picks.count t.picked
 
--- | The picked tracks in the order the list shows them, so a queue built
--- | by selecting an album's second, fourth and fifth tracks arrives in
--- | that order rather than in the order they were clicked.
-inListOrder :: Tracks -> Array String
-inListOrder t = Array.filter (\u -> Array.elem u t.picked) (map _.file t.rows)
+-- | Whether every row of the result is picked.
+allPicked :: Tracks -> Boolean
+allPicked t = Picks.isEverything t.total t.picked
+
+-- | The tracks of one run of rows, when the page holds every one of
+-- | them.
+heldRun :: Tracks -> Picks.Run -> Maybe (Array Song)
+heldRun t r =
+  if r.from >= t.from && r.to <= heldTo t then Just (Array.slice (r.from - t.from) (r.to - t.from) t.rows)
+  else Nothing
+
+-- | The picked tracks in the order the list shows them, when the page
+-- | holds every one. Nothing when any picked row has not been fetched,
+-- | which is when the player has to be asked for them by row.
+pickedHeld :: Tracks -> Maybe (Array Song)
+pickedHeld t = map Array.concat (traverse (heldRun t) (Picks.runs t.picked))
+
+-- | One piece of what is picked, as it is sent to the player: tracks
+-- | the page holds, by URI, or a run of rows for the player to work out
+-- | from the same filter the list was made with.
+data Part = Held (Array Song) | Rows Picks.Run
+
+-- | A run this short is sent track by track when it is held. A longer
+-- | one is one command for the player however long it is.
+heldMost :: Int
+heldMost = 64
+
+-- | What is picked, in list order, as the fewest commands: a short run
+-- | the page holds goes by URI, anything else by its rows.
+pickedParts :: Tracks -> Array Part
+pickedParts t = map part (Picks.runs t.picked)
+  where
+  part r = case heldRun t r of
+    Just songs | r.to - r.from <= heldMost -> Held songs
+    _ -> Rows r

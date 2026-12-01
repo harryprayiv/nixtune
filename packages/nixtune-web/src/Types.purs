@@ -252,9 +252,11 @@ data Req
   -- name, so a reply for a playlist that is no longer open is dropped.
   | RSaved
   | RPlaylistSongs String
-  -- Every track a filter matches, for album mode to put in order: what
-  -- to do with the result, and the selection it belongs to.
-  | RAlbum { play :: Boolean, dest :: Dest, gen :: Int }
+  -- Tracks a press on Add or Play is waiting for: every track a filter
+  -- matches, for album mode to put in order, or the rows picked in the
+  -- track list that the page did not hold. What to do with the result,
+  -- the listing it belongs to, and whether album mode orders it.
+  | RAlbum { play :: Boolean, dest :: Dest, gen :: Int, albums :: Boolean }
   | RFire
 
 -- | One connection: its socket, whether MPD has greeted on it, and two
@@ -577,6 +579,10 @@ data Action
   -- adds or removes one, shift extends from the last row picked.
   | ChooseTrack Int MouseEvent
   | ClearTracks
+  -- Pick every track the list is of, and a key pressed in the list:
+  -- the platform's modifier with A does the same, Escape clears.
+  | PickAllTracks
+  | TrackKey KeyboardEvent
   | Scrolled Axis Event
   | ScrolledTracks Event
   -- The window changed size, or a view with lists in it was opened:

@@ -576,6 +576,8 @@ handle = case _ of
   JumpTo axis l -> Tags.jumpTo axis l
   ChooseTrack row ev -> Tags.chooseTrack row ev
   ClearTracks -> Tags.clearPicked
+  PickAllTracks -> Tags.pickAll
+  TrackKey ev -> Tags.trackKey ev
   Scrolled axis ev -> Tags.scrolled axis ev
   ScrolledTracks ev -> Tags.scrolledTracks ev
   AddFilter -> Tags.filterCommand false

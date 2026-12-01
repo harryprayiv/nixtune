@@ -25,7 +25,12 @@ import Browse
   , listCommand
   , modifyColumn
   , orElse
+  , Part(..)
+  , allPicked
   , pickedBy
+  , pickedCount
+  , pickedHeld
+  , pickedParts
   , pinFirst
   , railLetters
   , rightOf
@@ -49,15 +54,19 @@ import Data.Array as Array
 import Data.Foldable (for_)
 import Data.Int (toNumber)
 import Data.Int as Int
-import Data.Maybe (Maybe(..), fromMaybe, isNothing)
+import Data.Maybe (Maybe(..), fromMaybe, isNothing, maybe)
 import Effect.Aff.Class (class MonadAff)
 import Effect.Class (liftEffect)
 import Halogen as H
 import Mpd as Mpd
-import Net (busy, reopen, send, sendList, softly)
-import Types (BrowseMode(..), Conn(..), Dest(..), M, Req(..), albumFetchLimit, colRef, tracksRef)
+import Net (busy, linkOf, modifyLink, reopen, send, sendList, softly)
+import Picks as Picks
+import Types (BrowseMode(..), Conn(..), Dest(..), M, Req(..), State, albumFetchLimit, colRef, tracksRef)
 import Web.DOM.Element as Element
-import Web.Event.Event (Event, target)
+import Web.Event.Event (Event, preventDefault, target)
+import Web.Socket.WebSocket as WS
+import Web.UIEvent.KeyboardEvent (KeyboardEvent)
+import Web.UIEvent.KeyboardEvent as KE
 import Web.UIEvent.MouseEvent (MouseEvent)
 import Web.UIEvent.MouseEvent as MouseEvent
 
@@ -441,7 +450,6 @@ sync = do
   el <- H.getRef tracksRef
   for_ el \e -> liftEffect (Element.setScrollTop br.tracks.vp.top e)
   measure
-
 -- ---------------------------------------------------------------------
 -- The track list
 
@@ -468,7 +476,7 @@ loadTracks = do
     , counted = isNothing f
     , vp = t.vp { top = 0.0 }
     -- The selection belonged to the list that has just been replaced.
-    , picked = []
+    , picked = Picks.none
     , anchor = Nothing
     }
   el <- H.getRef tracksRef
@@ -561,13 +569,17 @@ tracks w block = do
       , rows = if w.from == heldTo u then u.rows <> page else u.rows
       , total = if short then reached else max u.total reached
       , counted = u.counted || short
+      -- A result that ends sooner than it was counted has no rows past
+      -- its end to be picked.
+      , picked = if short then Picks.within reached u.picked else u.picked
       }
     fetchAround
 
 -- | A click on a track row. Plain picks that row, the platform's
 -- | modifier adds or removes it, shift takes the run from the last row
--- | picked. The row's own plus still queues it on its own: this is for
--- | gathering a handful of tracks and queueing them together.
+-- | picked, and shift with the modifier adds that run. The row's own
+-- | plus still queues it on its own: this is for gathering tracks and
+-- | queueing them together.
 chooseTrack :: forall o m. MonadAff m => Int -> MouseEvent -> M o m Unit
 chooseTrack row ev = modifyTracks \t -> t
   { picked = pickedBy t row (MouseEvent.shiftKey ev) (MouseEvent.ctrlKey ev || MouseEvent.metaKey ev)
@@ -575,62 +587,176 @@ chooseTrack row ev = modifyTracks \t -> t
   }
 
 clearPicked :: forall o m. M o m Unit
-clearPicked = modifyTracks _ { picked = [], anchor = Nothing }
+clearPicked = modifyTracks _ { picked = Picks.none, anchor = Nothing }
+
+-- | Pick every track the list is of, fetched or not. It is one run of
+-- | rows, so it costs the same for ten tracks and for seventy thousand.
+pickAll :: forall o m. M o m Unit
+pickAll = modifyTracks \t -> if t.total > 0 then t { picked = Picks.everything t.total, anchor = Just 0 } else t
+
+-- | A key pressed with the track list in focus: the platform's modifier
+-- | and A picks everything, Escape picks nothing.
+trackKey :: forall o m. MonadAff m => KeyboardEvent -> M o m Unit
+trackKey ev
+  | (KE.ctrlKey ev || KE.metaKey ev) && (KE.key ev == "a" || KE.key ev == "A") = do
+      liftEffect (preventDefault (KE.toEvent ev))
+      pickAll
+  | KE.key ev == "Escape" = clearPicked
+  | otherwise = pure unit
+
+-- | The command that lists the tracks of a filter, and the one that
+-- | queues them. With no filter the list is the whole library, which
+-- | MPD only gives through a search for an empty needle. The two of a
+-- | pair walk the database the same way, so row N of the listing is row
+-- | N of the add: `find` with `findadd`, `search` with `searchadd`.
+finder :: Maybe String -> String
+finder = case _ of
+  Nothing -> "search any \"\""
+  Just e -> "find " <> Mpd.quote e
+
+adder :: Maybe String -> String
+adder = case _ of
+  Nothing -> "searchadd any \"\""
+  Just e -> "findadd " <> Mpd.quote e
+
+rowsOf :: Picks.Run -> String
+rowsOf r = " window " <> show r.from <> ":" <> show r.to
 
 -- | Send what the buttons above the list act on to where adds are
 -- | going: the tracks picked in the list when any are, and otherwise
 -- | everything the columns and the search narrow to.
 -- |
--- | Without album mode a selection is one `add` per track in the order
--- | they are listed, and a whole filter is one `findadd`, so four artists
--- | with thirty albums between them is one command and not nine hundred.
--- | For a playlist those are `playlistadd` and `searchaddpl`.
+-- | WHAT IS PICKED IS ROWS, NOT WHAT IS HELD. The page holds a few
+-- | hundred rows of the result. The picks are rows of the whole result
+-- | (Picks), and this is where they are turned into tracks:
 -- |
--- | With album mode the tracks themselves are needed, to choose between
--- | copies and to order what is left (Album). Picked rows are already
--- | held. A whole filter is fetched first, on the library connection, and
--- | queued when the reply lands (albumReply); a filter that matches more
--- | than albumFetchLimit tracks is refused with the reason, because
--- | nobody means "put my whole library in album order" by one press.
+-- |   every row picked    the same as nothing picked with a filter: one
+-- |                       command for the whole filter
+-- |   to the queue        each run of rows is one `findadd ... window`,
+-- |                       which the player works out from the filter the
+-- |                       list was made with; a short run the page holds
+-- |                       goes by URI. All of it is one command list.
+-- |   to a playlist, or   the tracks themselves are needed, so the runs
+-- |   in album mode       the page does not hold are fetched first, on
+-- |                       the library connection, and sent when the
+-- |                       reply lands (albumReply). MPD has no exact
+-- |                       add to a playlist by filter and row, and album
+-- |                       mode has to see the tracks to order them.
+-- |
+-- | Without album mode a whole filter is one `findadd`, so four artists
+-- | with thirty albums between them is one command and not nine hundred.
+-- | For a playlist it is `searchaddpl`.
+-- |
+-- | With album mode the tracks are needed to choose between copies and
+-- | to order what is left (Album). More than albumFetchLimit of them is
+-- | refused with the reason, because nobody means "put my whole library
+-- | in album order" by one press. The same limit holds for picked rows
+-- | that have to be fetched for a playlist.
+-- |
+-- | A LIBRARY SCAN MOVES ROWS. While MPD is scanning, tracks it adds or
+-- | drops shift every row after them, so a row the page has not fetched
+-- | can be a different track by the time the player counts to it. Rows
+-- | the page holds are sent by URI where that is possible and are not
+-- | affected.
 filterCommand :: forall o m. MonadAff m => Boolean -> M o m Unit
 filterCommand play = do
   st <- H.get
   let
     br = st.browser
     t = br.tracks
-    picked = Array.filter (\s -> Array.elem s.file t.picked) t.rows
-  case picked, trackFilter br of
-    [], Nothing -> pure unit
-    [], Just f
-      | st.albumMode ->
-          if t.total > albumFetchLimit then
-            note ("Album mode puts at most " <> show albumFetchLimit <> " tracks in order at once, and this is " <> show t.total <> ". Narrow it, or switch album mode off to add them as they are.")
-          else unless st.albumBusy do
-            H.modify_ _ { albumBusy = true, libNote = Just "Putting the albums in order." }
-            send Lib (RAlbum { play, dest: st.dest, gen: t.gen }) ("find " <> Mpd.quote f <> " window 0:" <> show albumFetchLimit)
-      | otherwise -> do
-          case st.dest of
-            -- Replacing what is playing goes through the ease (Net.softly);
-            -- adding to the end changes nothing anyone can hear.
-            ToQueue ->
-              if play then softly [ "clear", "findadd " <> Mpd.quote f, "play" ]
-              else send Cmd RFire ("findadd " <> Mpd.quote f)
-            ToPlaylist n -> send Cmd RFire ("searchaddpl " <> Mpd.quote n <> " " <> Mpd.quote f)
-          note (said st.dest play (show t.total <> (if t.total == 1 then " track" else " tracks")))
-    songs, _
-      | st.albumMode -> deliverAlbums st.dest play songs
-      | otherwise -> do
-          deliver st.dest play (map _.file songs)
-          note (said st.dest play (tally (Array.length songs)))
+    f = trackFilter br
+    n = pickedCount t
+    whole = n == 0 || allPicked t
+  if whole then wholeFilter st play (n > 0)
+  else if st.albumMode then gather st play true
+  else case st.dest of
+    ToPlaylist _ -> gather st play false
+    ToQueue -> do
+      let
+        lines = Array.concatMap
+          ( case _ of
+              Held songs -> map (\s -> "add " <> Mpd.quote s.file) songs
+              Rows r -> [ adder f <> rowsOf r ]
+          )
+          (pickedParts t)
+      if play then softly ([ "clear" ] <> lines <> [ "play" ]) else sendList Cmd lines
+      note (said st.dest play (tally n))
 
--- | Album mode's fetch came back. A reply for a selection that has
--- | since changed answers a press on a list that is no longer there.
-albumReply :: forall o m. MonadAff m => { play :: Boolean, dest :: Dest, gen :: Int } -> Array String -> M o m Unit
+-- | Everything the list is of. `asked` says the person picked every row,
+-- | which is the only way to act on the whole library with no filter.
+wholeFilter :: forall o m. MonadAff m => State -> Boolean -> Boolean -> M o m Unit
+wholeFilter st play asked = do
+  let
+    br = st.browser
+    t = br.tracks
+    f = trackFilter br
+  unless (isNothing f && not asked) do
+    if st.albumMode then
+      if t.total > albumFetchLimit then tooMany "Kissaten mode orders" t.total
+      else unless st.albumBusy do
+        H.modify_ _ { albumBusy = true, libNote = Just "Putting the albums in order." }
+        send Lib (RAlbum { play, dest: st.dest, gen: t.gen, albums: true }) (finder f <> " window 0:" <> show albumFetchLimit)
+    else do
+      case st.dest of
+        -- Replacing what is playing goes through the ease (Net.softly);
+        -- adding to the end changes nothing anyone can hear.
+        ToQueue ->
+          if play then softly [ "clear", adder f, "play" ]
+          else send Cmd RFire (adder f)
+        ToPlaylist name -> send Cmd RFire ("searchaddpl " <> Mpd.quote name <> " " <> maybe "any \"\"" Mpd.quote f)
+      note (said st.dest play (tally t.total))
+
+-- | Picked rows whose tracks are needed here: for a playlist, or for
+-- | album mode. When the page holds them all they are sent at once.
+-- | Otherwise every picked run is asked for by its rows, in one command
+-- | list, whose reply is the picked tracks in list order.
+gather :: forall o m. MonadAff m => State -> Boolean -> Boolean -> M o m Unit
+gather st play albums = do
+  let
+    t = st.browser.tracks
+    f = trackFilter st.browser
+    n = pickedCount t
+  case pickedHeld t of
+    Just songs -> pickedSongs st.dest play albums songs
+    Nothing
+      | n > albumFetchLimit -> tooMany (if albums then "Kissaten mode orders" else "A playlist takes") n
+      | otherwise -> unless st.albumBusy do
+          let
+            lines = map (\r -> finder f <> rowsOf r) (Picks.runs t.picked)
+            req = RAlbum { play, dest: st.dest, gen: t.gen, albums }
+          case linkOf Lib st of
+            Just k | k.ready -> do
+              H.modify_ _ { albumBusy = true, libNote = Just ("Fetching the " <> tally n <> " selected.") }
+              case lines of
+                [ one ] -> send Lib req one
+                _ -> do
+                  liftEffect do
+                    WS.sendString k.socket "command_list_begin"
+                    Array.foldM (\_ l -> WS.sendString k.socket l) unit lines
+                    WS.sendString k.socket "command_list_end"
+                  modifyLink Lib \l -> l { asked = Array.snoc l.asked req }
+            _ -> note "The player is not connected, so nothing was added."
+
+tooMany :: forall o m. String -> Int -> M o m Unit
+tooMany what n =
+  note (what <> " at most " <> show albumFetchLimit <> " tracks at once, and this is " <> show n <> ". Narrow it, or send it to the queue with Kissaten mode off, which has no limit.")
+
+pickedSongs :: forall o m. MonadAff m => Dest -> Boolean -> Boolean -> Array Mpd.Song -> M o m Unit
+pickedSongs dest play albums songs =
+  if albums then deliverAlbums dest play songs
+  else do
+    deliver dest play (map _.file songs)
+    note (said dest play (tally (Array.length songs)))
+
+-- | The tracks a press was waiting for came back: a whole filter for
+-- | album mode, or the picked rows. A reply for a list that has since
+-- | been replaced answers a press on a list that is no longer there.
+albumReply :: forall o m. MonadAff m => { play :: Boolean, dest :: Dest, gen :: Int, albums :: Boolean } -> Array String -> M o m Unit
 albumReply w block = do
   H.modify_ _ { albumBusy = false }
   t <- getTracks
-  if w.gen /= t.gen then note "The selection changed before the albums were in order, so nothing was added."
-  else deliverAlbums w.dest w.play (Mpd.parseSongs block)
+  if w.gen /= t.gen then note "The selection changed before the tracks came back, so nothing was added."
+  else pickedSongs w.dest w.play w.albums (Mpd.parseSongs block)
 
 -- | The fetch failed, or its connection went away.
 albumFailed :: forall o m. M o m Unit
