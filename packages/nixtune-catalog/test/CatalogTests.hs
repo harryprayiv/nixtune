@@ -1,5 +1,6 @@
 module Main (main) where
 
+import ApiSpec qualified
 import MachineSpec qualified
 import PaceSpec qualified
 import ProbeSpec qualified
@@ -16,3 +17,4 @@ main = hspec $ do
   WalkSpec.spec
   PsqlSpec.spec
   ReportSpec.spec
+  ApiSpec.spec

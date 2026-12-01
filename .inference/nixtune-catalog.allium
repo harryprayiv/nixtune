@@ -49,6 +49,7 @@ config {
     rescan: Duration = 30.minutes
     fetch_command: Path? = null
     fetch_intake: Path? = null              -- required with fetch_command
+    status_file: Path? = "/run/nixtune-catalog/catalog.prom"   -- null: none kept
 
     -- the program's own
     sample_every: Duration = 5.seconds      -- how often the machine is looked at
@@ -56,6 +57,7 @@ config {
     fetch_tries: Integer = 3
     longest_tag: Integer = 8192             -- bytes; a longer value is not kept
     network_readers: Integer = 2            -- most files read at once from a network mount
+    beat_every: Duration = 60.seconds       -- the status file is never older than this while alive
 }
 
 -- ---------------------------------------------------------------------
@@ -301,6 +303,42 @@ rule Arrived {
 }
 
 -- ---------------------------------------------------------------------
+-- The status file
+
+rule Status {
+    when: WalkEnds() or BatchStored() or PassEnds() or PaceChanged() or SampledWith(nothing_new, age >= config.beat_every)
+    requires: config.status_file != null
+    ensures:
+        WrittenWhole(config.status_file, Report{
+            files: for stage in {found, probed, failed, gone}: Count(File where stage = stage),
+            wanted: for state in {wanted, asked, arrived, failed}: Count(Wanted where state = state),
+            pace: if mode = closed then 0 else mode.percent,
+            last_pass: Meta["last_pass"] or 0,
+            written: now
+        })
+
+    @guidance
+        -- Added 2026-12-01. The database admits only the catalog's own
+        -- account over the local socket, so this file is how anything
+        -- else on the machine learns how far the catalog has got: the
+        -- node exporter's textfile collector, and a status bar.
+        -- Prometheus text, every stage and state always present with 0
+        -- for none. Written to a name beside it and renamed, so a reader
+        -- never sees half. A failure to write it is a line in the
+        -- journal and stops nothing.
+        -- PassEnds also writes Meta["last_pass"], so a restart keeps it.
+        -- While waiting for the next walk the machine is still sampled,
+        -- so the pace in the file stays true.
+}
+
+invariant AnOldStatusFileMeansStopped {
+    -- While the catalog runs, the file's `written` is within
+    -- beat_every plus one sample of now. A reader may take a file
+    -- several minutes old to mean the catalog is not running.
+    Running() implies now - StatusFile.written <= config.beat_every + config.sample_every
+}
+
+-- ---------------------------------------------------------------------
 -- The database
 
 invariant NoValueInAStatement {
@@ -335,6 +373,10 @@ invariant NoValueInAStatement {
 --   WalkSpec     audio by extension; name_crc; a tree with a link to a
 --                file, a link loop, hidden entries.
 --   PsqlSpec     COPY's text format round trip (property).
+--   ReportSpec   Status: every stage and state present, the three
+--                single values, lines Prometheus reads, no count below
+--                nothing, written whole with nothing left beside it, a
+--                path that cannot be written gives a line and no throw.
 --
 -- NOT in the build, run by hand on 2026-12-01 against PostgreSQL 16 and
 -- ffmpeg 6.1: one pass over real FLAC, MP3 and Ogg files with a name
@@ -342,7 +384,9 @@ invariant NoValueInAStatement {
 -- and an empty root (AMissingLibraryEmptiesNothing); a removed, a
 -- changed and a returned file; Fetch and Arrived through to `arrived`
 -- and to `failed` after three tries; the measured shares under Purse;
--- the switch to the idle share; nothing done outside the hours.
+-- the switch to the idle share; nothing done outside the hours; the
+-- status file after a pass, last_pass kept in meta, and a status path
+-- that cannot be written.
 
 -- ---------------------------------------------------------------------
 -- Known issues

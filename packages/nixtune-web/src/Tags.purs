@@ -7,6 +7,7 @@ module Tags where
 import Prelude
 
 import Album as Album
+import Canon as Canon
 import Browse
   ( Axis
   , Browser
@@ -54,7 +55,7 @@ import Data.Array as Array
 import Data.Foldable (for_)
 import Data.Int (toNumber)
 import Data.Int as Int
-import Data.Maybe (Maybe(..), fromMaybe, isNothing, maybe)
+import Data.Maybe (Maybe(..), fromMaybe, isJust, isNothing, maybe)
 import Effect.Aff.Class (class MonadAff)
 import Effect.Class (liftEffect)
 import Halogen as H
@@ -450,6 +451,7 @@ sync = do
   el <- H.getRef tracksRef
   for_ el \e -> liftEffect (Element.setScrollTop br.tracks.vp.top e)
   measure
+
 -- ---------------------------------------------------------------------
 -- The track list
 
@@ -545,7 +547,6 @@ trackCount gen block = do
   when (gen == t.gen) do
     modifyTracks _ { total = Mpd.parseCount block, counted = true }
     fetchAround
-
 -- | One page of tracks. Appended when it is the next page of the held
 -- | run; a page for a selection that has since changed, or for a run
 -- | that has since been abandoned, answers a request nobody is asking
@@ -764,8 +765,19 @@ albumFailed = H.modify_ \st -> if st.albumBusy then st { albumBusy = false, libN
 
 deliverAlbums :: forall o m. MonadAff m => Dest -> Boolean -> Array Mpd.Song -> M o m Unit
 deliverAlbums dest play songs = do
+  -- The catalog first, where this host names one: which release group,
+  -- release and recording each file is (Canon). The wait is bounded by
+  -- the host's nginx, and the buttons are held meanwhile. With no
+  -- catalog, or no answer, the albums are ordered from tags alone.
+  path <- H.gets \st -> st.caps >>= _.catalogPath
+  when (isJust path) (H.modify_ _ { albumBusy = true, libNote = Just "Asking the catalog which releases these are." })
+  answer <- H.liftAff (Canon.ask path (map _.file songs))
+  H.modify_ _ { albumBusy = false }
   let
-    a = Album.assemble songs
+    a = case answer of
+      Canon.Known rows -> Album.assembleWith (Canon.idsOf rows) songs
+      _ -> Album.assemble songs
+    total = Array.length songs
   deliver dest play (map _.file a.songs)
   note
     ( said dest play (tally (Array.length a.songs))
@@ -773,6 +785,13 @@ deliverAlbums dest play songs = do
         <> (if a.albums == 1 then "One album" else show a.albums <> " albums")
         <> ", in playing order"
         <> (if a.dropped > 0 then ", with " <> show a.dropped <> (if a.dropped == 1 then " copy" else " copies") <> " left out." else ".")
+        <> case answer of
+          Canon.NoCatalog -> ""
+          Canon.Silent -> " The catalog did not answer, so this went by tags alone."
+          Canon.Known _
+            | a.matched == total -> " Every track was placed by its release."
+            | a.matched == 0 -> " The catalog has no release for any of these, so this went by tags alone."
+            | otherwise -> " " <> show a.matched <> " of " <> show total <> " were placed by their release, the rest by tags."
     )
 
 -- | Tracks, by URI, to the queue or onto the end of a playlist. More

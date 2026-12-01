@@ -1,0 +1,49 @@
+module ApiSpec (spec) where
+
+import Data.ByteString.Char8 qualified as B
+import Nixtune.Catalog.Api (Problem (..), Request (..), maxBody, parseHead, respond)
+import Nixtune.Catalog.Settings (Command (..), Settings (..), parse)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
+import Test.QuickCheck (property)
+
+spec :: Spec
+spec = describe "Api" $ do
+  it "reads a POST with its length" $
+    parseHead "POST /v1/tracks HTTP/1.1\r\nHost: blade\r\nContent-Length: 42\r"
+      `shouldBe` Right (Request "POST" "/v1/tracks" 42)
+
+  it "reads the length whatever the header's case and spacing" $
+    parseHead "POST /v1/tracks HTTP/1.1\r\ncontent-LENGTH:7 \r"
+      `shouldBe` Right (Request "POST" "/v1/tracks" 7)
+
+  it "takes a request with no body as length 0, and drops a query string" $
+    parseHead "GET /v1/health?x=1 HTTP/1.0\r" `shouldBe` Right (Request "GET" "/v1/health" 0)
+
+  it "refuses a body over the limit before reading it" $
+    parseHead (B.pack ("POST /v1/tracks HTTP/1.1\r\nContent-Length: " <> show (maxBody + 1) <> "\r")) `shouldBe` Left TooLarge
+
+  it "refuses what is not HTTP" $ do
+    parseHead "" `shouldBe` Left Malformed
+    parseHead "hello\r" `shouldBe` Left Malformed
+    parseHead "GET / SMTP\r" `shouldBe` Left Malformed
+    parseHead "POST /v1/tracks HTTP/1.1\r\nContent-Length: -4\r" `shouldBe` Left Malformed
+    parseHead "POST /v1/tracks HTTP/1.1\r\nContent-Length: 4x\r" `shouldBe` Left Malformed
+
+  it "never fails on any bytes" $
+    property $ \s -> parseHead (B.pack s) `shouldSatisfy` either (const True) ((>= 0) . bodyLength)
+
+  it "writes a response whose length is its body's" $
+    respond 200 "text/plain" "ok\n"
+      `shouldBe` "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nok\n"
+
+  it "takes --listen with a name, an address, and a bracketed IPv6 address" $ do
+    listening [ "api", "--listen", "0.0.0.0:8611" ] `shouldBe` Just ("0.0.0.0", 8611)
+    listening [ "api", "--listen", "[::1]:9000" ] `shouldBe` Just ("::1", 9000)
+    listening [ "api" ] `shouldBe` Just ("127.0.0.1", 8611)
+    listening [ "api", "--listen", "blade" ] `shouldBe` Nothing
+    listening [ "api", "--listen", ":80" ] `shouldBe` Nothing
+    listening [ "api", "--listen", "blade:99999" ] `shouldBe` Nothing
+  where
+    listening args = case parse args of
+      Right (Api s) -> Just (listenOn s)
+      _ -> Nothing

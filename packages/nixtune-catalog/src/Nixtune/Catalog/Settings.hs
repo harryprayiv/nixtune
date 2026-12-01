@@ -22,6 +22,7 @@ data Settings = Settings
   , fetchCommand :: !(Maybe FilePath)
   , intake :: !(Maybe FilePath)
   , statusFile :: !(Maybe FilePath)
+  , listenOn :: !(String, Int)
   , once :: !Bool
   }
   deriving stock (Eq, Show)
@@ -37,6 +38,7 @@ data Command
   | Plan ![FilePath]
   | Status !Settings
   | Want !Settings !Wish
+  | Api !Settings
   deriving stock (Eq, Show)
 
 defaults :: Settings
@@ -52,6 +54,7 @@ defaults =
     , fetchCommand = Nothing
     , intake = Nothing
     , statusFile = Nothing
+    , listenOn = ("127.0.0.1", 8611)
     , once = False
     }
 
@@ -61,6 +64,7 @@ usage =
     [ "nixtune-catalog run --root DIR [--root DIR ...] [options]   index the library, for ever"
     , "nixtune-catalog plan --root DIR [--root DIR ...]            say what this machine is and how it would be used"
     , "nixtune-catalog status [--database URI]                     count the files at each stage"
+    , "nixtune-catalog api [--listen HOST:PORT] [--database URI]   answer a player's page over HTTP, reading only"
     , "nixtune-catalog want --title T [--artist A] [--album B] [--isrc I] [--recording MBID] [--source S] [--ref R] [--note N]"
     , ""
     , "options:"
@@ -75,6 +79,7 @@ usage =
     , "  --fetch-command PATH  a program run once for each wanted track"
     , "  --intake DIR          where that program is told to put files; list it as a --root too"
     , "  --status-file PATH    keep a file of counts there, in Prometheus's text format; name it *.prom"
+    , "  --listen HOST:PORT    where `api` listens (127.0.0.1:8611); an IPv6 address goes in brackets"
     , "  --once                one pass and stop"
     , "  --psql, --ffprobe, --ffmpeg PATH"
     ]
@@ -88,6 +93,7 @@ parse = \case
     s <- settings defaults rest
     if null (roots s) then Left "plan needs at least one --root" else Right (Plan (roots s))
   ("status" : rest) -> Status <$> settings defaults rest
+  ("api" : rest) -> Api <$> settings defaults rest
   ("want" : rest) -> do
     (s, w) <- wish defaults (Wish Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing) rest
     case (wTitle w, wRecording w, wIsrc w) of
@@ -127,10 +133,26 @@ one s flag v =
         "--fetch-command" -> Right s { fetchCommand = Just v }
         "--intake" -> Right s { intake = Just v }
         "--status-file" -> if take 1 v == "/" then Right s { statusFile = Just v } else Left "--status-file takes an absolute path"
+        "--listen" -> (\at -> s { listenOn = at }) <$> listenAt v
         "--psql" -> Right s { psqlPath = v }
         "--ffprobe" -> Right s { ffprobePath = v }
         "--ffmpeg" -> Right s { ffmpegPath = v }
         _ -> Left ("unknown option " <> flag)
+
+-- | HOST:PORT, the host an address or a name, an IPv6 address in
+-- brackets. The port is what follows the last colon.
+listenAt :: String -> Either String (String, Int)
+listenAt v = case break (== ':') (reverse v) of
+  (trop, ':' : tsoh)
+    | not (null tsoh)
+    , Just n <- readMaybe (reverse trop)
+    , n >= 1 && n <= (65535 :: Int) ->
+        Right (unbracket (reverse tsoh), n)
+  _ -> Left ("--listen takes HOST:PORT, not " <> show v)
+  where
+    unbracket h = case h of
+      '[' : rest | not (null rest), last rest == ']' -> init rest
+      _ -> h
 
 wish :: Settings -> Wish -> [String] -> Either String (Settings, Wish)
 wish s w = \case

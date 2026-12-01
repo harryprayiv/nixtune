@@ -54,6 +54,10 @@ type Caps =
   -- cache holds one picture per file there, where everywhere else it
   -- holds one per folder (nix/module/art.nix).
   , youtubeDirectory :: Maybe String
+  -- Where the page asks the catalog which recording and release a file
+  -- is (Canon), or null when no machine keeps one for this library. A
+  -- path on this host, proxied to that machine (nix/module/ui.nix).
+  , catalogPath :: Maybe String
   -- This room and every declared room, or null without multiroom. Each
   -- room's coordinator answers on a websocket at /room on its own page's
   -- port (nix/module/multiroom.nix).
@@ -72,5 +76,5 @@ fetch :: Aff (Either String Caps)
 fetch = do
   r <- AX.get ResponseFormat.json "capabilities.json"
   pure $ case r of
-    Left e -> Left (AX.printError e)
     Right res -> lmap printJsonDecodeError (decodeJson res.body)
+    Left e -> Left (AX.printError e)

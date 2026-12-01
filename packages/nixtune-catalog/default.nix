@@ -42,6 +42,7 @@ hp.mkDerivation {
     bytestring
     containers
     directory
+    network
     process
     text
     time

@@ -69,6 +69,25 @@
 # (--collector.textfile.directory=/run/nixtune-catalog).
 #
 # ============================================================================
+# THE API
+# ============================================================================
+#
+# With api.enable, a second service, nixtune-catalog-api, answers a
+# player's page over HTTP on api.address and api.port
+# (packages/nixtune-catalog/src/Nixtune/Catalog/Api.hs says what it
+# answers). It runs as the catalog's account, because that is the one
+# account the database admits. It sends no statement that writes, and
+# its session is read-only by default; it is not held to reading by the
+# database's grants, since that account owns the tables. It cannot see
+# the library or a home directory.
+#
+# It speaks plain HTTP and asks no password. It listens on this machine
+# only until api.address says otherwise, and opening a port in the
+# firewall is left to whoever sets that, who knows which machines the
+# players are. A player reaches it through its own nginx
+# (services.nixtune.catalog.url, nix/module/ui.nix).
+#
+# ============================================================================
 # THE FETCH COMMAND
 # ============================================================================
 #
@@ -293,6 +312,30 @@ in
       };
     };
 
+    api = {
+      enable = lib.mkEnableOption ''
+        nixtune-catalog-api, which answers players' pages over HTTP from
+        the catalog and only reads it. See "The api" at the top of
+        nix/module/catalog.nix
+      '';
+      address = lib.mkOption {
+        type = lib.types.str;
+        default = "127.0.0.1";
+        example = "0.0.0.0";
+        description = ''
+          The address the api listens on. The default is reachable from
+          this machine only. Set it to an address players can reach, and
+          open api.port to them in the firewall: this module opens
+          nothing.
+        '';
+      };
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = 8611;
+        description = "The port the api listens on.";
+      };
+    };
+
     fetch = {
       command = lib.mkOption {
         type = lib.types.nullOr lib.types.path;
@@ -345,6 +388,49 @@ in
           ensureDBOwnership = true;
         }
       ];
+    };
+
+    systemd.services.nixtune-catalog-api = lib.mkIf cfg.api.enable {
+      description = "nixtune: the catalog, read over HTTP";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network.target" ] ++ lib.optionals cfg.database.createLocally [ "postgresql.target" ];
+      # Wants and not Requires: the api answers 503 while the database
+      # is away and asks again on the next request, so a database that
+      # restarts does not take the api down with it.
+      wants = lib.optionals cfg.database.createLocally [ "postgresql.target" ];
+      serviceConfig = {
+        ExecStart = lib.escapeShellArgs [
+          (lib.getExe cfg.package)
+          "api"
+          "--database"
+          cfg.database.url
+          "--listen"
+          "${if lib.hasInfix ":" cfg.api.address then "[${cfg.api.address}]" else cfg.api.address}:${toString cfg.api.port}"
+          "--psql"
+          "${pkgs.postgresql}/bin/psql"
+        ];
+        EnvironmentFile = lib.mkIf (cfg.database.environmentFile != null) cfg.database.environmentFile;
+        Restart = "always";
+        RestartSec = 5;
+        User = "nixtune-catalog";
+        Group = "nixtune-catalog";
+        NoNewPrivileges = true;
+        ProtectSystem = "strict";
+        # Unlike the catalog itself, this never opens a music file.
+        ProtectHome = true;
+        PrivateTmp = true;
+        PrivateDevices = true;
+        ProtectKernelTunables = true;
+        ProtectControlGroups = true;
+        LockPersonality = true;
+        RestrictNamespaces = true;
+        MemoryMax = "256M";
+        RestrictAddressFamilies = [
+          "AF_UNIX"
+          "AF_INET"
+          "AF_INET6"
+        ];
+      };
     };
 
     systemd.services.nixtune-catalog = {

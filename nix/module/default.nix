@@ -295,7 +295,6 @@ in
       default = [ ];
       description = "Stations offered on the page.";
     };
-
     ui = {
       enable = mkOption {
         type = types.bool;
@@ -386,6 +385,27 @@ in
         description = ''
           How many distinct guests have to vote against a track before it
           leaves the queue.
+        '';
+      };
+    };
+
+    catalog = {
+      url = mkOption {
+        type = types.nullOr (types.strMatching "http://[^/]+");
+        default = null;
+        example = "http://192.168.8.107:8611";
+        description = ''
+          Where nixtune-catalog's api answers
+          (services.nixtune-catalog.api, nix/module/catalog.nix), as
+          http://host:port with no path, or null when no machine keeps a
+          catalog for this library. The catalog must read the same
+          library as this player, from the same root: the page asks it
+          about files by the names MPD gives them.
+
+          The page does not talk to that machine. This host's nginx
+          proxies /catalog/ to it (nix/module/ui.nix), so the page asks
+          its own origin. With the catalog unreachable the page works as
+          it does without one.
         '';
       };
     };

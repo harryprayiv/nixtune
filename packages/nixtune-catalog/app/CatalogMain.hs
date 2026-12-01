@@ -1,6 +1,7 @@
 module Main (main) where
 
 import GHC.IO.Encoding (setFileSystemEncoding, setLocaleEncoding, utf8)
+import Nixtune.Catalog.Api (answer)
 import Nixtune.Catalog.Catalog (serve, status, want)
 import Nixtune.Catalog.Machine (describe, survey)
 import Nixtune.Catalog.Settings (Command (..), parse)
@@ -22,3 +23,4 @@ main = do
     Right (Plan rs) -> survey rs >>= mapM_ putStrLn . describe
     Right (Status s) -> status s
     Right (Want s w) -> want s w
+    Right (Api s) -> answer s

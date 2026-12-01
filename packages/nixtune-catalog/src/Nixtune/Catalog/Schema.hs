@@ -41,6 +41,9 @@ schema =
     \ probed_at timestamptz)"
   , "create index if not exists files_stage on files (stage)"
   , "create index if not exists files_name_crc on files (name_crc)"
+  -- What the api looks a file up by (Api): its path under its root,
+  -- which is the name a player's MPD has for it.
+  , "create index if not exists files_rel on files (rel)"
   , "create table if not exists tracks (\
     \ path text primary key references files (path) on delete cascade,\
     \ audio_id text not null,\

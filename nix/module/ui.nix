@@ -60,6 +60,10 @@ let
       # null. In that one folder the art cache holds a picture per file
       # (art.nix), and the page has to know which folder that is.
       youtubeDirectory = if cfg.youtube.path != null then cfg.youtube.directory else null;
+      # Where the page asks the catalog, or null when no machine keeps
+      # one for this library (services.nixtune.catalog.url). A path on
+      # this host, which nginx proxies below.
+      catalogPath = if cfg.catalog.url != null then "/catalog" else null;
       # This room and every declared room, for the page's Rooms view, or
       # null without multiroom. Each room's coordinator answers on a
       # websocket at /room on the port its page is served on
@@ -177,6 +181,23 @@ in
             proxyWebsockets = true;
             extraConfig = ''
               proxy_read_timeout 1h;
+            '';
+          };
+        }
+        // lib.optionalAttrs (cfg.catalog.url != null) {
+          # The catalog's api on whichever machine keeps it. Proxied so
+          # the page asks its own origin. Short timeouts on purpose: the
+          # page waits for this before it queues an album, and a catalog
+          # that is down must cost a couple of seconds and no more. The
+          # page then orders the album from MPD's tags alone.
+          "/catalog/" = {
+            proxyPass = "${cfg.catalog.url}/";
+            extraConfig = ''
+              proxy_connect_timeout 2s;
+              proxy_read_timeout 8s;
+              proxy_send_timeout 4s;
+              client_max_body_size 2m;
+              add_header Cache-Control "no-store";
             '';
           };
         };
