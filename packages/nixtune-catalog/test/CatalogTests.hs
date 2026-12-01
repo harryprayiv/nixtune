@@ -4,6 +4,7 @@ import MachineSpec qualified
 import PaceSpec qualified
 import ProbeSpec qualified
 import PsqlSpec qualified
+import ReportSpec qualified
 import Test.Hspec (hspec)
 import WalkSpec qualified
 
@@ -14,3 +15,4 @@ main = hspec $ do
   ProbeSpec.spec
   WalkSpec.spec
   PsqlSpec.spec
+  ReportSpec.spec

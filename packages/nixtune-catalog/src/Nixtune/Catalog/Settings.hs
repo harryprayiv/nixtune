@@ -21,6 +21,7 @@ data Settings = Settings
   , psqlPath, ffprobePath, ffmpegPath :: !FilePath
   , fetchCommand :: !(Maybe FilePath)
   , intake :: !(Maybe FilePath)
+  , statusFile :: !(Maybe FilePath)
   , once :: !Bool
   }
   deriving stock (Eq, Show)
@@ -50,6 +51,7 @@ defaults =
     , ffmpegPath = "ffmpeg"
     , fetchCommand = Nothing
     , intake = Nothing
+    , statusFile = Nothing
     , once = False
     }
 
@@ -72,6 +74,7 @@ usage =
     , "  --rescan-minutes N    how long after one pass the next walk starts (30)"
     , "  --fetch-command PATH  a program run once for each wanted track"
     , "  --intake DIR          where that program is told to put files; list it as a --root too"
+    , "  --status-file PATH    keep a file of counts there, in Prometheus's text format; name it *.prom"
     , "  --once                one pass and stop"
     , "  --psql, --ffprobe, --ffmpeg PATH"
     ]
@@ -123,6 +126,7 @@ one s flag v =
         "--rescan-minutes" -> (\n -> s { rescanMinutes = n }) <$> number flag v 1 100000
         "--fetch-command" -> Right s { fetchCommand = Just v }
         "--intake" -> Right s { intake = Just v }
+        "--status-file" -> if take 1 v == "/" then Right s { statusFile = Just v } else Left "--status-file takes an absolute path"
         "--psql" -> Right s { psqlPath = v }
         "--ffprobe" -> Right s { ffprobePath = v }
         "--ffmpeg" -> Right s { ffmpegPath = v }

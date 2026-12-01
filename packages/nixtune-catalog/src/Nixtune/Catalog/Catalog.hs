@@ -23,6 +23,12 @@
 --          to it once (rule Fetch). The command is the person's own
 --          program; the catalog only says what is wanted and where to
 --          put it, and finds the file on a later walk like any other.
+--
+--   STATUS With a status file configured, the counts of files at each
+--          stage, the pace and the time of the last whole pass are
+--          kept in it (Report), for the node exporter and for a status
+--          bar. It is written again after the walk, after every batch
+--          read, at the end of a pass, and whenever the pace changes.
 module Nixtune.Catalog.Catalog
   ( serve
   , status
@@ -47,6 +53,8 @@ import Nixtune.Catalog.Pace (Limits (..), Mode (..), Purse, Watch, crew, earn, o
 import Nixtune.Catalog.Probe (Facts (..), Tools (..), ffmpegVersion, probe)
 import Nixtune.Catalog.Psql (Db, copyIn, exec, rows)
 import Nixtune.Catalog.Psql qualified as Psql
+import Nixtune.Catalog.Report (Report (..))
+import Nixtune.Catalog.Report qualified as Report
 import Nixtune.Catalog.Schema (schema)
 import Nixtune.Catalog.Settings (Settings (..), Wish (..))
 import Nixtune.Catalog.Walk (Found (..), nameCrc, relativeTo, walk)
@@ -79,6 +87,11 @@ data Pacer = Pacer
   , pMode :: !(IORef (Maybe Mode))
   , pLooked :: !(IORef Double)
   , pPurse :: !(MVar Purse)
+  , pChanged :: !(Mode -> IO ())
+  -- ^ told each new mode, after the journal is
+  , pBeat :: !(IO ())
+  -- ^ run at every sample that changed nothing, so the status file is
+  -- never old while the catalog is alive
   }
 
 -- | Sample the machine when the last sample is five seconds old.
@@ -97,9 +110,12 @@ look p = do
       old <- readIORef (pMode p)
       writeIORef (pWatch p) w'
       writeIORef (pMode p) (Just mode)
-      when (Just mode /= old) $ say $ case mode of
-        Closed -> "pace: resting (outside the hours, or the machine is in use and --percent is 0)"
-        Paced n -> "pace: " <> show n <> " percent of the machine"
+      when (Just mode /= old) $ do
+        say $ case mode of
+          Closed -> "pace: resting (outside the hours, or the machine is in use and --percent is 0)"
+          Paced n -> "pace: " <> show n <> " percent of the machine"
+        pChanged p mode
+      when (Just mode == old) (pBeat p)
   fromMaybe Closed <$> readIORef (pMode p)
 
 -- | Wait until work is allowed and the purse holds processor time,
@@ -149,15 +165,23 @@ serve s = do
   noteFfmpeg s db
   t0 <- now
   own0 <- ownSeconds
-  pacer <- Pacer (limits s) (pCores plan) <$> newIORef watching <*> newIORef Nothing <*> newIORef 0 <*> newMVar (purse t0 own0)
+  board <- newStatus s db
+  pacer <- Pacer (limits s) (pCores plan) <$> newIORef watching <*> newIORef Nothing <*> newIORef 0 <*> newMVar (purse t0 own0) <*> pure (paceChanged board) <*> pure (beat board)
+  recount board db
   let pass = do
         walkAll s pacer db
-        probeAll s plan pacer db
+        recount board db
+        probeAll s plan pacer board db
         fetchAll s pacer db
+        passDone board db
       forever' = do
         pass
         say ("pass done; the next walk is in " <> show (rescanMinutes s) <> " minutes")
-        threadDelay (rescanMinutes s * 60 * 1000000)
+        -- The machine is still watched while waiting, so the pace in
+        -- the status file stays true and the file stays fresh.
+        forM_ [ 1 .. rescanMinutes s * 2 ] $ \_ -> do
+          void (look pacer)
+          threadDelay 30000000
         forever'
   if once s then pass >> Psql.close db else forever'
 
@@ -178,6 +202,69 @@ noteFfmpeg s db = do
     copyIn db "tool (value)" [ [ Just v ] ]
     exec db "insert into meta (key, value) select 'ffmpeg', value from tool on conflict (key) do update set value = excluded.value"
 
+-- ---------------------------------------------------------------------
+-- Status
+
+-- | What the status file was last written from. Nothing is kept, and
+-- nothing is written, when no status file is configured.
+data Status = Status
+  { sPath :: !(Maybe FilePath)
+  , sLast :: !(MVar Report)
+  }
+
+-- | Start from what the database remembers: when a whole pass last
+-- finished is kept in `meta`, so a restart does not forget it.
+newStatus :: Settings -> Db -> IO Status
+newStatus s db = do
+  before <- rows db "select value from meta where key = 'last_pass'"
+  let finished = case before of
+        [ [ Just v ] ] -> fst <$> B.readInteger v
+        _ -> Nothing
+  Status (statusFile s) <$> newMVar (Report [] [] 0 finished 0)
+
+-- | Change what is reported and write the file.
+publish :: Status -> (Report -> Report) -> IO ()
+publish st change = forM_ (sPath st) $ \path -> do
+  t <- now
+  r <- modifyMVar (sLast st) $ \old -> let new = (change old) { written = floor t } in pure (new, new)
+  problem <- Report.write path r
+  forM_ problem say
+
+-- | How old the status file may get before it is written again with
+-- nothing new to say, in seconds.
+beatEvery :: Integer
+beatEvery = 60
+
+-- | Write the file again when it is getting old. A reader takes a file
+-- much older than this to mean the catalog has stopped.
+beat :: Status -> IO ()
+beat st = forM_ (sPath st) $ \_ -> do
+  t <- now
+  r <- readMVar (sLast st)
+  when (floor t - written r >= beatEvery) (publish st id)
+
+paceChanged :: Status -> Mode -> IO ()
+paceChanged st mode = publish st $ \r -> r { pace = case mode of Closed -> 0; Paced n -> n }
+
+-- | Count the files at each stage and the wanted tracks in each state
+-- again, and write the file.
+recount :: Status -> Db -> IO ()
+recount st db = forM_ (sPath st) $ \_ -> do
+  byStage <- rows db "select stage, count(*) from files group by stage"
+  byState <- rows db "select state, count(*) from wanted group by state"
+  let pairs rs = [ (k, fromInteger n) | [ Just k, Just v ] <- rs, Just (n, _) <- [ B.readInteger v ] ]
+  publish st (\r -> r { files = pairs byStage, wanted = pairs byState })
+
+-- | A whole pass has finished. The time is written to the database as
+-- well as to the file.
+passDone :: Status -> Db -> IO ()
+passDone st db = do
+  t <- floor <$> now :: IO Integer
+  exec db ("insert into meta (key, value) values ('last_pass', '" <> int t <> "') on conflict (key) do update set value = excluded.value")
+  modifyMVar_ (sLast st) (\r -> pure r { lastPass = Just t })
+  recount st db
+  -- With no status file `recount` does nothing, which is right: the
+  -- time is in the database either way.
 -- ---------------------------------------------------------------------
 -- Walk
 
@@ -236,8 +323,8 @@ walkAll s pacer db = do
 
 data Outcome = Read' !ByteString !Facts | Unread !ByteString !String
 
-probeAll :: Settings -> Plan -> Pacer -> Db -> IO ()
-probeAll s plan pacer db = do
+probeAll :: Settings -> Plan -> Pacer -> Status -> Db -> IO ()
+probeAll s plan pacer board db = do
   exec db "create temporary table if not exists got (path text primary key, audio_id text, title text, artist text, album_artist text, album text, date text, original_date text, genre text, disc integer, track integer, duration_ms integer, codec text, sample_rate integer, bits integer, channels integer, bit_rate integer, mb_recording text, mb_track text, mb_release text, mb_release_group text, mb_artist text, mb_album_artist text, isrc text)"
   exec db "create temporary table if not exists got_tags (path text, key text, value text)"
   exec db "create temporary table if not exists got_failed (path text primary key, error text)"
@@ -255,6 +342,7 @@ probeAll s plan pacer db = do
             forConcurrently_ [ 1 .. workers ] (\_ -> worker tools pacer queue done)
             outcomes <- readMVar done
             store db outcomes
+            recount board db
             let n = total + length outcomes
             when (n `div` 1000 /= total `div` 1000) (say ("probe: " <> show n <> " files read this pass"))
             loop n

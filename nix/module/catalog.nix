@@ -44,6 +44,31 @@
 # most two workers however many processors there are.
 #
 # ============================================================================
+# THE STATUS FILE
+# ============================================================================
+#
+# The database admits only the catalog's own account, so nothing else on
+# the machine can ask it how far the catalog has got. The catalog writes
+# the answer to status.file instead, a few lines in the text format
+# Prometheus reads, which anyone on the machine may read:
+#
+#   nixtune_catalog_files{stage="found"}     seen and not read yet
+#   nixtune_catalog_files{stage="probed"}    read and in the catalog
+#   nixtune_catalog_files{stage="failed"}    could not be read
+#   nixtune_catalog_files{stage="gone"}      no longer in the library
+#   nixtune_catalog_wanted{state="..."}      wanted, asked, arrived, failed
+#   nixtune_catalog_pace_percent             its share now; 0 while resting
+#   nixtune_catalog_last_pass_timestamp_seconds   when a whole pass last ended
+#   nixtune_catalog_written_timestamp_seconds     when the file was written
+#
+# It is written again after every batch read, whenever the pace changes,
+# and at least once a minute, so a file more than a few minutes old means
+# the catalog has stopped. status.directory is the node exporter's to
+# read: add it there as a textfile directory and the numbers are in
+# Prometheus with no new port
+# (--collector.textfile.directory=/run/nixtune-catalog).
+#
+# ============================================================================
 # THE FETCH COMMAND
 # ============================================================================
 #
@@ -109,6 +134,10 @@ let
   ++ lib.optionals (cfg.maxReadMbps != null) [
     "--max-read-mbps"
     (toString cfg.maxReadMbps)
+  ]
+  ++ lib.optionals cfg.status.enable [
+    "--status-file"
+    cfg.status.file
   ]
   ++ lib.optionals (cfg.fetch.command != null) [
     "--fetch-command"
@@ -237,6 +266,33 @@ in
       description = "Groups the service needs to be in to read the roots.";
     };
 
+    status = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Keep a file of counts in status.directory, for the node
+          exporter's textfile collector and for a status bar. See "The
+          status file" at the top of nix/module/catalog.nix.
+        '';
+      };
+      directory = lib.mkOption {
+        type = lib.types.str;
+        default = "/run/nixtune-catalog";
+        readOnly = true;
+        description = ''
+          Where the status file is kept: the service's runtime directory,
+          which anyone may read. Read it; it cannot be set.
+        '';
+      };
+      file = lib.mkOption {
+        type = lib.types.str;
+        default = "/run/nixtune-catalog/catalog.prom";
+        readOnly = true;
+        description = "The status file. Read it; it cannot be set.";
+      };
+    };
+
     fetch = {
       command = lib.mkOption {
         type = lib.types.nullOr lib.types.path;
@@ -322,6 +378,13 @@ in
         # The program reads its own processor time from its control
         # group, which counts ffmpeg while it is still running.
         CPUAccounting = true;
+        # /run/nixtune-catalog, for the status file. Readable by anyone,
+        # and kept while the service is stopped or restarting, so the
+        # node exporter is never pointed at a directory that is not
+        # there and a reader sees the last file, old, and can tell.
+        RuntimeDirectory = "nixtune-catalog";
+        RuntimeDirectoryMode = "0755";
+        RuntimeDirectoryPreserve = "yes";
         NoNewPrivileges = true;
         ProtectSystem = "strict";
         # Read-only and not hidden: a library is often under a home

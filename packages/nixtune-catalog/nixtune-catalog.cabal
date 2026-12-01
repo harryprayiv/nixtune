@@ -33,6 +33,7 @@ library
     Nixtune.Catalog.Pace
     Nixtune.Catalog.Probe
     Nixtune.Catalog.Psql
+    Nixtune.Catalog.Report
     Nixtune.Catalog.Schema
     Nixtune.Catalog.Settings
     Nixtune.Catalog.Walk
@@ -68,6 +69,7 @@ test-suite catalog-tests
     PaceSpec
     ProbeSpec
     PsqlSpec
+    ReportSpec
     WalkSpec
   ghc-options:      -threaded
   build-depends:
