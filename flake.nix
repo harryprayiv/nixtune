@@ -138,6 +138,39 @@
         };
       };
 
+      # The catalog on a machine that is not a player, with its own
+      # PostgreSQL, a pace, hours and a fetch command: every option of
+      # nix/module/catalog.nix, evaluated to a system.
+      rehearsalCatalog = lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          self.nixosModules.catalog
+          {
+            networking.hostName = "catalog-rehearsal";
+            fileSystems."/" = {
+              device = "/dev/disk/by-label/nixos";
+              fsType = "ext4";
+            };
+            boot.loader.grub.enable = false;
+            system.stateVersion = "26.11";
+            services.nixtune-catalog = {
+              enable = true;
+              roots = [
+                "/srv/music"
+                "/srv/intake"
+              ];
+              cpu.percent = 5;
+              hours = "01:00-06:30";
+              maxReadMbps = 20;
+              fetch = {
+                command = "/run/current-system/sw/bin/true";
+                intake = "/srv/intake";
+              };
+            };
+          }
+        ];
+      };
+
       # A Raspberry Pi on nixos-raspberrypi, as an adopter would declare
       # one, minus the secrets. Built on an aarch64 runner, where the kernel
       # and firmware come from nixos-raspberrypi.cachix.org. Each proves
@@ -285,6 +318,11 @@
       nixosModules = {
         default = ./nix/module;
         nixtune = self.nixosModules.default;
+        # services.nixtune-catalog: the music library as a PostgreSQL
+        # database (nix/module/catalog.nix). Its own module, for the
+        # player or for any other machine that can read the library; it
+        # does not need services.nixtune.
+        catalog = ./nix/module/catalog.nix;
       }
       // raspberryPi;
 
@@ -292,6 +330,7 @@
         nixtune-web = pkgs.callPackage ./packages/nixtune-web { };
         nixtune-deck = pkgs.callPackage ./packages/nixtune-deck { };
         nixtune-room = pkgs.callPackage ./packages/nixtune-room { };
+        nixtune-catalog = pkgs.callPackage ./packages/nixtune-catalog { };
         sendspin = pkgs.callPackage ./packages/sendspin { };
         shairport-sync = pkgs.callPackage ./packages/shairport-sync { };
         upmpdcli = pkgs.callPackage ./packages/upmpdcli.nix { };
@@ -319,6 +358,7 @@
             nixtune-web
             nixtune-deck
             nixtune-room
+            nixtune-catalog
             sendspin
             shairport-sync
             ;
@@ -328,6 +368,7 @@
           rehearsal = rehearsal.config.system.build.toplevel;
           rehearsal-multiroom = rehearsalMultiroom.config.system.build.toplevel;
           rehearsal-airplay = rehearsalAirplay.config.system.build.toplevel;
+          rehearsal-catalog = rehearsalCatalog.config.system.build.toplevel;
           pi5-dac2hd-nixos-hardware =
             evaluated nixpkgs.legacyPackages.x86_64-linux "pi5-dac2hd-nixos-hardware"
               nixosHardwareHost;

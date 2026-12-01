@@ -1,0 +1,346 @@
+# The catalog: the music library as a PostgreSQL database, kept by
+# nixtune-catalog (packages/nixtune-catalog, .inference/nixtune-catalog.allium).
+#
+# This is its own module, services.nixtune-catalog, and does not need
+# services.nixtune. The catalog runs on whichever machine is given the
+# job: the player itself, or another machine that can read the same
+# library. A player on an SD card is better served by a catalog kept
+# elsewhere, because a database writes constantly and an SD card wears;
+# a household with one machine runs both on it and sets cpu.percent low.
+#
+# ============================================================================
+# WHAT IT DOES
+# ============================================================================
+#
+# It walks every root, which it only reads, and keeps a row for every
+# audio file: where it is, every tag it carries, its format, and an id
+# made from its sound alone. Tags and format come from ffprobe; the id is
+# the SHA-256 of the audio packets, from ffmpeg, so a retag leaves it
+# unchanged and two copies of one rip share it. A root that is missing
+# or empty marks nothing as gone, so a NAS that is down does not empty
+# the catalog.
+#
+# ============================================================================
+# HOW HARD IT WORKS
+# ============================================================================
+#
+# cpu.percent is its share of the whole machine while anything else is
+# using it. The program earns processor time at that rate and spends
+# what it and its children are measured to have used, so the share is
+# held whatever ffmpeg does. When everything else on the machine has
+# used less than cpu.idleBelow percent for cpu.idleFor seconds it goes
+# up to cpu.idlePercent, and drops back at the first sign of other
+# work. cpu.percent = 0 means it works only when the machine is quiet.
+# hours limits it to part of the day.
+#
+# Under that, the unit runs at the lowest priority the kernel has for
+# both processor and disk (SCHED_IDLE, the idle IO class), so whatever
+# share it is given it never takes a processor from anything else that
+# wants one.
+#
+# The program looks at the machine when it starts and says in the
+# journal what it found: how many processors, how much memory, and what
+# each root is mounted from. A root on a network mount is read by at
+# most two workers however many processors there are.
+#
+# ============================================================================
+# THE FETCH COMMAND
+# ============================================================================
+#
+# The `wanted` table lists tracks somebody wants that the library lacks.
+# With fetch.command set, each wanted row is handed to that program
+# once a pass, as environment variables:
+#
+#   NIXTUNE_WANTED_ID         the row's id
+#   NIXTUNE_WANTED_RECORDING  its MusicBrainz recording id, if known
+#   NIXTUNE_WANTED_ISRC       its ISRC, if known
+#   NIXTUNE_WANTED_ARTIST, _TITLE, _ALBUM
+#   NIXTUNE_WANTED_SOURCE     what asked for it (a playlist import, "hand")
+#   NIXTUNE_WANTED_REF        that source's own reference for it
+#   NIXTUNE_INTAKE            fetch.intake, where to put the file
+#
+# Exit 0 says the request was taken, and the row becomes `asked`. Any
+# other exit is counted, and the third marks the row `failed`. The row
+# becomes `arrived` when a file with its recording id or ISRC is in the
+# catalog. The program is the owner's own: the catalog knows nothing
+# about where a track comes from. It runs as the catalog's user, inside
+# the catalog's sandbox, with fetch.intake the one place it can write.
+# List fetch.intake among the roots so what lands there is catalogued.
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.services.nixtune-catalog;
+  catalog = pkgs.callPackage ../../packages/nixtune-catalog { };
+  localUrl = "postgresql:///nixtune-catalog?host=/run/postgresql";
+
+  args = [
+    "run"
+    "--database"
+    cfg.database.url
+    "--percent"
+    (toString cfg.cpu.percent)
+    "--idle-percent"
+    (toString cfg.cpu.idlePercent)
+    "--idle-below"
+    (toString cfg.cpu.idleBelow)
+    "--idle-for"
+    (toString cfg.cpu.idleFor)
+    "--rescan-minutes"
+    (toString cfg.rescanMinutes)
+    "--psql"
+    "${pkgs.postgresql}/bin/psql"
+    "--ffprobe"
+    "${pkgs.ffmpeg-headless}/bin/ffprobe"
+    "--ffmpeg"
+    "${pkgs.ffmpeg-headless}/bin/ffmpeg"
+  ]
+  ++ lib.concatMap (r: [
+    "--root"
+    r
+  ]) cfg.roots
+  ++ lib.optionals (cfg.hours != null) [
+    "--hours"
+    cfg.hours
+  ]
+  ++ lib.optionals (cfg.maxReadMbps != null) [
+    "--max-read-mbps"
+    (toString cfg.maxReadMbps)
+  ]
+  ++ lib.optionals (cfg.fetch.command != null) [
+    "--fetch-command"
+    (toString cfg.fetch.command)
+  ]
+  ++ lib.optionals (cfg.fetch.intake != null) [
+    "--intake"
+    cfg.fetch.intake
+  ];
+in
+{
+  options.services.nixtune-catalog = {
+    enable = lib.mkEnableOption "nixtune-catalog, the music library as a PostgreSQL database";
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = catalog;
+      defaultText = lib.literalExpression "pkgs.callPackage ./packages/nixtune-catalog { }";
+      description = "The nixtune-catalog package.";
+    };
+
+    roots = lib.mkOption {
+      type = lib.types.listOf (lib.types.strMatching "/.*");
+      example = [ "/srv/music" ];
+      description = ''
+        The directories the library is under, as absolute paths. They are
+        only ever read. A root that is not there, or holds no audio
+        files, marks nothing in the catalog as gone.
+      '';
+    };
+
+    database = {
+      createLocally = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Run PostgreSQL on this machine with a database and a role both
+          called nixtune-catalog, reached over the local socket with no
+          password. Turn it off to use a database on another machine and
+          set database.url.
+        '';
+      };
+      url = lib.mkOption {
+        type = lib.types.str;
+        default = localUrl;
+        description = ''
+          The database, as a PostgreSQL connection URI that psql takes.
+          Do not put a password in it: it is on the command line. Put
+          PGPASSWORD in database.environmentFile.
+        '';
+      };
+      environmentFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        description = ''
+          A file of environment variables for the service, read by
+          systemd as root: PGPASSWORD=... for a database that asks for
+          one. How it gets onto the machine is the consumer's business.
+        '';
+      };
+    };
+
+    cpu = {
+      percent = lib.mkOption {
+        type = lib.types.ints.between 0 100;
+        default = 10;
+        description = ''
+          The share of the whole machine, all processors together, the
+          catalog may use while anything else is using the machine. 0
+          means it works only when the machine is quiet.
+        '';
+      };
+      idlePercent = lib.mkOption {
+        type = lib.types.ints.between 0 100;
+        default = 100;
+        description = ''
+          The share it may use while the machine is quiet. Set it equal
+          to cpu.percent for one steady pace whatever else is going on.
+        '';
+      };
+      idleBelow = lib.mkOption {
+        type = lib.types.ints.between 1 100;
+        default = 5;
+        description = ''
+          The machine is quiet when everything on it except the catalog
+          uses less than this percent of the processors.
+        '';
+      };
+      idleFor = lib.mkOption {
+        type = lib.types.ints.unsigned;
+        default = 120;
+        description = "How many seconds it has to stay quiet before the catalog speeds up.";
+      };
+    };
+
+    hours = lib.mkOption {
+      type = lib.types.nullOr (lib.types.strMatching "[0-9]{2}:[0-9]{2}-[0-9]{2}:[0-9]{2}");
+      default = null;
+      example = "01:00-06:30";
+      description = ''
+        The part of the day the catalog may work in, in the machine's
+        own time zone; it may cross midnight. null is any time.
+      '';
+    };
+
+    maxReadMbps = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = ''
+        The most megabytes a second the catalog reads from the library,
+        on average. For a library on a link that something else needs,
+        such as the wifi a player streams over.
+      '';
+    };
+
+    rescanMinutes = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 30;
+      description = "How long after one pass over the library the next one starts.";
+    };
+
+    supplementaryGroups = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "users" ];
+      description = "Groups the service needs to be in to read the roots.";
+    };
+
+    fetch = {
+      command = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        description = ''
+          A program run once a pass for each wanted track, told what is
+          wanted through NIXTUNE_WANTED_* and where to put it through
+          NIXTUNE_INTAKE. See the top of nix/module/catalog.nix.
+        '';
+      };
+      intake = lib.mkOption {
+        type = lib.types.nullOr (lib.types.strMatching "/.*");
+        default = null;
+        description = ''
+          The one directory the fetch command can write to. List it in
+          roots as well so what lands there is catalogued.
+        '';
+      };
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.roots != [ ];
+        message = "services.nixtune-catalog.roots is empty: the catalog needs at least one directory to read.";
+      }
+      {
+        assertion = cfg.fetch.command == null || cfg.fetch.intake != null;
+        message = "services.nixtune-catalog.fetch.command is set without fetch.intake, so the command would have nowhere to write.";
+      }
+      {
+        assertion = cfg.database.createLocally -> cfg.database.url == localUrl;
+        message = "services.nixtune-catalog.database.url is set while database.createLocally is on. Turn createLocally off to use another database.";
+      }
+    ];
+
+    users.users.nixtune-catalog = {
+      isSystemUser = true;
+      group = "nixtune-catalog";
+    };
+    users.groups.nixtune-catalog = { };
+
+    services.postgresql = lib.mkIf cfg.database.createLocally {
+      enable = true;
+      ensureDatabases = [ "nixtune-catalog" ];
+      ensureUsers = [
+        {
+          name = "nixtune-catalog";
+          ensureDBOwnership = true;
+        }
+      ];
+    };
+
+    systemd.services.nixtune-catalog = {
+      description = "nixtune: the music library as a PostgreSQL database";
+      wantedBy = [ "multi-user.target" ];
+      # postgresql.target is reached once the server is up AND its setup
+      # unit has made the database and the role. After postgresql.service
+      # alone the first start could come before the role exists.
+      after = [ "network-online.target" ] ++ lib.optionals cfg.database.createLocally [ "postgresql.target" ];
+      wants = [ "network-online.target" ];
+      requires = lib.optionals cfg.database.createLocally [ "postgresql.target" ];
+      serviceConfig = {
+        ExecStart = lib.escapeShellArgs ([ (lib.getExe cfg.package) ] ++ args);
+        EnvironmentFile = lib.mkIf (cfg.database.environmentFile != null) cfg.database.environmentFile;
+        # A database that is restarting, or a NAS that is down at boot:
+        # try again in half a minute, for ever. Every stage keeps its
+        # place in the tables.
+        Restart = "always";
+        RestartSec = 30;
+        User = "nixtune-catalog";
+        Group = "nixtune-catalog";
+        SupplementaryGroups = cfg.supplementaryGroups;
+        # The lowest priority there is for processor and disk. The share
+        # in cpu.percent is kept by the program; this makes sure that
+        # whatever it is given it never delays anything else.
+        Nice = 19;
+        CPUSchedulingPolicy = "idle";
+        IOSchedulingClass = "idle";
+        CPUWeight = 1;
+        IOWeight = 1;
+        # The program reads its own processor time from its control
+        # group, which counts ffmpeg while it is still running.
+        CPUAccounting = true;
+        NoNewPrivileges = true;
+        ProtectSystem = "strict";
+        # Read-only and not hidden: a library is often under a home
+        # directory.
+        ProtectHome = "read-only";
+        ReadOnlyPaths = cfg.roots;
+        ReadWritePaths = lib.optionals (cfg.fetch.intake != null) [ cfg.fetch.intake ];
+        PrivateTmp = true;
+        PrivateDevices = true;
+        ProtectKernelTunables = true;
+        ProtectControlGroups = true;
+        LockPersonality = true;
+        RestrictNamespaces = true;
+        RestrictAddressFamilies = [
+          "AF_UNIX"
+          "AF_INET"
+          "AF_INET6"
+        ];
+      };
+    };
+  };
+}

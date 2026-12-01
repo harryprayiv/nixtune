@@ -1,0 +1,75 @@
+-- | The catalog's tables, as the SQL that makes them. Every statement
+-- can be run again on a database that already has them.
+--
+--   files    one row for each audio file ever seen under a root, with
+--            the stage it is at: found (seen, not read yet), probed,
+--            failed (the probe could not read it), gone (no longer
+--            there). A row is never deleted, so what was known about a
+--            file is still known when the NAS comes back.
+--   tracks   what a probed file is: the tags the catalog has columns
+--            for, the format, and the audio id.
+--   tags     every tag of every probed file, by normal name.
+--   wanted   tracks somebody wants that the library lacks, and how far
+--            the fetch command has got with each (Catalog, rule Fetch).
+--   meta     the schema's version and the walk counter.
+module Nixtune.Catalog.Schema
+  ( schema
+  , version
+  ) where
+
+import Data.ByteString (ByteString)
+
+version :: Int
+version = 1
+
+schema :: [ByteString]
+schema =
+  [ "create table if not exists meta (key text primary key, value text not null)"
+  , "insert into meta (key, value) values ('schema', '1') on conflict (key) do nothing"
+  , "insert into meta (key, value) values ('walk', '0') on conflict (key) do nothing"
+  , "create table if not exists files (\
+    \ path text primary key,\
+    \ root text not null,\
+    \ rel text not null,\
+    \ size bigint not null,\
+    \ mtime bigint not null,\
+    \ name_crc text,\
+    \ stage text not null check (stage in ('found', 'probed', 'failed', 'gone')),\
+    \ error text,\
+    \ seen_walk bigint not null,\
+    \ first_seen timestamptz not null default now(),\
+    \ probed_at timestamptz)"
+  , "create index if not exists files_stage on files (stage)"
+  , "create index if not exists files_name_crc on files (name_crc)"
+  , "create table if not exists tracks (\
+    \ path text primary key references files (path) on delete cascade,\
+    \ audio_id text not null,\
+    \ title text, artist text, album_artist text, album text,\
+    \ date text, original_date text, genre text,\
+    \ disc integer, track integer,\
+    \ duration_ms integer, codec text, sample_rate integer, bits integer, channels integer, bit_rate integer,\
+    \ mb_recording text, mb_track text, mb_release text, mb_release_group text,\
+    \ mb_artist text, mb_album_artist text, isrc text)"
+  , "create index if not exists tracks_audio_id on tracks (audio_id)"
+  , "create index if not exists tracks_mb_recording on tracks (mb_recording)"
+  , "create index if not exists tracks_mb_release_group on tracks (mb_release_group)"
+  , "create index if not exists tracks_album on tracks (album_artist, album, disc, track)"
+  , "create index if not exists tracks_isrc on tracks (isrc)"
+  , "create table if not exists tags (\
+    \ path text not null references files (path) on delete cascade,\
+    \ key text not null,\
+    \ value text not null,\
+    \ primary key (path, key))"
+  , "create index if not exists tags_key_value on tags (key, left(value, 200))"
+  , "create table if not exists wanted (\
+    \ id bigserial primary key,\
+    \ mb_recording text, isrc text, artist text, title text, album text,\
+    \ source text not null default 'hand',\
+    \ source_ref text not null default '',\
+    \ state text not null default 'wanted' check (state in ('wanted', 'asked', 'arrived', 'failed')),\
+    \ tries integer not null default 0,\
+    \ note text,\
+    \ added_at timestamptz not null default now(),\
+    \ asked_at timestamptz)"
+  , "create unique index if not exists wanted_once on wanted (source, source_ref, coalesce(mb_recording, ''), coalesce(isrc, ''), coalesce(artist, ''), coalesce(title, ''))"
+  ]

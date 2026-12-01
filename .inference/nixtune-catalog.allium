@@ -1,0 +1,386 @@
+-- allium: 3
+--
+-- nixtune-catalog: the music library as a PostgreSQL database.
+-- packages/nixtune-catalog (Haskell, nixpkgs' Haskell set), run by
+-- nix/module/catalog.nix as nixtune-catalog.service on whichever machine
+-- is given the job. It is its own NixOS module, services.nixtune-catalog,
+-- and does not need services.nixtune.
+--
+-- WHY. The page asks MPD for everything it shows of the library. MPD's
+-- database forgets tracks while it scans, numbers rows that shift under
+-- a selection (nixtune-page.allium KnownIssue rows_move_during_a_scan),
+-- indexes a fixed set of tags, and has nowhere to keep a favourite, a
+-- rating or a play count. The files carry far more than MPD reads,
+-- MusicBrainz recording and release group ids among them. The catalog
+-- reads all of it into tables that can be queried while anything else is
+-- going on.
+--
+-- WHAT IT TAKES FROM uniDork AND FROM THE RENAMING SCRIPTS. From uniDork
+-- (the owner's film and television organiser): PostgreSQL, one row a
+-- file with the stage it is at, stages that can be stopped and resumed,
+-- Nix as the only configuration. From music-dedupe: the checksum those
+-- scripts write into a file's name is read from the name and kept
+-- (files.name_crc). It is not the key. A checksum of the whole file
+-- changes with every tag edit, and 32 bits over a library of this size
+-- makes two different files sharing one more likely than not across
+-- the whole library; the scripts only ever compare within one folder,
+-- where that does not arise.
+--
+-- SCOPE OF THIS VERSION (2026-12-01). Built and tested: the walk, the
+-- probe, the audio id, the tables, the pace, the fetch command. NOT
+-- built: anything that reads the catalog. The page still asks MPD. No
+-- canonical album lists, no favourites, no similarity. Those are the
+-- next stages and each has a line under "NOT BUILT" at the end.
+--
+-- THE LIBRARY IS ONLY EVER READ. Nothing in the package opens a library
+-- file for writing, renames one or moves one. The unit mounts every root
+-- read-only for the service (ReadOnlyPaths).
+
+config {
+    -- services.nixtune-catalog.*
+    roots: List<Path>                       -- at least one
+    database_url: String = "postgresql:///nixtune-catalog?host=/run/postgresql"
+    cpu_percent: Integer = 10               -- of the whole machine; 0..100
+    cpu_idle_percent: Integer = 100
+    cpu_idle_below: Integer = 5             -- percent
+    cpu_idle_for: Duration = 120.seconds
+    hours: Hours? = null                    -- "HH:MM-HH:MM", may cross midnight
+    max_read_mbps: Integer? = null
+    rescan: Duration = 30.minutes
+    fetch_command: Path? = null
+    fetch_intake: Path? = null              -- required with fetch_command
+
+    -- the program's own
+    sample_every: Duration = 5.seconds      -- how often the machine is looked at
+    purse_cap: Duration = 2.seconds         -- of earnings; nothing is saved past it
+    fetch_tries: Integer = 3
+    longest_tag: Integer = 8192             -- bytes; a longer value is not kept
+    network_readers: Integer = 2            -- most files read at once from a network mount
+}
+
+-- ---------------------------------------------------------------------
+-- What is kept
+
+entity File {
+    path: Path                  -- key; absolute, UTF-8
+    root: Path
+    rel: Path                   -- path below its root
+    size: Integer
+    mtime: Integer
+    name_crc: String?           -- "~xxxxxxxx" in the name, the last one before the extension
+    stage: found | probed | failed | gone
+    error: String?
+    seen_walk: Integer
+}
+
+entity Track {
+    path: Path                  -- key; a File at stage probed
+    audio_id: String            -- SHA-256 of the audio packets, hex
+    title, artist, album_artist, album, date, original_date, genre: String?
+    disc, track: Integer?
+    duration_ms, sample_rate, bits, channels, bit_rate: Integer?
+    codec: String?
+    mb_recording, mb_track, mb_release, mb_release_group: String?
+    mb_artist, mb_album_artist, isrc: String?
+}
+
+entity Tag {
+    path: Path
+    key: String                 -- the tag's name, lower case, letters and digits only
+    value: String
+}
+
+entity Wanted {
+    id: Integer
+    mb_recording, isrc, artist, title, album: String?
+    source: String = "hand"
+    source_ref: String = ""
+    state: wanted | asked | arrived | failed
+    tries: Integer = 0
+    note: String?
+}
+
+-- ---------------------------------------------------------------------
+-- Identity
+
+invariant AudioIdIgnoresTags {
+    -- The id is made from the audio stream copied without decoding
+    -- (ffmpeg -map 0:a:0 -c copy -f hash -hash sha256). Measured
+    -- 2026-12-01 with ffmpeg 6.1: a FLAC and a copy of it retagged by
+    -- ffmpeg have the same id.
+    for a, b in Track:
+        SameAudioPackets(a, b) implies a.audio_id = b.audio_id
+}
+
+invariant TagNamesAreNormal {
+    -- MUSICBRAINZ_TRACKID, "MusicBrainz Track Id" and
+    -- musicbrainz_trackid are one tag: musicbrainztrackid.
+    for t in Tag:
+        t.key = LowerCase(LettersAndDigits(t.key)) and t.key != ""
+}
+
+rule RecordingId {
+    -- Where a track's MusicBrainz recording id comes from.
+    when: Probed(file, tags, head)
+    ensures:
+        track.mb_recording =
+            tags["musicbrainztrackid"]
+            or (if IsMp3(file): UfidOwnedBy("musicbrainz.org", head))
+
+    @guidance
+        -- Picard writes an MP3's recording id in an ID3v2 UFID frame,
+        -- which ffprobe does not print. The program reads it from the
+        -- first 4 MB of the file (ID3v2.2, 2.3 and 2.4). A tag whose
+        -- UFID frame lies past 4 MB, behind a large cover, yields no
+        -- recording id; mb_track (the release track id), which ffprobe
+        -- does print, is still there.
+}
+
+-- ---------------------------------------------------------------------
+-- The pace
+
+rule Hours {
+    when: Looked(minute_of_day)
+    ensures:
+        if config.hours != null and not Inside(config.hours, minute_of_day):
+            mode = closed
+}
+
+rule Quiet {
+    -- Every sample_every the machine's processor time is read
+    -- (/proc/stat) and the catalog's own (its control group's cpu.stat,
+    -- which counts children still running; /proc/self/stat otherwise).
+    when: Sampled(previous, current)
+    let others = (Busy(previous, current) - Own(previous, current)) / Total(previous, current)
+    ensures:
+        if others * 100 < config.cpu_idle_below:
+            quiet_since = quiet_since or current.at
+        else:
+            quiet_since = null
+        let quiet = quiet_since != null and current.at - quiet_since >= config.cpu_idle_for
+        share = if quiet then Max(config.cpu_percent, config.cpu_idle_percent) else config.cpu_percent
+        mode = if share = 0 then closed else paced(share)
+
+    @guidance
+        -- One busy sample ends the quiet at once, and the whole
+        -- cpu_idle_for has to pass again. The catalog's own work is
+        -- taken out of "others", so working hard does not look like the
+        -- machine being in use. cpu_percent = 0 is "only when quiet".
+}
+
+rule Purse {
+    -- The share is kept by counting.
+    when: BeforeEachPieceOfWork(now, own)
+    requires: mode = paced(share)
+    let rate = share / 100 * cores
+    ensures:
+        purse = Min(config.purse_cap * rate, purse + (now - counted_at) * rate - (own - counted_own))
+        if purse > 0: Proceed()
+        else: WaitThenCountAgain(Min(5.seconds, -purse / rate))
+
+    @guidance
+        -- CORRECTED 2026-12-01, before first delivery. The first pace
+        -- rested after each piece of work in proportion to how long it
+        -- took by the wall clock. Measured on two processors over 24
+        -- files of 66 MB, a 25 percent share used 34 percent and a 10
+        -- percent share used 14: ffmpeg uses more processor time than
+        -- the wall clock shows. With the purse the same run used 25.8
+        -- and 10.6. While mode is closed the purse earns nothing.
+}
+
+rule Crew {
+    when: BatchStarts(share)
+    ensures:
+        workers = Max(1, Min(plan.readers, Floor(share / 100 * cores)))
+}
+
+rule Rest {
+    when: WorkEnded(took, bytes_read)
+    requires: config.max_read_mbps != null
+    ensures: Rested(Max(0, bytes_read / (config.max_read_mbps * 1000000) - took))
+}
+
+rule Plan {
+    -- Read once at start and written to the journal.
+    when: Started()
+    ensures:
+        plan.readers = if any root is on a network mount then Min(config.network_readers, cores) else cores
+        plan.batch = if memory_mb < 1500 then 100 else 400
+
+    @guidance
+        -- A network mount is nfs, nfs4, cifs, smb3, 9p, ceph, glusterfs,
+        -- afs or fuse.sshfs, from /proc/mounts. `nixtune-catalog plan
+        -- --root DIR` prints the same lines without starting anything.
+}
+
+-- ---------------------------------------------------------------------
+-- The stages
+
+rule Walk {
+    when: PassStarts()
+    requires: mode != closed
+    ensures:
+        walk_no = walk_no + 1
+        for root in config.roots:
+            for f in AudioFilesUnder(root):
+                if f.path not in File: File.created(f, stage: found, seen_walk: walk_no)
+                else if f.size != File[f.path].size or f.mtime != File[f.path].mtime or File[f.path].stage = gone:
+                    File[f.path].stage = found
+                File[f.path].seen_walk = walk_no
+            if Exists(root) and UnreadableDirectories(root) = 0 and Count(AudioFilesUnder(root)) > 0:
+                for old in File where old.root = root and old.seen_walk < walk_no:
+                    old.stage = gone
+
+    @guidance
+        -- An audio file is one whose name ends in flac, mp3, m4a, ogg,
+        -- oga, opus, wav, aiff, aif, wv, ape, dsf, dff, mka, aac, alac,
+        -- tta or mpc. Names starting with a dot are skipped, files and
+        -- directories. A link to a file is followed; a link to a
+        -- directory is not. A name that is not UTF-8 is left out and
+        -- counted in the journal.
+}
+
+invariant AMissingLibraryEmptiesNothing {
+    -- A root that is not there, could not be read in part, or held no
+    -- audio files marks nothing gone. A NAS that is down at 03:00 does
+    -- not cost the catalog its rows.
+    for root in config.roots:
+        (not Exists(root) or UnreadableDirectories(root) > 0 or Count(AudioFilesUnder(root)) = 0)
+            implies NoneMarkedGoneUnder(root)
+}
+
+invariant RowsAreNeverDeleted {
+    -- A file that goes is marked, not removed, and comes back to
+    -- `found` when it is seen again.
+    for f in File: always Exists(f)
+}
+
+rule Probe {
+    when: FilesAtStage(found)
+    ensures:
+        for f in Batch(plan.batch):
+            if Readable(f):
+                Track[f.path] = FactsOf(f)
+                Tags[f.path] = EveryTagOf(f) where Length(value) <= config.longest_tag
+                f.stage = probed
+            else:
+                f.stage = failed
+                f.error = Reason()
+
+    @guidance
+        -- A batch is one transaction. A failed file is tried again only
+        -- when its size or time changes. ffprobe and ffmpeg are each
+        -- told to use one thread.
+}
+
+rule Fetch {
+    when: PassEnds()
+    requires: config.fetch_command != null
+    ensures:
+        for w in Wanted where w.state = wanted:
+            let ok = Ran(config.fetch_command, env: WantedEnv(w) + {NIXTUNE_INTAKE: config.fetch_intake})
+            w.tries = w.tries + 1
+            w.state = if ok then asked else if w.tries >= config.fetch_tries then failed else wanted
+
+    @guidance
+        -- WantedEnv is NIXTUNE_WANTED_ID, _RECORDING, _ISRC, _ARTIST,
+        -- _TITLE, _ALBUM, _SOURCE, _REF. The command is the owner's own
+        -- program. The catalog knows nothing about where a track comes
+        -- from and ships no fetcher. The command runs as the catalog's
+        -- user in the catalog's sandbox, where fetch_intake is the one
+        -- writable directory.
+}
+
+rule Arrived {
+    when: Probed(file)
+    ensures:
+        for w in Wanted where w.state != arrived:
+            if (w.mb_recording != null and w.mb_recording = Track[file.path].mb_recording)
+               or (w.isrc != null and w.isrc = Track[file.path].isrc):
+                w.state = arrived
+}
+
+-- ---------------------------------------------------------------------
+-- The database
+
+invariant NoValueInAStatement {
+    -- Every value reaches the database through COPY, in COPY's text
+    -- format. Statements are constants and numbers the program made.
+    for statement in StatementsSent:
+        not ContainsTextFrom(statement, FilesOrTags)
+
+    @guidance
+        -- The database is reached through one long-lived psql child
+        -- (module Psql). Chosen so the program depends on nothing
+        -- outside GHC's own libraries, like nixtune-deck, and because
+        -- no PostgreSQL client library could be built where this was
+        -- written. Everything that touches the database is in that one
+        -- module. A statement the server refuses ends psql
+        -- (ON_ERROR_STOP), the program throws, and systemd starts it
+        -- again in 30 s.
+}
+
+-- ---------------------------------------------------------------------
+-- Test obligations (packages/nixtune-catalog/test, run in the Nix build)
+
+--   PaceSpec     Hours inside a day and across midnight; Quiet only
+--                after the whole cpu_idle_for, lost at one busy sample,
+--                own work not counted; cpu_percent 0; the purse holds
+--                any run of work to its share (property); Crew; Rest.
+--   MachineSpec  the mount a root is on; network mounts; /proc/stat;
+--                /proc/self/stat past a name with spaces and brackets.
+--   ProbeSpec    tag names; a Picard FLAC's every column; MP4 names;
+--                tags on the stream (Ogg, Opus); UFID in ID3v2.3 and
+--                2.4; no id from a cut or absent tag.
+--   WalkSpec     audio by extension; name_crc; a tree with a link to a
+--                file, a link loop, hidden entries.
+--   PsqlSpec     COPY's text format round trip (property).
+--
+-- NOT in the build, run by hand on 2026-12-01 against PostgreSQL 16 and
+-- ffmpeg 6.1: one pass over real FLAC, MP3 and Ogg files with a name
+-- holding quotes and a semicolon; AudioIdIgnoresTags; a missing root
+-- and an empty root (AMissingLibraryEmptiesNothing); a removed, a
+-- changed and a returned file; Fetch and Arrived through to `arrived`
+-- and to `failed` after three tries; the measured shares under Purse;
+-- the switch to the idle share; nothing done outside the hours.
+
+-- ---------------------------------------------------------------------
+-- Known issues
+
+-- KnownIssue audio_id_depends_on_ffmpeg
+--   The audio id is a hash of the packets as ffmpeg's reader cuts them.
+--   A later ffmpeg could cut some format differently, and files of that
+--   format would then get new ids. The program records which ffmpeg
+--   made the ids (meta.ffmpeg) and says so in the journal when it
+--   changes. It was tested with ffmpeg 6.1; the owner's nixpkgs has
+--   ffmpeg 9. Not yet built: a pass that re-reads every file under the
+--   new ffmpeg and maps old ids to new by path.
+--
+-- KnownIssue one_catalog_one_machine
+--   One process indexes. Workers on several machines would need the
+--   library at the same path on each, and rows claimed with SKIP LOCKED.
+--   Not built.
+--
+-- KnownIssue ufid_past_four_megabytes
+--   See rule RecordingId.
+--
+-- KnownIssue nix_build_unverified
+--   The package was compiled and tested with GHC 9.4.7 directly. cabal
+--   and the Nix build could not be run where it was written. The module
+--   was evaluated to a system derivation for a local and a remote
+--   database, not built.
+
+-- ---------------------------------------------------------------------
+-- NOT BUILT, in the order planned
+--
+--   1. Reading the catalog from the page: a query service the Library
+--      view asks in place of MPD's find and list, with a selection that
+--      is the query itself.
+--   2. Canonical album lists from MusicBrainz release groups, by
+--      recording id (nixtune-page.allium P39's coverage rule prefers a
+--      deluxe edition and brings its bonus tracks).
+--   3. Favourites, ratings, play counts, smart playlists, keyed by
+--      audio_id so they survive a rename.
+--   4. Audio analysis and "more like this".
+--   5. Matching outside playlists against the catalog and filling
+--      `wanted` from what is missing.

@@ -1,0 +1,374 @@
+-- | The catalog at work: walk the library, probe what is new, ask for
+-- what is wanted, wait, and do it again, at the pace it is allowed.
+--
+-- Everything it knows is in the database, and every stage keeps its
+-- place there, so the process can be stopped at any moment and loses
+-- at most the batch it had in hand.
+--
+--   WALK   Every audio file under every root is listed with its size
+--          and time. A file that is new, or whose size or time changed,
+--          is marked `found`. When the whole walk of a root has been
+--          read without an error and found at least one file, the rows
+--          under that root the walk did not see are marked `gone`. A
+--          root that is missing, unreadable in part, or empty marks
+--          nothing gone: a NAS that is down is not an empty library.
+--
+--   PROBE  Files marked `found` are read, a batch at a time, by as many
+--          workers as the pace allows: tags and format from ffprobe,
+--          the audio id from ffmpeg. A file that cannot be read is
+--          marked `failed` with the reason and is tried again when its
+--          size or time changes.
+--
+--   FETCH  With a fetch command configured, each `wanted` row is handed
+--          to it once (rule Fetch). The command is the person's own
+--          program; the catalog only says what is wanted and where to
+--          put it, and finds the file on a later walk like any other.
+module Nixtune.Catalog.Catalog
+  ( serve
+  , status
+  , want
+  ) where
+
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.Async (forConcurrently_)
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
+import Control.Exception (IOException, try)
+import Control.Monad (forM, forM_, unless, void, when)
+import Data.ByteString (ByteString)
+import Data.ByteString.Char8 qualified as B
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
+import Data.Maybe (fromMaybe)
+import Data.Text qualified as T
+import Data.Text.Encoding (decodeUtf8', encodeUtf8)
+import Data.Time.Clock.POSIX (getPOSIXTime)
+import Data.Time.LocalTime (LocalTime (..), TimeOfDay (..), ZonedTime (..), getZonedTime)
+import Nixtune.Catalog.Machine (Plan (..), describe, ownSeconds, sample, survey)
+import Nixtune.Catalog.Pace (Limits (..), Mode (..), Purse, Watch, crew, earn, observe, purse, restFor, waitFor, watching)
+import Nixtune.Catalog.Probe (Facts (..), Tools (..), ffmpegVersion, probe)
+import Nixtune.Catalog.Psql (Db, copyIn, exec, rows)
+import Nixtune.Catalog.Psql qualified as Psql
+import Nixtune.Catalog.Schema (schema)
+import Nixtune.Catalog.Settings (Settings (..), Wish (..))
+import Nixtune.Catalog.Walk (Found (..), nameCrc, relativeTo, walk)
+import System.Directory (doesDirectoryExist)
+import System.Environment (getEnvironment)
+import System.Exit (ExitCode (..))
+import System.IO (hFlush, stdout)
+import System.Process (CreateProcess (..), proc, waitForProcess, withCreateProcess)
+
+say :: String -> IO ()
+say l = putStrLn l >> hFlush stdout
+
+now :: IO Double
+now = realToFrac <$> getPOSIXTime
+
+text :: String -> ByteString
+text = encodeUtf8 . T.pack
+
+untext :: ByteString -> String
+untext = either (const "") T.unpack . decodeUtf8'
+
+int :: Integral a => a -> ByteString
+int = B.pack . show . toInteger
+
+-- | The pace, kept up to date by `look` and read by every worker.
+data Pacer = Pacer
+  { pLimits :: !Limits
+  , pCoresOf :: !Int
+  , pWatch :: !(IORef Watch)
+  , pMode :: !(IORef (Maybe Mode))
+  , pLooked :: !(IORef Double)
+  , pPurse :: !(MVar Purse)
+  }
+
+-- | Sample the machine when the last sample is five seconds old.
+look :: Pacer -> IO Mode
+look p = do
+  t <- now
+  last' <- readIORef (pLooked p)
+  when (t - last' >= 5) $ do
+    writeIORef (pLooked p) t
+    s <- sample t
+    forM_ s $ \one -> do
+      z <- getZonedTime
+      let TimeOfDay h m _ = localTimeOfDay (zonedTimeToLocalTime z)
+      w <- readIORef (pWatch p)
+      let (w', mode) = observe (pLimits p) (h * 60 + m) one w
+      old <- readIORef (pMode p)
+      writeIORef (pWatch p) w'
+      writeIORef (pMode p) (Just mode)
+      when (Just mode /= old) $ say $ case mode of
+        Closed -> "pace: resting (outside the hours, or the machine is in use and --percent is 0)"
+        Paced n -> "pace: " <> show n <> " percent of the machine"
+  fromMaybe Closed <$> readIORef (pMode p)
+
+-- | Wait until work is allowed and the purse holds processor time,
+-- and say at what percent of the machine. While work is not allowed
+-- the purse earns nothing.
+allowed :: Pacer -> IO Int
+allowed p = do
+  mode <- look p
+  t <- now
+  own <- ownSeconds
+  case mode of
+    Closed -> do
+      modifyMVar_ (pPurse p) (const (pure (purse t own)))
+      threadDelay 5000000
+      allowed p
+    Paced n -> do
+      wait <- modifyMVar (pPurse p) $ \held ->
+        let counted = earn n (pCoresOf p) t own held in pure (counted, waitFor n (pCoresOf p) counted)
+      if wait <= 0
+        then pure n
+        else threadDelay (round (wait * 1e6)) >> allowed p
+
+-- | Rest after reading, when a reading limit is set.
+restFrom :: Pacer -> Double -> Integer -> IO ()
+restFrom p took bytes = do
+  let whole = restFor (maxRead (pLimits p)) took bytes
+  when (whole > 0.01) (threadDelay (round (whole * 1e6)))
+
+-- | Index for ever, or once.
+serve :: Settings -> IO ()
+serve s = do
+  plan <- survey (roots s)
+  mapM_ say (describe plan)
+  say
+    ( "pace: "
+        <> show (steady (limits s))
+        <> " percent of the machine in use, "
+        <> show (whenIdle (limits s))
+        <> " percent when everything else has used under "
+        <> show (idleBelow (limits s))
+        <> " percent for "
+        <> show (idleFor (limits s))
+        <> " s"
+    )
+  db <- Psql.open (psqlPath s) (database s)
+  mapM_ (exec db) schema
+  noteFfmpeg s db
+  t0 <- now
+  own0 <- ownSeconds
+  pacer <- Pacer (limits s) (pCores plan) <$> newIORef watching <*> newIORef Nothing <*> newIORef 0 <*> newMVar (purse t0 own0)
+  let pass = do
+        walkAll s pacer db
+        probeAll s plan pacer db
+        fetchAll s pacer db
+      forever' = do
+        pass
+        say ("pass done; the next walk is in " <> show (rescanMinutes s) <> " minutes")
+        threadDelay (rescanMinutes s * 60 * 1000000)
+        forever'
+  if once s then pass >> Psql.close db else forever'
+
+-- | Write down which ffmpeg is making the audio ids, and say so when
+-- it is not the one that made the ids already there.
+noteFfmpeg :: Settings -> Db -> IO ()
+noteFfmpeg s db = do
+  version <- ffmpegVersion (Tools (ffprobePath s) (ffmpegPath s))
+  forM_ version $ \v -> do
+    before <- rows db "select value from meta where key = 'ffmpeg'"
+    case before of
+      [ [ Just old ] ]
+        | old /= v ->
+            say ("ids: the audio ids so far were made by " <> untext old <> " and this is " <> untext v <> ". If a format's ids come out different, files of that format will show as new sounds.")
+      _ -> pure ()
+    exec db "create temporary table if not exists tool (value text)"
+    exec db "truncate tool"
+    copyIn db "tool (value)" [ [ Just v ] ]
+    exec db "insert into meta (key, value) select 'ffmpeg', value from tool on conflict (key) do update set value = excluded.value"
+
+-- ---------------------------------------------------------------------
+-- Walk
+
+walkAll :: Settings -> Pacer -> Db -> IO ()
+walkAll s pacer db = do
+  void (allowed pacer)
+  exec db "update meta set value = (value::bigint + 1)::text where key = 'walk'"
+  number <- rows db "select value from meta where key = 'walk'"
+  let walkNo = case number of
+        [ [ Just v ] ] -> v
+        _ -> "0"
+  exec db "create temporary table if not exists seen (path text primary key, root text, rel text, size bigint, mtime bigint, name_crc text)"
+  forM_ (roots s) $ \root -> do
+    there <- doesDirectoryExist root
+    if not there
+      then say ("walk: " <> root <> " is not there, so nothing under it is marked gone")
+      else do
+        let rootB = text root
+        count <- newIORef (0 :: Int)
+        began <- now
+        let visit files = do
+              exec db "truncate seen"
+              copyIn
+                db
+                "seen (path, root, rel, size, mtime, name_crc)"
+                [ [ Just (fPath f), Just rootB, Just (relativeTo rootB (fPath f)), Just (int (fSize f)), Just (int (fMtime f)), nameCrc (fPath f) ]
+                | f <- files
+                ]
+              exec db $
+                "insert into files (path, root, rel, size, mtime, name_crc, stage, seen_walk)\
+                \ select path, root, rel, size, mtime, name_crc, 'found', "
+                  <> walkNo
+                  <> " from seen\
+                     \ on conflict (path) do update set\
+                     \ stage = case when files.size <> excluded.size or files.mtime <> excluded.mtime or files.stage = 'gone' then 'found' else files.stage end,\
+                     \ size = excluded.size, mtime = excluded.mtime, name_crc = excluded.name_crc,\
+                     \ root = excluded.root, rel = excluded.rel, seen_walk = excluded.seen_walk"
+              modifyIORef' count (+ length files)
+        -- The walk waits to be allowed before its first directory and
+        -- on the purse between directories, like any other work.
+        void (allowed pacer)
+        (unreadable, misnamed) <- walk rootB (void (allowed pacer)) visit
+        n <- readIORef count
+        took <- subtract began <$> now
+        say ("walk: " <> root <> ": " <> show n <> " audio files in " <> show (round took :: Int) <> " s")
+        when (misnamed > 0) (say ("walk: " <> show misnamed <> " files under " <> root <> " have names that are not UTF-8 and are left out"))
+        if unreadable > 0 || n == 0
+          then say ("walk: " <> root <> (if n == 0 then " held no audio files" else " had " <> show unreadable <> " directories that could not be read") <> ", so nothing under it is marked gone")
+          else do
+            exec db "truncate seen"
+            copyIn db "seen (path)" [ [ Just rootB ] ]
+            exec db ("update files set stage = 'gone' where root = (select path from seen) and seen_walk < " <> walkNo <> " and stage <> 'gone'")
+
+-- ---------------------------------------------------------------------
+-- Probe
+
+data Outcome = Read' !ByteString !Facts | Unread !ByteString !String
+
+probeAll :: Settings -> Plan -> Pacer -> Db -> IO ()
+probeAll s plan pacer db = do
+  exec db "create temporary table if not exists got (path text primary key, audio_id text, title text, artist text, album_artist text, album text, date text, original_date text, genre text, disc integer, track integer, duration_ms integer, codec text, sample_rate integer, bits integer, channels integer, bit_rate integer, mb_recording text, mb_track text, mb_release text, mb_release_group text, mb_artist text, mb_album_artist text, isrc text)"
+  exec db "create temporary table if not exists got_tags (path text, key text, value text)"
+  exec db "create temporary table if not exists got_failed (path text primary key, error text)"
+  let tools = Tools (ffprobePath s) (ffmpegPath s)
+      loop total = do
+        batch <- rows db ("select path, size from files where stage = 'found' order by path limit " <> int (pBatch plan))
+        let todo = [ (p, maybe 0 (fromMaybe 0 . fmap fst . B.readInteger) size) | [ Just p, size ] <- batch ]
+        if null todo
+          then when (total > 0) (say ("probe: caught up, " <> show total <> " files read this pass"))
+          else do
+            percent <- allowed pacer
+            let workers = crew percent (pCores plan) (pReaders plan)
+            queue <- newMVar todo
+            done <- newMVar []
+            forConcurrently_ [ 1 .. workers ] (\_ -> worker tools pacer queue done)
+            outcomes <- readMVar done
+            store db outcomes
+            let n = total + length outcomes
+            when (n `div` 1000 /= total `div` 1000) (say ("probe: " <> show n <> " files read this pass"))
+            loop n
+  loop (0 :: Int)
+
+worker :: Tools -> Pacer -> MVar [(ByteString, Integer)] -> MVar [Outcome] -> IO ()
+worker tools pacer queue done = do
+  next <- modifyMVar queue $ \case
+    [] -> pure ([], Nothing)
+    (x : rest) -> pure (rest, Just x)
+  forM_ next $ \(path, size) -> do
+    void (allowed pacer)
+    began <- now
+    result <- probe tools (untext path)
+    took <- subtract began <$> now
+    modifyMVar_ done (pure . (either (Unread path) (Read' path) result :))
+    restFrom pacer took size
+    worker tools pacer queue done
+
+store :: Db -> [Outcome] -> IO ()
+store db outcomes = do
+  exec db "begin"
+  exec db "truncate got, got_tags, got_failed"
+  copyIn
+    db
+    "got (path, audio_id, title, artist, album_artist, album, date, original_date, genre, disc, track, duration_ms, codec, sample_rate, bits, channels, bit_rate, mb_recording, mb_track, mb_release, mb_release_group, mb_artist, mb_album_artist, isrc)"
+    [ [ Just p, Just (audioId f), title f, artist f, albumArtist f, album f, date f, originalDate f, genre f, int <$> disc f, int <$> track f, int <$> durationMs f, codec f, int <$> sampleRate f, int <$> bits f, int <$> channels f, int <$> bitRate f, mbRecording f, mbTrack f, mbRelease f, mbReleaseGroup f, mbArtist f, mbAlbumArtist f, isrc f ]
+    | Read' p f <- outcomes
+    ]
+  copyIn db "got_tags (path, key, value)" [ [ Just p, Just k, Just v ] | Read' p f <- outcomes, (k, v) <- tags f ]
+  copyIn db "got_failed (path, error)" [ [ Just p, Just (text e) ] | Unread p e <- outcomes ]
+  exec db "delete from tracks where path in (select path from got union all select path from got_failed)"
+  exec db "delete from tags where path in (select path from got union all select path from got_failed)"
+  exec db "insert into tracks select * from got"
+  exec db "insert into tags (path, key, value) select path, key, value from got_tags on conflict do nothing"
+  exec db "update files set stage = 'probed', error = null, probed_at = now() where path in (select path from got)"
+  exec db "update files set stage = 'failed', error = got_failed.error, probed_at = now() from got_failed where files.path = got_failed.path"
+  -- A wanted track has arrived when a file with its recording id or
+  -- its ISRC is in the library.
+  exec db "update wanted set state = 'arrived' where state in ('wanted', 'asked', 'failed') and exists (select 1 from got where (wanted.mb_recording is not null and got.mb_recording = wanted.mb_recording) or (wanted.isrc is not null and got.isrc = wanted.isrc))"
+  exec db "commit"
+
+-- ---------------------------------------------------------------------
+-- Fetch
+
+-- | How many times a wanted track is handed to the fetch command
+-- before it is marked failed.
+fetchTries :: Int
+fetchTries = 3
+
+fetchAll :: Settings -> Pacer -> Db -> IO ()
+fetchAll s pacer db = forM_ (fetchCommand s) $ \command -> do
+  wanted <- rows db "select id, mb_recording, isrc, artist, title, album, source, source_ref from wanted where state = 'wanted' order by id limit 50"
+  unless (null wanted) (say ("fetch: " <> show (length wanted) <> " wanted tracks go to " <> command))
+  base <- getEnvironment
+  outcomes <- forM wanted $ \case
+    [ Just ident, recording, isrcOf, artistOf, titleOf, albumOf, source, ref ] -> do
+      void (allowed pacer)
+      let field name v = ("NIXTUNE_WANTED_" <> name, maybe "" untext v)
+          extra =
+            [ ("NIXTUNE_WANTED_ID", untext ident)
+            , field "RECORDING" recording
+            , field "ISRC" isrcOf
+            , field "ARTIST" artistOf
+            , field "TITLE" titleOf
+            , field "ALBUM" albumOf
+            , field "SOURCE" source
+            , field "REF" ref
+            , ("NIXTUNE_INTAKE", fromMaybe "" (intake s))
+            ]
+      r <- try (withCreateProcess (proc command []) { env = Just (extra <> base) } (\_ _ _ ph -> waitForProcess ph))
+      pure $ case r of
+        Right ExitSuccess -> [ Just ident, Just "t", Nothing ]
+        Right (ExitFailure n) -> [ Just ident, Just "f", Just (text ("ended with " <> show n)) ]
+        Left (e :: IOException) -> [ Just ident, Just "f", Just (text (show e)) ]
+    _ -> pure []
+  exec db "create temporary table if not exists fetched (id bigint primary key, ok boolean, note text)"
+  exec db "truncate fetched"
+  copyIn db "fetched (id, ok, note)" (filter (not . null) outcomes)
+  exec db $
+    "update wanted set tries = wanted.tries + 1, asked_at = now(), note = coalesce(fetched.note, wanted.note),\
+    \ state = case when fetched.ok then 'asked' when wanted.tries + 1 >= "
+      <> int fetchTries
+      <> " then 'failed' else 'wanted' end\
+         \ from fetched where wanted.id = fetched.id"
+
+-- ---------------------------------------------------------------------
+-- The other commands
+
+-- | Counts, for a person: files by stage, and wanted tracks by state.
+status :: Settings -> IO ()
+status s = do
+  db <- Psql.open (psqlPath s) (database s)
+  mapM_ (exec db) schema
+  stages <- rows db "select stage, count(*) from files group by stage order by stage"
+  forM_ stages $ \r -> say ("files " <> unwords [ untext v | Just v <- r ])
+  ids <- rows db "select count(*), count(distinct audio_id), count(mb_recording) from tracks"
+  forM_ ids $ \case
+    [ Just a, Just b, Just c ] -> say ("tracks " <> untext a <> ", distinct audio ids " <> untext b <> ", with a MusicBrainz recording id " <> untext c)
+    _ -> pure ()
+  wants <- rows db "select state, count(*) from wanted group by state order by state"
+  forM_ wants $ \r -> say ("wanted " <> unwords [ untext v | Just v <- r ])
+  Psql.close db
+
+-- | Add one wanted track.
+want :: Settings -> Wish -> IO ()
+want s w = do
+  db <- Psql.open (psqlPath s) (database s)
+  mapM_ (exec db) schema
+  exec db "create temporary table wish (mb_recording text, isrc text, artist text, title text, album text, source text, source_ref text, note text)"
+  copyIn
+    db
+    "wish (mb_recording, isrc, artist, title, album, source, source_ref, note)"
+    [ [ text <$> wRecording w, text <$> wIsrc w, text <$> wArtist w, text <$> wTitle w, text <$> wAlbum w, Just (text (fromMaybe "hand" (wSource w))), Just (text (fromMaybe "" (wRef w))), text <$> wNote w ] ]
+  exec db "insert into wanted (mb_recording, isrc, artist, title, album, source, source_ref, note) select * from wish on conflict do nothing"
+  say "wanted: added"
+  Psql.close db

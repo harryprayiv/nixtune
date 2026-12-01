@@ -1,0 +1,16 @@
+module Main (main) where
+
+import MachineSpec qualified
+import PaceSpec qualified
+import ProbeSpec qualified
+import PsqlSpec qualified
+import Test.Hspec (hspec)
+import WalkSpec qualified
+
+main :: IO ()
+main = hspec $ do
+  PaceSpec.spec
+  MachineSpec.spec
+  ProbeSpec.spec
+  WalkSpec.spec
+  PsqlSpec.spec
