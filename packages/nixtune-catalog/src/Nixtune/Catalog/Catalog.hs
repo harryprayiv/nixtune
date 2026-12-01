@@ -330,12 +330,19 @@ probeAll s plan pacer board db = do
   exec db "create temporary table if not exists got_failed (path text primary key, error text)"
   let tools = Tools (ffprobePath s) (ffmpegPath s)
       loop total = do
-        batch <- rows db ("select path, size from files where stage = 'found' order by path limit " <> int (pBatch plan))
+        -- How many files are read before any of them is written down.
+        -- At a small share a file takes seconds, and the plan's batch
+        -- would be most of an hour with nothing to show for it and
+        -- that much to do again after a restart. So the batch is two
+        -- files for each percent of the machine the catalog has, and
+        -- never more than the plan's: ten files at 5 percent.
+        percent <- allowed pacer
+        let size' = max 4 (min (pBatch plan) (percent * 2))
+        batch <- rows db ("select path, size from files where stage = 'found' order by path limit " <> int size')
         let todo = [ (p, maybe 0 (fromMaybe 0 . fmap fst . B.readInteger) size) | [ Just p, size ] <- batch ]
         if null todo
           then when (total > 0) (say ("probe: caught up, " <> show total <> " files read this pass"))
           else do
-            percent <- allowed pacer
             let workers = crew percent (pCores plan) (pReaders plan)
             queue <- newMVar todo
             done <- newMVar []
