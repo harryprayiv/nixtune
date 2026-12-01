@@ -50,6 +50,9 @@ config {
     fetch_command: Path? = null
     fetch_intake: Path? = null              -- required with fetch_command
     status_file: Path? = "/run/nixtune-catalog/catalog.prom"   -- null: none kept
+    api_enable: Boolean = false             -- a second service, nixtune-catalog-api
+    api_address: String = "127.0.0.1"
+    api_port: Integer = 8611
 
     -- the program's own
     sample_every: Duration = 5.seconds      -- how often the machine is looked at
@@ -58,6 +61,9 @@ config {
     longest_tag: Integer = 8192             -- bytes; a longer value is not kept
     network_readers: Integer = 2            -- most files read at once from a network mount
     beat_every: Duration = 60.seconds       -- the status file is never older than this while alive
+    api_max_body: Integer = 2000000         -- bytes
+    api_max_paths: Integer = 5000
+    api_patience: Duration = 15.seconds     -- one request, first byte to last
 }
 
 -- ---------------------------------------------------------------------
@@ -341,72 +347,50 @@ invariant AnOldStatusFileMeansStopped {
 -- ---------------------------------------------------------------------
 -- The database
 
-invariant NoValueInAStatement {
-    -- Every value reaches the database through COPY, in COPY's text
-    -- format. Statements are constants and numbers the program made.
-    for statement in StatementsSent:
-        not ContainsTextFrom(statement, FilesOrTags)
+-- ---------------------------------------------------------------------
+-- The api: `nixtune-catalog api`, added 2026-12-01
+
+rule ApiTracks {
+    when: HttpRequest(POST, "/v1/tracks", body)
+    requires: config.api_enable
+    requires: Bytes(body) <= config.api_max_body and Count(Lines(body)) <= config.api_max_paths
+    ensures:
+        Replied(200, for rel in NonEmptyLines(body) where exists File f with f.rel = rel and f.stage = probed:
+            CopyLine(rel, track.audio_id, track.mb_release_group, track.mb_release, track.mb_recording, track.disc, track.track))
 
     @guidance
-        -- The database is reached through one long-lived psql child
-        -- (module Psql). Chosen so the program depends on nothing
-        -- outside GHC's own libraries, like nixtune-deck, and because
-        -- no PostgreSQL client library could be built where this was
-        -- written. Everything that touches the database is in that one
-        -- module. A statement the server refuses ends psql
-        -- (ON_ERROR_STOP), the program throws, and systemd starts it
-        -- again in 30 s.
+        -- A path is a file's path under its root, which is the name a
+        -- player's MPD has for it, because the player's music directory
+        -- is the same export (the catalog's root is the whole export).
+        -- One line for each path the catalog has read, in no order; a
+        -- path it has not read has no line. The same relative path
+        -- under two roots is one line. COPY's text format, as Psql
+        -- writes it: \N for no value.
+        -- A body or a count over the limit is 413. A database that
+        -- does not answer is 503, and the next request opens a new
+        -- session. Any other path is 404, any other method 405.
+        -- GET /v1/health is 200 while the database answers.
+        -- One request a connection. Requests take turns on one session.
 }
 
--- ---------------------------------------------------------------------
--- Test obligations (packages/nixtune-catalog/test, run in the Nix build)
-
---   PaceSpec     Hours inside a day and across midnight; Quiet only
---                after the whole cpu_idle_for, lost at one busy sample,
---                own work not counted; cpu_percent 0; the purse holds
---                any run of work to its share (property); Crew; Rest.
---   MachineSpec  the mount a root is on; network mounts; /proc/stat;
---                /proc/self/stat past a name with spaces and brackets.
---   ProbeSpec    tag names; a Picard FLAC's every column; MP4 names;
---                tags on the stream (Ogg, Opus); UFID in ID3v2.3 and
---                2.4; no id from a cut or absent tag.
---   WalkSpec     audio by extension; name_crc; a tree with a link to a
---                file, a link loop, hidden entries.
---   PsqlSpec     COPY's text format round trip (property).
---   ReportSpec   Status: every stage and state present, the three
---                single values, lines Prometheus reads, no count below
---                nothing, written whole with nothing left beside it, a
---                path that cannot be written gives a line and no throw.
+invariant TheApiOnlyReads {
+    -- Every statement the api sends is a constant of the program, and
+    -- none of them changes a catalog table. Paths reach the database
+    -- through COPY into the session's one temporary table and are
+    -- never part of a statement. The session is read-only by default
+    -- as well, which makes the server refuse a plain UPDATE, DROP or
+    -- CREATE on it; that is a second guard and not the guarantee (see
+    -- KnownIssue api_shares_the_catalogs_account
+--   The api runs as the catalog's own database role, because that is
+--   the one role the database admits, and that role owns the tables.
+--   Its session is read-only by default, which a session can override
+--   with BEGIN READ WRITE (tried: it can). So the server does not hold
+--   the api to reading; the program does, by having no statement that
+--   writes. A role of its own with SELECT only would. Not built.
 --
--- NOT in the build, run by hand on 2026-12-01 against PostgreSQL 16 and
--- ffmpeg 6.1: one pass over real FLAC, MP3 and Ogg files with a name
--- holding quotes and a semicolon; AudioIdIgnoresTags; a missing root
--- and an empty root (AMissingLibraryEmptiesNothing); a removed, a
--- changed and a returned file; Fetch and Arrived through to `arrived`
--- and to `failed` after three tries; the measured shares under Purse;
--- the switch to the idle share; nothing done outside the hours; the
--- status file after a pass, last_pass kept in meta, and a status path
--- that cannot be written.
-
--- ---------------------------------------------------------------------
--- Known issues
-
--- KnownIssue audio_id_depends_on_ffmpeg
---   The audio id is a hash of the packets as ffmpeg's reader cuts them.
---   A later ffmpeg could cut some format differently, and files of that
---   format would then get new ids. The program records which ffmpeg
---   made the ids (meta.ffmpeg) and says so in the journal when it
---   changes. It was tested with ffmpeg 6.1; the owner's nixpkgs has
---   ffmpeg 9. Not yet built: a pass that re-reads every file under the
---   new ffmpeg and maps old ids to new by path.
---
--- KnownIssue one_catalog_one_machine
---   One process indexes. Workers on several machines would need the
---   library at the same path on each, and rows claimed with SKIP LOCKED.
---   Not built.
---
--- KnownIssue ufid_past_four_megabytes
---   See rule RecordingId.
+-- KnownIssue api_is_plain_http
+--   No TLS and no password: for a LAN behind a firewall rule. It gives
+--   out file names and ids.
 --
 -- KnownIssue nix_build_unverified
 --   The package was compiled and tested with GHC 9.4.7 directly. cabal
@@ -417,12 +401,17 @@ invariant NoValueInAStatement {
 -- ---------------------------------------------------------------------
 -- NOT BUILT, in the order planned
 --
---   1. Reading the catalog from the page: a query service the Library
---      view asks in place of MPD's find and list, with a selection that
+--   1. PARTLY BUILT 2026-12-01: the api (rule ApiTracks) and album
+--      mode's use of it (nixtune-page.allium P39a). Not built: the
+--      Library view's columns, track list and search asked of the
+--      catalog in place of MPD's find and list, with a selection that
 --      is the query itself.
---   2. Canonical album lists from MusicBrainz release groups, by
---      recording id (nixtune-page.allium P39's coverage rule prefers a
---      deluxe edition and brings its bonus tracks).
+--   2. Canonical album lists from MusicBrainz itself: what a release
+--      group's track list IS, so that a missing track can be seen as
+--      missing and a deluxe edition's bonus tracks told from the album
+--      (P39's coverage rule still prefers the edition with the most
+--      track numbers). What is built groups the files the library has
+--      by the ids in their tags; it asks MusicBrainz nothing.
 --   3. Favourites, ratings, play counts, smart playlists, keyed by
 --      audio_id so they survive a rename.
 --   4. Audio analysis and "more like this".

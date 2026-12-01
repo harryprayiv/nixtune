@@ -574,6 +574,38 @@
 --       selection changed meanwhile. A filter matching more than
 --       config.album_fetch_limit is refused with the reason (P4).
 --
+--   P39a. WITH A CATALOG, IDS DECIDE AND NAMES DO NOT. Added 2026-12-01.
+--       Where capabilities.json names a catalog (catalogPath, a path on
+--       this host that its nginx proxies to nixtune-catalog's api), the
+--       tracks about to be put in album order are first sent there by
+--       file name (POST <catalogPath>/v1/tracks), and what comes back is
+--       each file's MusicBrainz release group, release and recording
+--       (nixtune-catalog.allium rule ApiTracks). Then, for a file the
+--       catalog has ids for:
+--         a. the ALBUM is its release group, not its album artist and
+--            album tags. Two folders tagged "Electric Ladyland" and
+--            "Electric Ladyland (Remastered)" are one album; two
+--            different records with one title are two.
+--         b. the EDITION is its release, not its folder. One pressing
+--            ripped to FLAC and to MP3 is one edition, played from the
+--            better file of each track; a release kept a folder a disc
+--            is one edition.
+--         c. a track with no number is one per recording, not one per
+--            title.
+--         d. disc and track numbers are MPD's, and the catalog's where
+--            MPD has none.
+--       A file the catalog has no ids for joins the release group of the
+--       identified files in its own folder when those agree on one;
+--       failing that, of the identified files with its album tags, when
+--       those agree on one; failing that it is placed by its tags (P39).
+--       The buttons are held while the catalog is asked. The wait is
+--       bounded by the host's nginx, not by the page. With no catalog
+--       named, no answer, or an answer that is not 200, the order is
+--       P39's from tags alone, and nothing is lost but the ids. The note
+--       says which happened: every track placed by its release, some,
+--       none, or that the catalog did not answer. With no catalog named
+--       the note is P39's, unchanged.
+--
 --   P40. ADDS HAVE A DESTINATION. Builds P13's add_to_playlist, in a
 --       different shape from PlaylistPickerOpened. The host's track list
 --       carries "Add to": the queue, or one saved playlist. With a
@@ -1115,6 +1147,7 @@ value Capabilities {
     youtube_path: String?        -- the helper's websocket, or null (P28)
     youtube_artist: String?      -- the album artist to pin, or null (P29)
     youtube_directory: String?   -- the download folder, or null (P42)
+    catalog_path: String?        -- where the catalog is asked, or null (P39a)
     multiroom: Multiroom?        -- this room and its peers, or null (P42)
     max_volume: Integer
     public_url: String
@@ -2575,12 +2608,20 @@ rule AlbumFetchArrives {
     ensures:
         page.album_pending = false
         if request.gen = library.tracks.gen:
-            Delivered(if request.albums then AlbumOrder(ParseSongs(lines)) else ParseSongs(lines), request.play)
+            if request.albums:
+                page.album_pending = page.caps.catalog_path != null
+                known = CatalogAsked(page.caps.catalog_path, ParseSongs(lines))   -- P39a; nothing when silent or absent
+                page.album_pending = false
+                Delivered(AlbumOrder(ParseSongs(lines), known), request.play)
+            else:
+                Delivered(ParseSongs(lines), request.play)
         else:
             Said("the selection changed, so nothing was added")
 
     @guidance
-        -- AlbumOrder is P39's arithmetic and performs nothing. Delivered
+        -- AlbumOrder is P39's arithmetic, with P39a's when the catalog
+        -- answered, and performs nothing. Picks the page already holds
+        -- take the same path without the fetch. Delivered
         -- sends one command list: `add <uri>` each for the queue, with
         -- `clear` before and `play` after when playing; `playlistadd
         -- <name> <uri>` each for a playlist. The reply to a command list
