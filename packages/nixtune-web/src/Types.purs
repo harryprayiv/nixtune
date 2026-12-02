@@ -144,19 +144,24 @@ type ColDrag =
 -- | the page shows what the deck last said.
 type Kiss = { fade :: Int, glide :: String }
 
--- | The left edge of a property's column being dragged in the track
--- | table's heading row. The columns stand against the right of the
--- | row and the title has what is left, so the edge under the pointer
--- | moves with it: dragged left the column widens, and the title pays.
+-- | An edge of a column being dragged in the track table's heading
+-- | row. One shown column stretches (Props.stretch). A column before
+-- | it stands against the left of the row and is sized by its right
+-- | edge; a column after it stands against the right and is sized by
+-- | its left edge. Either way the edge under the pointer moves with it,
+-- | and the stretching column pays.
 -- |
 -- |   key     the property
 -- |   start   where the pointer went down
 -- |   width   the column's width at the grab, in pixels
--- |   most    the widest it may go, which leaves the title titleFloor
+-- |   sign    1 when the edge is the column's right, -1 when its left
+-- |   most    the widest it may go, which leaves the stretching column
+-- |           stretchFloor
 type PropDrag =
   { key :: String
   , start :: Number
   , width :: Number
+  , sign :: Number
   , most :: Number
   , subs :: Array H.SubscriptionId
   }
@@ -649,7 +654,7 @@ data Action
   | ToggleProp String
   -- In the column settings: a shown property moved one place earlier
   -- (-1) or later (1), and every dragged width forgotten. In the heading
-  -- row: the left edge of a property's column grabbed, dragged, let go.
+  -- row: an edge of a property's column grabbed, dragged, let go.
   | MoveProp String Int
   | ResetPropWidths
   | GrabProp String Event
@@ -922,12 +927,13 @@ propsKey :: String
 propsKey = "nixtune.props"
 
 -- | The narrowest a dragged column goes, and what a drag leaves the
--- | title, in pixels. The second is the 7rem of Props.gridColumns.
+-- | column that stretches, in pixels. The second is the 7rem of
+-- | Props.gridColumns.
 propFloor :: Number
-propFloor = 28.0
+propFloor = 36.0
 
-titleFloor :: Number
-titleFloor = 112.0
+stretchFloor :: Number
+stretchFloor = 112.0
 
 -- | Every attribution in the database, in one command.
 stickerFind :: String
