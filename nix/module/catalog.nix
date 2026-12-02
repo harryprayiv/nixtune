@@ -461,9 +461,6 @@ in
         IOSchedulingClass = "idle";
         CPUWeight = 1;
         IOWeight = 1;
-        # The program reads its own processor time from its control
-        # group, which counts ffmpeg while it is still running.
-        CPUAccounting = true;
         # /run/nixtune-catalog, for the status file. Readable by anyone,
         # and kept while the service is stopped or restarting, so the
         # node exporter is never pointed at a directory that is not
