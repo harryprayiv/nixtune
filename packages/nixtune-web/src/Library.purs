@@ -448,10 +448,12 @@ tagColumn st axis =
 -- | as well as a thing to queue.
 -- |
 -- | Where the list is wide enough it is a table: one line a track, and
--- | a column each for the number, title, artist, album, year, what the
--- | file is, and its length, under a row of headings. A track is one
--- | thing on one line, read across. Where it is not wide enough the row
--- | is two lines: the title, and under it the artist and album.
+-- | a column for each property that is switched on (Props), in the
+-- | order they were put in, under a row of headings. The number, the
+-- | title, the file badge and the length are properties like the rest.
+-- | Where it is not wide enough the row is two lines, as it always was:
+-- | the number, the title over the artist and album, the badge and the
+-- | length, and no choice of columns.
 -- | Every cell comes from the file's tags and is blank when the tag is
 -- | missing.
 -- |
@@ -464,36 +466,41 @@ tagColumn st axis =
 trackRow :: forall m. State -> Tracks -> Int -> Song -> H.ComponentHTML Action () m
 trackRow st t row s =
   HH.li [ classes ([ "song" ] <> (if on then [ "picked" ] else [])) ]
-    [ HH.span [ cls "num" ] [ HH.text (maybe "" show s.track) ]
-    -- One button holds every text cell, so the whole width of the row
-    -- selects. Where the list is a table its cells sit side by side
-    -- under the headings (trackHead), one for the title and one for
-    -- each property that is switched on (Props); where it is not, the
-    -- title stands over one line that carries the artist and album, and
-    -- the property cells are not drawn. index.html does both from the
-    -- same markup; the grid's tracks are set here, since which
-    -- properties are shown is the person's choice.
-    , HH.button
-        [ cls "grow cells"
-        , HP.title "Click to select, ctrl or cmd click to add to the selection, shift click for a run, ctrl or cmd A for all"
-        , HP.style (gridOf st)
-        , HE.onClick (ChooseTrack row)
+    ( if st.browser.wide then [ body (gridOf st) (map cell (Props.shown st.props)), plus ]
+      else
+        [ HH.span [ cls "num" ] [ HH.text (maybe "" show s.track) ]
+        , body ""
+            [ HH.span [ cls "c-title" ] ([ HH.text (Mpd.songTitle s) ] <> unidentified)
+            , HH.span [ cls "c-line" ] [ HH.text (Mpd.songLine s) ]
+            ]
+        , HH.span [ cls "c-fmt" ] [ gradeBadge s ]
+        , HH.span [ cls "time" ] [ HH.text (if s.duration > 0.0 then Mpd.clock s.duration else "") ]
+        , plus
         ]
-        ( [ HH.span [ cls "c-title" ] ([ HH.text (Mpd.songTitle s) ] <> unidentified) ]
-            <> map (\p -> HH.span [ cls (cellClass p), HP.style cellInset ] [ HH.text (Props.cell p s fact) ]) (Props.shown st.props)
-            <> [ HH.span [ cls "c-line" ] [ HH.text (Mpd.songLine s) ] ]
-        )
-    , HH.span [ cls "c-fmt" ] [ gradeBadge s ]
-    , HH.span [ cls "time" ] [ HH.text (if s.duration > 0.0 then Mpd.clock s.duration else "") ]
-    , HH.button
-        [ cls "ghost icon-btn"
-        , HP.title ("Add this track to " <> destWords st)
-        , HE.onClick \_ -> AddPath s.file
-        ]
-        [ iconSized "sm" "plus" ]
-    ]
+    )
   where
   on = isPicked t row
+  -- One button holds every cell, so the whole width of the row selects.
+  body style inner =
+    HH.button
+      [ cls "grow cells"
+      , HP.title "Click to select, ctrl or cmd click to add to the selection, shift click for a run, ctrl or cmd A for all"
+      , HP.style style
+      , HE.onClick (ChooseTrack row)
+      ]
+      inner
+  plus =
+    HH.button
+      [ cls "ghost icon-btn"
+      , HP.title ("Add this track to " <> destWords st)
+      , HP.style (if st.browser.wide then "flex:none;width:2.1rem" else "")
+      , HE.onClick \_ -> AddPath s.file
+      ]
+      [ iconSized "sm" "plus" ]
+  cell p = HH.span [ cls (cellClass p), HP.style (cellStyle p) ] case p.key of
+    "title" -> [ HH.text (Mpd.songTitle s) ] <> unidentified
+    "format" -> [ gradeBadge s ]
+    _ -> [ HH.text (Props.cell p s fact) ]
   -- What the catalog knows of this row, while the list is the
   -- catalog's (Types.State.facts).
   fact = if st.fromCatalog then Array.index st.facts (row - t.from) else Nothing
@@ -509,20 +516,32 @@ trackRow st t row s =
       ]
     _ -> []
 
--- | The class a property's cell takes: the stylesheet already has one
--- | for a name and one for a figure, and draws neither where the list
--- | is not a table.
+-- | The class a property's cell takes. The stylesheet already has one
+-- | each for the number, the title, the badge and the length, one for a
+-- | name and one for a figure.
 cellClass :: Props.Prop -> String
-cellClass p = if p.figures then "c-year" else "c-album"
+cellClass p = case p.key of
+  "num" -> "num"
+  "title" -> "c-title"
+  "format" -> "c-fmt"
+  "time" -> "time"
+  _ -> if p.figures then "c-year" else "c-album"
 
--- | A property's cell and its heading start a little way in from the
--- | column's left edge, which is where the heading's resize handle is.
-cellInset :: String
-cellInset = "padding-left:.5rem"
+-- | A cell's own style in the table. The stylesheet gives the number,
+-- | the badge and the length fixed widths for the row they used to
+-- | stand in; here the grid's track is the width, so those are undone.
+-- | Half a rem of padding each side keeps words apart and is where a
+-- | heading's resize handle sits.
+cellStyle :: Props.Prop -> String
+cellStyle p =
+  "display:block;width:auto;min-width:0;padding:0 .5rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"
+    <> (if Array.elem p.key [ "num", "time", "format" ] then ";text-align:right" else ";text-align:left")
 
--- | The grid a row's cells and the headings are laid out on.
+-- | The grid a row's cells and the headings are laid out on. The row
+-- | and the heading row are given the same padding here, so a column
+-- | is in the same place in both.
 gridOf :: State -> String
-gridOf st = "grid-template-columns:" <> Props.gridColumns st.propWidths (Props.shown st.props)
+gridOf st = "column-gap:0;padding-left:.3rem;padding-right:.3rem;grid-template-columns:" <> Props.gridColumns st.propWidths (Props.shown st.props)
 
 -- | The headings over the table. Same cells, same widths, as a row.
 -- |
@@ -532,27 +551,24 @@ gridOf st = "grid-template-columns:" <> Props.gridColumns st.propWidths (Props.s
 -- | heading in force carries an arrow. While the list is MPD's own
 -- | nothing sorts, because MPD cannot.
 -- |
--- | The left edge of every property's heading is a handle: dragged, it
--- | sizes that column (Main.GrabProp). The columns stand against the
--- | right of the row and the title has what they leave, so the edge
--- | stays under the pointer.
+-- | An edge of every heading but one is a handle: dragged, it sizes
+-- | that column (Main.GrabProp). The one without is the column that
+-- | stretches (Props.stretch). A column before it has its handle on the
+-- | right and a column after it on the left, so the edge stays under
+-- | the pointer.
 -- |
--- | At the end of the row is the column settings: the properties the
+-- | At the end of the row is the column settings: every property the
 -- | table can show (Props), each with a box to show it, and for the
 -- | shown ones two arrows that move it earlier or later in the row. All
 -- | of it is kept in the browser.
 trackHead :: forall m. State -> H.ComponentHTML Action () m
 trackHead st =
   HH.div [ cls "trackcols", HP.style "position:relative" ]
-    ( [ heading "num" "#" "track" []
-      , HH.div [ cls "grow cells", HP.ref headRef, HP.style (gridOf st) ]
-          ([ heading "c-title" "Title" "title" [] ] <> map (\p -> heading (cellClass p) p.label p.sort [ handle p ]) shown)
-      , heading "c-fmt" "File" "codec" []
-      , heading "time" "Time" "time" []
+    ( [ HH.div [ cls "grow cells", HP.ref headRef, HP.style (gridOf st) ] (Array.mapWithIndex heading shown)
       , HH.button
           [ classes ([ "ghost", "icon-btn" ] <> (if st.propsOpen then [ "on" ] else []))
           , HP.title "Choose which columns the list shows, and their order"
-          , HP.style "padding:0;display:flex;align-items:center;justify-content:center"
+          , HP.style "flex:none;width:2.1rem;padding:0;display:flex;align-items:center;justify-content:center"
           , HE.onClick \_ -> ToggleProps
           ]
           [ iconSized "sm" "sliders" ]
@@ -561,24 +577,30 @@ trackHead st =
     )
   where
   shown = Props.shown st.props
-  heading c label key extra =
+  flexAt = Props.stretch shown >>= \k -> Array.findIndex (\p -> p.key == k) shown
+  heading i p =
     HH.span
-      ( [ cls c, HP.style ("position:relative" <> (if null extra then "" else ";" <> cellInset) <> (if st.fromCatalog then ";cursor:pointer" else "")) ]
-          <> (if st.fromCatalog then [ HP.title ("Sort by " <> label), HE.onClick \_ -> SortBy key ] else [])
+      ( [ cls (cellClass p), HP.style ("position:relative;" <> cellStyle p <> (if st.fromCatalog then ";cursor:pointer" else "")) ]
+          <> (if st.fromCatalog then [ HP.title ("Sort by " <> p.label), HE.onClick \_ -> SortBy p.sort ] else [])
       )
-      ( extra
-          <> [ HH.text label ]
-          <> case st.trackSort of
-            Just o | st.fromCatalog && o.key == key -> [ iconSized "sm" (if o.desc then "down" else "up") ]
+      ( [ HH.text p.label ]
+          <>
+            ( case st.trackSort of
+                Just o | st.fromCatalog && o.key == p.sort -> [ iconSized "sm" (if o.desc then "down" else "up") ]
+                _ -> []
+            )
+          <> case flexAt of
+            Just f | i < f -> [ handle p "right" ]
+            Just f | i > f -> [ handle p "left" ]
             _ -> []
       )
-  -- The handle is the first few pixels of its heading, with a line down
-  -- the column's edge. The heading's inset keeps its text clear of it.
-  handle p =
+  -- The handle is the padding at one edge of its heading, with a line
+  -- down that edge.
+  handle p side =
     HH.span
       [ HP.title ("Drag to resize the " <> p.label <> " column")
       , HP.style
-          ( "position:absolute;left:0;top:-.3rem;bottom:-.3rem;width:.5rem;cursor:col-resize;touch-action:none;border-left:1px solid "
+          ( "position:absolute;" <> side <> ":0;top:-.3rem;bottom:-.3rem;width:.5rem;cursor:col-resize;touch-action:none;border-" <> side <> ":1px solid "
               <> (if map _.key st.propDrag == Just p.key then "currentColor" else "var(--line)")
           )
       , HE.handler (EventType "pointerdown") (GrabProp p.key)

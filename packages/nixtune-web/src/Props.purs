@@ -1,14 +1,14 @@
 -- | The track table's columns: what can be shown about a track, how
 -- | each is written in a cell, and what clicking its heading sorts by.
 -- |
--- | The number, the title, the file badge and the length are always
--- | there. Everything else is a property that can be switched on and off
--- | from the column settings at the end of the heading row, and the
--- | choice is kept in the browser (Layout).
+-- | Every column of the table is a property, the number, the title, the
+-- | file badge and the length included. Each can be switched on and off
+-- | and moved earlier or later from the column settings at the end of
+-- | the heading row, and each can be dragged to a width in the heading
+-- | row. The choice is kept in the browser (Layout).
 -- |
--- | The settings also say which order the shown properties stand in, and
--- | a column's left edge can be dragged in the heading row to size it.
--- | The title has whatever width the properties leave.
+-- | One shown column stretches: it has whatever width the others leave
+-- | (`stretch`). The rest keep the width they were given.
 -- |
 -- | A property is read from the Song where MPD's listing carries it and
 -- | from the catalog's Fact where it does not (Canon). While the list is
@@ -23,6 +23,7 @@ module Props
   , listed
   , Sized
   , widthOf
+  , stretch
   , cell
   , gridColumns
   , dateOf
@@ -45,32 +46,38 @@ import Mpd as Mpd
 -- |   label    its heading
 -- |   sort     the catalog's name for the order a click on the heading
 -- |            asks for (packages/nixtune-catalog, Api.sortKeys)
--- |   width    its share of the row, as a CSS grid track
+-- |   width    its share of the row, as a CSS grid track. A cell has
+-- |            half a rem of padding each side, which this includes.
 -- |   figures  whether it is set in the figures' face, like the year
 type Prop = { key :: String, label :: String, sort :: String, width :: String, figures :: Boolean }
 
 all :: Array Prop
 all =
-  [ { key: "artist", label: "Artist", sort: "artist", width: "minmax(0, 1.5fr)", figures: false }
+  [ { key: "num", label: "#", sort: "track", width: "2.6rem", figures: true }
+  , { key: "title", label: "Title", sort: "title", width: "minmax(7rem, 2.2fr)", figures: false }
+  , { key: "artist", label: "Artist", sort: "artist", width: "minmax(0, 1.5fr)", figures: false }
   , { key: "album", label: "Album", sort: "album", width: "minmax(0, 1.9fr)", figures: false }
-  , { key: "year", label: "Year", sort: "year", width: "3rem", figures: true }
+  , { key: "year", label: "Year", sort: "year", width: "4rem", figures: true }
+  , { key: "format", label: "File", sort: "codec", width: "7.9rem", figures: true }
+  , { key: "time", label: "Time", sort: "time", width: "4rem", figures: true }
   , { key: "albumartist", label: "Album artist", sort: "albumartist", width: "minmax(0, 1.5fr)", figures: false }
   , { key: "genre", label: "Genre", sort: "genre", width: "minmax(0, 1fr)", figures: false }
   , { key: "composer", label: "Composer", sort: "composer", width: "minmax(0, 1.3fr)", figures: false }
-  , { key: "disc", label: "Disc", sort: "disc", width: "2.4rem", figures: true }
-  , { key: "codec", label: "Codec", sort: "codec", width: "3.6rem", figures: true }
-  , { key: "rate", label: "kHz", sort: "rate", width: "3.2rem", figures: true }
-  , { key: "bits", label: "Bits", sort: "bits", width: "2.6rem", figures: true }
-  , { key: "bitrate", label: "kbps", sort: "bitrate", width: "3.4rem", figures: true }
-  , { key: "size", label: "MB", sort: "size", width: "3.4rem", figures: true }
-  , { key: "added", label: "Added", sort: "added", width: "5.6rem", figures: true }
-  , { key: "copies", label: "Copies", sort: "copies", width: "3.6rem", figures: true }
+  , { key: "disc", label: "Disc", sort: "disc", width: "3.4rem", figures: true }
+  , { key: "codec", label: "Codec", sort: "codec", width: "4.6rem", figures: true }
+  , { key: "rate", label: "kHz", sort: "rate", width: "4.2rem", figures: true }
+  , { key: "bits", label: "Bits", sort: "bits", width: "3.6rem", figures: true }
+  , { key: "bitrate", label: "kbps", sort: "bitrate", width: "4.4rem", figures: true }
+  , { key: "size", label: "MB", sort: "size", width: "4.4rem", figures: true }
+  , { key: "added", label: "Added", sort: "added", width: "6.6rem", figures: true }
+  , { key: "copies", label: "Copies", sort: "copies", width: "4.6rem", figures: true }
   , { key: "path", label: "Path", sort: "path", width: "minmax(0, 2.4fr)", figures: false }
   ]
 
--- | What the table shows until somebody chooses: what it always showed.
+-- | What the table shows until somebody chooses: what it always showed,
+-- | in the order it always showed it.
 defaults :: Array String
-defaults = [ "artist", "album", "year" ]
+defaults = [ "num", "title", "artist", "album", "year", "format", "time" ]
 
 byKey :: String -> Maybe Prop
 byKey k = Array.find (\p -> p.key == k) all
@@ -91,22 +98,42 @@ type Sized = { key :: String, px :: Number }
 widthOf :: Array Sized -> String -> Maybe Number
 widthOf sized key = map _.px (Array.find (\s -> s.key == key) sized)
 
--- | The title's track and then one for each shown property, as the
--- | grid the heading row and every row are laid out on. A property that
--- | was dragged to a width has it, and gives some up only when the list
--- | is too narrow for all of them; the rest have their own share. The
--- | title keeps 7rem whatever happens (Types.titleFloor).
+-- | The shown column that stretches: the title when it is shown, else
+-- | the first column of words, else the first column. Its edges are
+-- | its neighbours' handles, and it gives way when one of them is
+-- | dragged.
+stretch :: Array Prop -> Maybe String
+stretch ps = map _.key case Array.find (\p -> p.key == "title") ps of
+  Just t -> Just t
+  Nothing -> case Array.find (\p -> not p.figures) ps of
+    Just w -> Just w
+    Nothing -> Array.head ps
+
+-- | One grid track for each shown property, as the grid the heading
+-- | row and every row are laid out on. A property that was dragged to
+-- | a width has it, and gives some up only when the list is too narrow
+-- | for all of them; the rest have their own share. Once any shown
+-- | column has a dragged width, the stretching column takes all that
+-- | is left and keeps 7rem whatever happens (Types.stretchFloor).
 gridColumns :: Array Sized -> Array Prop -> String
-gridColumns sized ps = joinWith " " ([ "minmax(7rem, 2.2fr)" ] <> map track ps)
+gridColumns sized ps = joinWith " " (map track ps)
   where
-  track p = case widthOf sized p.key of
-    Just px -> "minmax(0, " <> show px <> "px)"
-    Nothing -> p.width
+  flex = stretch ps
+  dragged = Array.any (\p -> Just p.key /= flex && Array.any (\s -> s.key == p.key) sized) ps
+  track p
+    | Just p.key == flex = if dragged then "minmax(7rem, 1fr)" else p.width
+    | otherwise = case widthOf sized p.key of
+        Just px -> "minmax(0, " <> show px <> "px)"
+        Nothing -> p.width
 
 -- | What a cell says. Blank when the file's tags have nothing, or when
--- | only the catalog knows and the list is not the catalog's.
+-- | only the catalog knows and the list is not the catalog's. The file
+-- | badge is not words, and Library draws it.
 cell :: Prop -> Song -> Maybe Fact -> String
 cell p s fact = case p.key of
+  "num" -> maybe "" show s.track
+  "title" -> Mpd.songTitle s
+  "time" -> if s.duration > 0.0 then Mpd.clock s.duration else ""
   "artist" -> fromMaybe "" s.artist
   "album" -> fromMaybe "" s.album
   "year" -> fromMaybe "" (Mpd.songYear s)

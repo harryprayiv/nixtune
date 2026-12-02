@@ -144,7 +144,7 @@ import Types
   , shownVolume
   , stickerFind
   , stickerName
-  , titleFloor
+  , stretchFloor
   , unmuteFloor
   , vetoFind
   , vetoLimit
@@ -614,10 +614,10 @@ handle = case _ of
   ResetPropWidths -> do
     H.modify_ _ { propWidths = [] }
     saveTable
-  -- The left edge of a property's column, grabbed in the heading row.
-  -- Every shown column is first given the width it has on the page at
-  -- this moment, so the title is the only thing left that stretches and
-  -- the edge under the pointer moves exactly as far as the pointer.
+  -- An edge of a property's column, grabbed in the heading row. Every
+  -- shown column is first given the width it has on the page at this
+  -- moment, so the stretching column is the only thing left that gives
+  -- and the edge under the pointer moves exactly as far as the pointer.
   GrabProp key ev -> do
     st <- H.get
     for_ (MouseEvent.fromEvent ev) \me -> when (isNothing st.propDrag) do
@@ -627,11 +627,19 @@ handle = case _ of
         cells <- liftEffect (ParentNode.children (Element.toParentNode el) >>= HTMLCollection.toArray)
         rects <- liftEffect (traverse Element.getBoundingClientRect cells)
         let
-          keys = map _.key (Props.shown st.props)
-          -- The first cell is the title's; the rest are the properties'.
-          measured = Array.zipWith (\k r -> { key: k, px: r.width }) keys (Array.drop 1 rects)
-          title = maybe 0.0 _.width (head rects)
-        for_ (Props.widthOf measured key) \width -> do
+          shown = Props.shown st.props
+          keys = map _.key shown
+          -- One heading for each shown property, in their order.
+          measured = Array.zipWith (\k r -> { key: k, px: r.width }) keys rects
+          flex = Props.stretch shown
+          room = fromMaybe 0.0 (flex >>= Props.widthOf measured)
+          -- Before the stretching column the edge is the right one.
+          before = fromMaybe false do
+            f <- flex
+            at <- Array.elemIndex key keys
+            mid <- Array.elemIndex f keys
+            pure (at < mid)
+        for_ (Props.widthOf measured key) \width -> when (flex /= Just key) do
           doc <- liftEffect (window >>= document)
           let
             target = HTMLDocument.toEventTarget doc
@@ -641,13 +649,20 @@ handle = case _ of
           off <- H.subscribe (HQE.eventListener (EventType "pointercancel") target (const (Just DropProp)))
           H.modify_ _
             { propWidths = kept <> measured
-            , propDrag = Just { key, start: toNumber (MouseEvent.clientX me), width, most: width + max 0.0 (title - titleFloor), subs: [ move, up, off ] }
+            , propDrag = Just
+                { key
+                , start: toNumber (MouseEvent.clientX me)
+                , width
+                , sign: if before then 1.0 else -1.0
+                , most: width + max 0.0 (room - stretchFloor)
+                , subs: [ move, up, off ]
+                }
             }
   DragProp ev -> do
     st <- H.get
     for_ st.propDrag \d -> for_ (MouseEvent.fromEvent ev) \me -> do
       let
-        px = clamp propFloor (max propFloor d.most) (d.width - (toNumber (MouseEvent.clientX me) - d.start))
+        px = clamp propFloor (max propFloor d.most) (d.width + d.sign * (toNumber (MouseEvent.clientX me) - d.start))
       H.modify_ \s -> s { propWidths = map (\w -> if w.key == d.key then w { px = px } else w) s.propWidths }
   DropProp -> do
     st <- H.get
