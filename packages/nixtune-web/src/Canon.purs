@@ -33,6 +33,7 @@ module Canon
   , Wanted
   , Page
   , query
+  , queryRaw
   , queryBody
   , parseQuery
   ) where
@@ -170,7 +171,7 @@ type Fact =
   , copies :: Int
   }
 
--- | An order: one of the names the catalog sorts by (Props.sortOf), and
+-- | An order: one of the names the catalog sorts by (a Prop's `sort`), and
 -- | whether it is turned round.
 type Sort = { key :: String, desc :: Boolean }
 
@@ -217,8 +218,13 @@ queryBody w =
 -- | One window of the track list. Nothing when the catalog did not
 -- | answer.
 query :: String -> Wanted -> Aff (Maybe Page)
-query path w = do
-  r <- AX.post ResponseFormat.string (path <> "/v1/query") (Just (RequestBody.string (queryBody w)))
+query path w = queryRaw path (queryBody w)
+
+-- | The same request with a body written elsewhere: a smart playlist's
+-- | rule asks for things the track list never does (Rule.body).
+queryRaw :: String -> String -> Aff (Maybe Page)
+queryRaw path body = do
+  r <- AX.post ResponseFormat.string (path <> "/v1/query") (Just (RequestBody.string body))
   pure $ case r of
     Right res | res.status == StatusCode 200 -> Just (parseQuery res.body)
     _ -> Nothing

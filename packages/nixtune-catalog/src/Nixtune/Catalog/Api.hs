@@ -39,7 +39,21 @@
 --                       q         text that must be in the title,
 --                                 artist, album artist, album, genre or
 --                                 date, whatever the case
+--                       who       a name that must be the file's
+--                                 artist or its album artist, whatever
+--                                 the case; several are alternatives
 --                       lossless  1 for files of a lossless format only
+--                       identified  1 for files that carry a MusicBrainz
+--                                 recording id only
+--                       once      1 for one row for each recording: of
+--                                 the files that carry one recording id
+--                                 the one from the earliest release is
+--                                 kept, and then the best copy of that. A
+--                                 file with no recording id is still one
+--                                 row for each sound.
+--                       from, to  the first and the last year, by the
+--                                 original date, or the date of a file
+--                                 with none
 --                       sort      one of `sortKeys`; another name, or
 --                                 none, is the library's own order,
 --                                 which is by path
@@ -300,15 +314,20 @@ tracks paths db = do
 -- | A query, as read from a request's body.
 data Query = Query
   { wants :: ![(ByteString, ByteString)]
-  -- ^ genre, artist, album and q lines, the values as text
+  -- ^ genre, artist, album, who and q lines, the values as text
   , lossless :: !Bool
+  , identified :: !Bool
+  -- ^ only files that carry a MusicBrainz recording id
+  , perRecording :: !Bool
+  -- ^ one row for each recording, not one for each sound
+  , years :: !(Maybe Int, Maybe Int)
+  -- ^ the first and the last year, either or both
   , sortBy :: !ByteString
   , descending :: !Bool
   , offset :: !Int
   , limit :: !Int
   }
   deriving stock (Eq, Show)
-
 -- | Read a body. A line that is not a known name and a value is left
 -- out. The sort is a name from `sortKeys` or it is the library's own
 -- order, and the window is numbers within bounds, so everything of a
@@ -319,8 +338,11 @@ data Query = Query
 readQuery :: ByteString -> Query
 readQuery body =
   Query
-    { wants = [ (k, v) | (k, v) <- pairs, k `elem` [ "genre", "artist", "album", "q" ], not (B.null v) ]
+    { wants = [ (k, v) | (k, v) <- pairs, k `elem` [ "genre", "artist", "album", "who", "q" ], not (B.null v) ]
     , lossless = lookup "lossless" pairs == Just "1"
+    , identified = lookup "identified" pairs == Just "1"
+    , perRecording = lookup "once" pairs == Just "1"
+    , years = (year "from", year "to")
     , sortBy = case lookup "sort" pairs of
         Just k | k `elem` map fst sortKeys -> k
         _ -> "path"
@@ -333,6 +355,11 @@ readQuery body =
     number name fallback = case lookup name pairs >>= B.readInt of
       Just (n, rest) | B.null rest -> n
       _ -> fallback
+    -- A year is four digits' worth, so it is compared as text with the
+    -- first four characters of a date.
+    year name = case lookup name pairs >>= B.readInt of
+      Just (n, rest) | B.null rest, n >= 0, n <= 9999 -> Just n
+      _ -> Nothing
 
 -- | What a result can be ordered by, and the SQL each name stands for,
 -- over the columns of `best` below. Text is ordered without case.
@@ -344,6 +371,7 @@ sortKeys =
   , ("albumartist", "lower(coalesce(nullif(album_artist, ''), artist))")
   , ("album", "lower(album)")
   , ("year", "left(coalesce(nullif(original_date, ''), date), 4)")
+  , ("date", "coalesce(nullif(original_date, ''), date)")
   , ("genre", "lower(genre)")
   , ("composer", "lower((select value from tags g where g.path = best.path and g.key = 'composer'))")
   , ("track", "track")
@@ -374,7 +402,9 @@ queried q db = do
     \ select t.*, f.rel, f.size, extract(epoch from f.first_seen)::bigint as added,\
     \ lower(substring(f.rel from '[^.]+$')) in "
       <> losslessFiles
-      <> " as keeps\
+      <> " as keeps, "
+      <> (if perRecording q then "coalesce(t.mb_recording, t.audio_id)" else "t.audio_id")
+      <> " as one\
          \ from tracks t join files f on f.path = t.path\
          \ where f.stage = 'probed'"
       <> narrowed "genre" "t.genre"
@@ -382,10 +412,20 @@ queried q db = do
       <> narrowed "album" "t.album"
       <> " and (not exists (select 1 from wanted_of where kind = 'q')\
          \ or exists (select 1 from wanted_of where kind = 'q' and position(lower(value) in lower(concat_ws(chr(1), t.title, t.artist, t.album_artist, t.album, t.genre, t.date))) > 0))"
+      <> " and (not exists (select 1 from wanted_of where kind = 'who')\
+         \ or lower(t.artist) in (select lower(value) from wanted_of where kind = 'who')\
+         \ or lower(t.album_artist) in (select lower(value) from wanted_of where kind = 'who'))"
       <> (if lossless q then " and lower(substring(f.rel from '[^.]+$')) in " <> losslessFiles else "")
+      <> (if identified q then " and t.mb_recording is not null" else "")
+      <> maybe "" (\y -> " and left(coalesce(nullif(t.original_date, ''), t.date), 4) >= '" <> fourDigits y <> "'") (fst (years q))
+      <> maybe "" (\y -> " and left(coalesce(nullif(t.original_date, ''), t.date), 4) <= '" <> fourDigits y <> "'") (snd (years q))
       <> "), best as (\
-         \ select distinct on (audio_id) *, count(*) over (partition by audio_id) as copies from hit\
-         \ order by audio_id, keeps desc, bits desc nulls last, sample_rate desc nulls last, (mb_recording is not null) desc, bit_rate desc nulls last, rel)\
+         \ select distinct on (one) *, count(*) over (partition by one) as copies from hit\
+         \ order by one, "
+      -- Of the files of one recording the earliest release is kept,
+      -- which is the record it was made for and not a later collection.
+      <> (if perRecording q then "coalesce(nullif(original_date, ''), date) asc nulls last, " else "")
+      <> "keeps desc, bits desc nulls last, sample_rate desc nulls last, (mb_recording is not null) desc, bit_rate desc nulls last, rel)\
          \ select rel, audio_id, title, artist, album_artist, album, date, original_date, genre, disc, track, duration_ms,\
          \ codec, sample_rate, bits, channels, bit_rate, size, added,\
          \ case when mb_recording is null then 0 else 1 end,\
@@ -399,6 +439,7 @@ queried q db = do
       <> " offset "
       <> B.pack (show (offset q))
   where
+    fourDigits y = let t = B.pack (show y) in B.replicate (4 - B.length t) '0' <> t
     narrowed kind column =
       " and (not exists (select 1 from wanted_of where kind = '"
         <> kind

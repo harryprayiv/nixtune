@@ -25,7 +25,13 @@ spec = describe "Api" $ do
     (lossless q, sortBy q, descending q, offset q, limit q) `shouldBe` (True, "year", True, 400, 200)
 
   it "reads an empty query as the whole library in its own order" $
-    readQuery "" `shouldBe` Query [] False "path" False 0 200
+    readQuery "" `shouldBe` Query [] False False False (Nothing, Nothing) "path" False 0 200
+
+  it "reads what a smart playlist asks: who, identified, once, and the years" $ do
+    let q = readQuery "who\tMetallica\nidentified\t1\nonce\t1\nfrom\t1983\nto\t1991\nsort\tdate\n"
+    wants q `shouldBe` [ ("who", "Metallica") ]
+    (identified q, perRecording q, years q, sortBy q) `shouldBe` (True, True, (Just 1983, Just 1991), "date")
+    years (readQuery "from\t1983; drop table files\nto\t-4\n") `shouldBe` (Nothing, Nothing)
 
   it "takes only a sort it knows, and a window within bounds" $ do
     sortBy (readQuery "sort\trel; drop table files\n") `shouldBe` "path"

@@ -2,6 +2,10 @@
 -- | the queue and the playlists, the save-as field under the queue, the
 -- | list of saved playlists, and one playlist open for editing. State in,
 -- | markup out; Playlists performs what the buttons name.
+-- |
+-- | Every playlist has a colour of its own (Marks). It is the stripe on
+-- | its row in the list, the frame round it when it is open, and the
+-- | mark on every row of the queue whose track is in it.
 module PlaylistView
   ( paneSwitch
   , paneHead
@@ -15,14 +19,17 @@ import Prelude
 
 import Data.Array (length, null)
 import Data.Array as Array
-import Data.Maybe (Maybe(..), maybe)
+import Data.Maybe (Maybe(..), isJust, maybe)
 import Data.String (take)
 import Halogen as H
 import Halogen.HTML as HH
 import Halogen.HTML.Events as HE
 import Halogen.HTML.Properties as HP
+import Marks as Marks
 import Mpd as Mpd
 import Reorder (rowRef, rowShift)
+import RowView as RowView
+import Rule as Rule
 import Types (Action(..), PlArm(..), QueuePane(..), State)
 import Ui (classes, cls, gradeBadge, icon, iconSized)
 import Web.Event.Event (EventType(..))
@@ -101,7 +108,17 @@ saveForm st =
 -- | The playlists saved on the player.
 savedView :: forall m. State -> Array (H.ComponentHTML Action () m)
 savedView st =
-  [ paneHead "saved" "Saved playlists" "Kept on the player. They outlive the queue and a restart. Open one to edit it." ]
+  [ paneHead "saved" "Saved playlists" "Kept on the player. They outlive the queue and a restart. Open one to edit it."
+  , HH.div [ cls "row-actions" ]
+      [ HH.div [ cls "grow-space" ] []
+      , HH.button
+          [ cls "withicon"
+          , HP.title "Make a playlist from a rule the catalog answers: an artist's recordings in order, each once"
+          , HE.onClick \_ -> SetPane PaneSmart
+          ]
+          [ iconSized "sm" "plus", HH.text "Smart playlist" ]
+      ]
+  ]
     <> noteOf st
     <>
       [ if null st.saved then HH.p [ cls "empty" ] [ HH.text "No saved playlists yet. Build a queue, then save it from the Queue tab." ]
@@ -109,10 +126,16 @@ savedView st =
       ]
   where
   row p =
-    HH.li [ cls "song" ]
+    -- The stripe is the playlist's own colour.
+    HH.li [ cls "song", HP.style ("border-left:5px solid " <> Marks.tone (Marks.hueOf st p.name)) ]
       [ HH.button [ cls "grow", HP.title "Open to edit", HE.onClick \_ -> SetPane (PaneEdit p.name) ]
           [ HH.div [ cls "title" ] [ HH.text p.name ]
-          , HH.div [ cls "line" ] [ HH.text (if p.modified == "" then "" else "saved " <> take 10 p.modified) ]
+          , HH.div [ cls "line" ]
+              [ HH.text
+                  ( (if p.modified == "" then "" else "saved " <> take 10 p.modified)
+                      <> (if isJust (Marks.ruleOf st p.name) then " · made from a rule" else "")
+                  )
+              ]
           ]
       , HH.button [ cls "ghost icon-btn", HP.title "Play now: the queue is replaced with this playlist", HE.onClick \_ -> PlayPlaylist p.name ] [ iconSized "sm" "play" ]
       , HH.button [ cls "ghost icon-btn", HP.title "Add this playlist's tracks to the end of the queue", HE.onClick \_ -> AddPlaylist p.name ] [ iconSized "sm" "toqueue" ]
@@ -124,7 +147,7 @@ savedView st =
 editView :: forall m. State -> String -> Array (H.ComponentHTML Action () m)
 editView st name =
   [ paneHead "saved" ("Playlist: " <> name)
-      "Every change here is written to the player as you make it: a row removed, a row moved, a rename. There is no save button and nothing to lose by leaving."
+      "Every change here is written to the player as you make it: a row removed, a row moved, a rename. There is no save button and nothing to lose by leaving. Drag a row by its handle; tick rows to move or remove several."
   , HH.div [ cls "crumbs" ]
       [ HH.button [ cls "crumb", HE.onClick \_ -> SetPane PaneSaved ] [ HH.text "Playlists" ]
       , HH.span [ cls "crumb crumb-static" ] [ HH.text name ]
@@ -164,7 +187,9 @@ editView st name =
       , deleteButton st name (HH.text "Delete playlist")
       ]
   ]
+    <> smartLine
     <> noteOf st
+    <> (if null st.plSongs then [] else [ RowView.bulk st (length st.plSongs) false ])
     <>
       [ if not (Array.any (\p -> p.name == name) st.saved) && not (null st.saved) then
           HH.p [ cls "empty" ] [ HH.text "This playlist is not on the player any more." ]
@@ -175,6 +200,24 @@ editView st name =
       ]
   where
   tally n = if n == 1 then "1 track" else show n <> " tracks"
+  -- A playlist made from a rule says so, and can be made again from it
+  -- or have its rule opened in the builder.
+  rebuilding = map _.arm st.plArmed == Just (ArmReplace name)
+  smartLine = case Marks.ruleOf st name >>= Rule.decode of
+    Nothing -> []
+    Just rule ->
+      [ HH.div [ cls "row-actions" ]
+          [ HH.span [ cls "note", HP.style "margin:0;flex:1;min-width:0" ] [ HH.text ("Made from a rule: " <> Rule.said rule <> ".") ]
+          , HH.button [ HP.title "Open this rule in the smart playlist builder", HE.onClick \_ -> SmartOpen name ] [ HH.text "Edit rule" ]
+          , HH.button
+              [ classes ([ "mode", "clear" ] <> (if rebuilding then [ "armed" ] else []))
+              , HP.disabled st.smartBusy
+              , HP.title "Replace this playlist with what its rule finds now"
+              , HE.onClick \_ -> SmartRebuild name
+              ]
+              [ HH.text (if rebuilding then "Press again to rebuild" else "Rebuild") ]
+          ]
+      ]
   held = map _.from st.drag
   -- The rows carry the queue's refs and drag handlers: only one of the
   -- two lists is ever on the page, and Main sends a drag in an open
@@ -191,18 +234,20 @@ editView st name =
       )
       [ HH.button
           [ cls "grip"
-          , HP.title "Drag to reorder, or focus and use the arrow keys"
+          , HP.title "Drag to reorder, or focus and use the arrow keys. A ticked row takes the other ticked rows with it."
           , HE.handler (EventType "pointerdown") (GrabRow i)
           , HE.onKeyDown (GripKey i)
           ]
           [ icon "grip" ]
-      , HH.div [ cls "grow" ]
+      , RowView.tick st i
+      , RowView.body i
           [ HH.div [ cls "title" ] [ HH.text (Mpd.songTitle s) ]
           , HH.div [ cls "line" ] [ HH.text (Mpd.songLine s) ]
           ]
       , gradeBadge s
       , HH.span [ cls "time" ] [ HH.text (if s.duration > 0.0 then Mpd.clock s.duration else "") ]
       , HH.button [ cls "ghost icon-btn", HP.title "Remove from this playlist", HE.onClick \_ -> PlRemove i ] [ iconSized "sm" "x" ]
+      , RowView.playButton st "Play from here: the queue is replaced with this playlist, starting at this track" (PlPlayFrom name i)
       ]
 
 -- | Delete, in two presses. In the list it is the row's ×; in an open

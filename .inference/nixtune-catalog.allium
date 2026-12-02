@@ -383,8 +383,16 @@ rule ApiQuery {
         (no wanted.artist or (f.album_artist ?? f.artist) in wanted.artist) and
         (no wanted.album  or f.album in wanted.album) and
         (no wanted.q or ContainsAnyCase(Concat(f.title, f.artist, f.album_artist, f.album, f.genre, f.date), wanted.q)) and
-        (wanted.lossless != "1" or Extension(f.rel) in LosslessExtensions) }
-    let sounds = for each audio_id in passing: Best(files of that audio_id)
+        (no wanted.who or LowerCase(f.artist) in LowerCase(wanted.who) or LowerCase(f.album_artist) in LowerCase(wanted.who)) and
+        (wanted.lossless != "1" or Extension(f.rel) in LosslessExtensions) and
+        (wanted.identified != "1" or f.mb_recording != null) and
+        (no wanted.from or Year(f.original_date ?? f.date) >= wanted.from) and
+        (no wanted.to or Year(f.original_date ?? f.date) <= wanted.to) }
+    let sounds =
+        if wanted.once = "1":
+            for each (f.mb_recording ?? f.audio_id) in passing: Best(files with the earliest (original_date ?? date) of that key)
+        else:
+            for each audio_id in passing: Best(files of that audio_id)
     ensures:
         Replied(200, Slice(Ordered(sounds, wanted.sort, wanted.desc), wanted.offset, wanted.limit) as CopyLine(
             rel, audio_id, title, artist, album_artist, album, date, original_date, genre, disc, track,
@@ -410,6 +418,19 @@ rule ApiQuery {
         -- numbers, the program's own, are written into the statement;
         -- every value a client sent is decoded and reaches the database
         -- as a COPY row the program writes.
+        -- WHAT A SMART PLAYLIST ASKS. Added 2026-12-02 (nixtune-
+        -- page.allium P70). who is a name the file's artist or album
+        -- artist must be, whatever the case, several being
+        -- alternatives. identified keeps only files that carry a
+        -- MusicBrainz recording id. once gives one row for each
+        -- recording id: of its files the ones from the earliest release
+        -- are kept (the record it was made for, not a later
+        -- collection), and of those the Best; a file with no recording
+        -- id is still one row a sound, and copies then counts the files
+        -- of the recording. from and to are years, compared with the
+        -- first four characters of the original date, or of the date
+        -- where there is none. sort also takes date, which is that
+        -- whole date as text.
         -- artist is the album artist, or the artist of a file with
         -- none, as MPD's albumartist is. A file whose genre tag holds
         -- several values is matched on the whole tag, where MPD matches

@@ -3,7 +3,8 @@
 -- | modules agree on. Nothing here does anything; it is the vocabulary
 -- | the other modules are written in, so it depends on none of them
 -- | except Browse, which is the tag browser's own vocabulary, and Canon
--- | and Props, which are the catalog's and the track table's.
+-- | and Props, which are the catalog's and the track table's, and Rule,
+-- | which is what a smart playlist is made from.
 module Types where
 
 import Prelude
@@ -21,6 +22,8 @@ import Halogen as H
 import Mpd (Entry, Song, Status)
 import Mpd as Mpd
 import Props as Props
+import Rule (Rule)
+import Rule as Rule
 import Web.Event.Event (Event)
 import Web.UIEvent.MouseEvent (MouseEvent)
 import Web.Socket.WebSocket (WebSocket)
@@ -211,8 +214,9 @@ type RoomLink =
   }
 
 -- | What the host's Queue view shows: the queue itself, the playlists
--- | saved on the player, or one of them open for editing, by name.
-data QueuePane = PaneQueue | PaneSaved | PaneEdit String
+-- | saved on the player, one of them open for editing, by name, or the
+-- | smart playlist builder.
+data QueuePane = PaneQueue | PaneSaved | PaneEdit String | PaneSmart
 
 derive instance eqQueuePane :: Eq QueuePane
 
@@ -282,6 +286,16 @@ data Req
   -- track list that the page did not hold. What to do with the result,
   -- the listing it belongs to, and whether album mode orders it.
   | RAlbum { play :: Boolean, dest :: Dest, gen :: Int, albums :: Boolean }
+  -- What the saved playlists carry besides their tracks (Marks): the
+  -- colour of each, the rule of each that was made from one, and the
+  -- files of each, asked for by name in one command list.
+  | RHues
+  | RRules
+  | RFiles (Array String)
+  -- A command whose refusal means nothing: a sticker written to a
+  -- playlist on a player too old to keep one, or deleted where there
+  -- was none.
+  | RQuietly
   | RFire
 
 -- | One connection: its socket, whether MPD has greeted on it, and two
@@ -434,6 +448,33 @@ type State =
   , plArmed :: Maybe { arm :: PlArm, press :: Int }
   , plTick :: Int
   , plNote :: Maybe String
+  -- The rows ticked in the list on screen, the queue's or the open
+  -- playlist's, by their place in it, in order; and the row a shift
+  -- click runs from (Rows, RowOps).
+  , rowPicks :: Array Int
+  , rowAnchor :: Maybe Int
+  -- The lock: while it is on, nothing on this page changes what is
+  -- playing (Lock). Kept in this browser.
+  , locked :: Boolean
+  -- What the saved playlists carry besides their tracks (Marks):
+  --
+  --   hues       each playlist's colour, as a hue, from its sticker
+  --   huesKnown  whether the player keeps stickers on playlists; where
+  --              it does not, a colour is worked out from the name
+  --   rules      the rule of each playlist that was made from one
+  --   members    every file that is in a saved playlist, in order of
+  --              file, with the playlists it is in
+  , hues :: Array (Tuple String Int)
+  , huesKnown :: Boolean
+  , rules :: Array (Tuple String String)
+  , members :: Array (Tuple String (Array String))
+  -- The smart playlist builder (Smart): the rule being written, the
+  -- name to save it under, what it last found, and the last word.
+  , smart :: Rule
+  , smartName :: String
+  , smartHits :: Maybe { total :: Int, songs :: Array Song }
+  , smartBusy :: Boolean
+  , smartNote :: Maybe String
   -- The tag browser or the folder tree.
   , mode :: BrowseMode
   -- The tag browser: its columns, their selections and the track list.
@@ -558,6 +599,18 @@ initial =
   , plArmed: Nothing
   , plTick: 0
   , plNote: Nothing
+  , rowPicks: []
+  , rowAnchor: Nothing
+  , locked: false
+  , hues: []
+  , huesKnown: false
+  , rules: []
+  , members: []
+  , smart: Rule.blank
+  , smartName: ""
+  , smartHits: Nothing
+  , smartBusy: false
+  , smartNote: Nothing
   , mode: Tags
   , browser: emptyBrowser 800.0
   , fromCatalog: false
@@ -703,6 +756,33 @@ data Action
   | RenameText String
   | RenamePlaylist Event
   | PlRemove Int
+  -- A row of the open playlist played: the queue becomes that playlist
+  -- and starts at that row.
+  | PlPlayFrom String Int
+  -- Rows of the queue or of the open playlist, ticked: a click on a
+  -- row's box or body (shift takes the run from the last one), all of
+  -- them, none of them; the ticked rows removed; the ticked rows moved
+  -- as one block, to the top (-2), up one (-1), down one (1), to the
+  -- bottom (2), or to just after what is playing (0).
+  | PickRow Int MouseEvent
+  | PickAllRows
+  | ClearRows
+  | RemovePicked
+  | MovePicked Int
+  -- The lock on what is playing, on or off.
+  | ToggleLock
+  -- The smart playlist builder: a field typed in, a switch flipped, the
+  -- rule run, the name typed, the result saved as a playlist, the
+  -- result sent to the queue (true to play it), the builder opened on a
+  -- playlist's own rule, and a playlist made again from its rule.
+  | SmartSet String String
+  | SmartFlip String
+  | SmartRun
+  | SmartName String
+  | SmartSave Event
+  | SmartQueue Boolean
+  | SmartOpen String
+  | SmartRebuild String
   | UpdateLibrary
   -- Twice a minute, a ping on each quiet connection (keepaliveMs says
   -- why), and the check that follows a lost connection after
@@ -915,12 +995,28 @@ isQuiet = case _ of
   -- A playlist deleted from another page between the click that opened
   -- it and the reply: the editor says so from the saved list instead.
   RPlaylistSongs _ -> true
+  RHues -> true
+  RRules -> true
+  RFiles _ -> true
+  RQuietly -> true
   _ -> false
 
 -- | The browser's store key for what the page remembers between visits
 -- | besides the library index: the layout of the library.
 layoutKey :: String
 layoutKey = "nixtune.layout"
+
+-- | The key for the lock on what is playing.
+lockKey :: String
+lockKey = "nixtune.lock"
+
+-- | The stickers a saved playlist carries: its colour, and its rule if
+-- | it was made from one.
+hueSticker :: String
+hueSticker = "nixtune.color"
+
+ruleSticker :: String
+ruleSticker = "nixtune.rule"
 
 -- | And the key for which properties the track table shows.
 propsKey :: String

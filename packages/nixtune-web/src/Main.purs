@@ -58,6 +58,14 @@
 -- |   Canon.purs    the catalog: which release a file is from, and the
 -- |                 track list asked of it
 -- |   Props.purs    the track table's columns
+-- |   Rows.purs     ticked rows of the queue or a playlist, as arithmetic
+-- |   RowOps.purs   ticked rows, performed: remove, move as a block
+-- |   RowView.purs  what those rows share: tick box, marks, the bulk bar
+-- |   Marks.purs    each playlist's colour, rule and files
+-- |   Lock.purs     the lock on what is playing
+-- |   Rule.purs     a smart playlist's rule, as data
+-- |   Smart.purs    smart playlists: run a rule, save it as a playlist
+-- |   SmartView.purs      the smart playlist builder
 -- |   Rooms.purs          multiroom: the coordinators' sockets and requests
 -- |   RoomsView.purs      multiroom: the Rooms view
 -- |   Layout.purs   the library's layout, kept between visits
@@ -96,11 +104,15 @@ import Halogen.VDom.Driver (runUI)
 import Mpd (PlayState(..))
 import Mpd as Mpd
 import Layout as Layout
+import Lock as Lock
+import Marks as Marks
 import Net (askCurrent, askQueue, askStatus, browse, connect, connectDeck, connectYoutube, deckSend, linkOf, liveLink, modifyLink, pushLine, queueTouched, refreshAll, send, setLink, softly, takeBlock, takeLines)
 import Nick (nicknameFor, roleFromPath)
 import Page (render)
 import Reorder (dragTarget, edgePull, rowMiddles)
 import Rooms as Rooms
+import RowOps as RowOps
+import Smart as Smart
 import Tags as Tags
 import Types
   ( Action(..)
@@ -182,8 +194,15 @@ component =
     , eval: H.mkEval H.defaultEval { handleAction = handle, initialize = Just Init }
     }
 
+-- | Every action comes through here. With the lock on, the ones that
+-- | would change what is playing go no further (Lock).
 handle :: forall o m. MonadAff m => Action -> M o m Unit
-handle = case _ of
+handle action = do
+  st <- H.get
+  unless (st.locked && Lock.blocks st action) (perform action)
+
+perform :: forall o m. MonadAff m => Action -> M o m Unit
+perform = case _ of
   Init -> do
     r <- H.liftAff Caps.fetch
     case r of
@@ -199,7 +218,8 @@ handle = case _ of
         -- visits. Kissaten mode is the deck's, and arrives from it.
         browser <- liftEffect (Layout.restore (emptyBrowser (toNumber height)))
         table <- liftEffect (Layout.restoreProps { shown: Props.defaults, widths: [] })
-        H.modify_ _ { caps = Just caps, role = role, nickname = nick, browser = browser, props = table.shown, propWidths = table.widths }
+        locked <- liftEffect Lock.restore
+        H.modify_ _ { caps = Just caps, role = role, nickname = nick, browser = browser, props = table.shown, propWidths = table.widths, locked = locked }
         connect Cmd
         connect Idle
         connect Lib
@@ -426,7 +446,9 @@ handle = case _ of
       let
         to = dragTarget d
         at j = fromMaybe j (Array.index st.queue j >>= _.pos)
-      case Playlists.editing st of
+      -- A ticked row takes the other ticked rows with it (RowOps).
+      block <- RowOps.dropped d.from to
+      unless block case Playlists.editing st of
         Just _ -> Playlists.move d.from to
         Nothing -> when (to /= d.from) do
           -- Shown moved at once, so the row stays where it was dropped
@@ -445,9 +467,11 @@ handle = case _ of
     case KE.key ev of
       "ArrowUp" -> when (pos > 0) do
         liftEffect (preventDefault (KE.toEvent ev))
+        RowOps.clear
         step (pos - 1)
       "ArrowDown" -> when (pos < lastPos) do
         liftEffect (preventDefault (KE.toEvent ev))
+        RowOps.clear
         step (pos + 1)
       _ -> pure unit
   ToggleMute -> do
@@ -745,6 +769,8 @@ handle = case _ of
   -- before it had already shortened.
   DeletePos i -> do
     st <- H.get
+    -- The ticks were of places, and every place after this one moves.
+    RowOps.clear
     for_ (Array.index st.queue i) \song -> do
       H.modify_ \s -> s
         { queue = renumbered (fromMaybe s.queue (Array.deleteAt i s.queue))
@@ -790,7 +816,24 @@ handle = case _ of
   DeletePlaylist n -> Playlists.delete n
   RenameText t -> H.modify_ _ { plRename = t }
   RenamePlaylist ev -> Playlists.rename ev
-  PlRemove i -> Playlists.remove i
+  PlRemove i -> RowOps.clear *> Playlists.remove i
+  PlPlayFrom name row -> Playlists.playFrom name row
+  PickRow row ev -> RowOps.pick row ev
+  PickAllRows -> RowOps.pickAll
+  ClearRows -> RowOps.clear
+  RemovePicked -> RowOps.removePicked
+  MovePicked code -> RowOps.movePicked code
+  ToggleLock -> do
+    st <- H.modify \s -> s { locked = not s.locked }
+    liftEffect (Lock.save st.locked)
+  SmartSet field v -> Smart.set field v
+  SmartFlip field -> Smart.flip field
+  SmartRun -> Smart.run
+  SmartName v -> H.modify_ _ { smartName = v, plArmed = Nothing }
+  SmartSave ev -> Smart.save ev
+  SmartQueue play -> Smart.toQueue play
+  SmartOpen name -> Smart.open name
+  SmartRebuild name -> Smart.rebuild name
   -- Previous or next, pressed. Nothing happens yet: a release inside
   -- holdDelayMs is a skip (SkipClick), and a press that lasts longer
   -- starts to scrub.
@@ -1068,6 +1111,8 @@ failed = case _ of
   RSaved -> Playlists.settle
   RPlaylistSongs _ -> Playlists.settle
   RAlbum _ -> Tags.albumFailed
+  -- A player that keeps no stickers on playlists (MPD before 0.24).
+  RHues -> Marks.huesRefused
   _ -> pure unit
 
 -- | Whether this host has a deck: a sound output whose level and
@@ -1092,6 +1137,9 @@ changed block = do
   -- playlist back even though the page's own tab is what gates the
   -- fetch above.
   when (elem "changed: playlist" block && st.view == Queue) (send Cmd RVetoes vetoFind)
+  -- A playlist's colour or rule is a sticker, and another page may
+  -- have just set one.
+  when (elem "changed: sticker" block && st.role == Host && (st.view == Queue || st.view == Library)) Marks.refresh
   -- Every stored playlist command raises this, from this page or any
   -- other, so the saved list and the open playlist are only ever what
   -- MPD has on disk.
@@ -1159,10 +1207,16 @@ reply req block = case req of
   -- row the page has just removed until that read took it out again.
   RQueue -> do
     again <- H.gets _.queueAsk.again
-    H.modify_ \st -> st
-      { queue = if again then st.queue else Mpd.parseSongs block
-      , queueAsk = quietAsk
-      }
+    H.modify_ \st ->
+      let
+        queue = if again then st.queue else Mpd.parseSongs block
+      in
+        st
+          { queue = queue
+          -- A ticked row stays ticked wherever it now is.
+          , rowPicks = if isJust (Playlists.editing st) then st.rowPicks else RowOps.requeued st.queue queue st.rowPicks
+          , queueAsk = quietAsk
+          }
     when again askQueue
   RStats -> do
     before <- H.gets _.dbStamp
@@ -1187,6 +1241,10 @@ reply req block = case req of
   RSaved -> Playlists.savedReply block
   RPlaylistSongs n -> Playlists.songsReply n block
   RAlbum w -> Tags.albumReply w block
+  RHues -> Marks.huesReply block
+  RRules -> Marks.rulesReply block
+  RFiles names -> Marks.filesReply names block
+  RQuietly -> pure unit
   RFire -> pure unit
 
 -- | What the search box holds, as a search: trimmed, and Nothing when it

@@ -19,12 +19,15 @@ import Halogen.HTML as HH
 import Halogen.HTML.Events as HE
 import Halogen.HTML.Properties as HP
 import Library (libraryView)
+import Marks as Marks
 import Mpd (PlayState(..))
 import Mpd as Mpd
 import Player (display, playerBar, qualityBadges, record, seekRow)
 import PlaylistView as PlaylistView
 import Reorder (rowRef, rowShift)
 import RoomsView (roomsView)
+import RowView as RowView
+import SmartView (smartView)
 import Types
   ( Action(..)
   , QueuePane(..)
@@ -187,7 +190,6 @@ clearButton st =
     [ HH.text (if armed then "Press again to clear" else "Clear queue") ]
   where
   armed = isJust st.clearArmed
-
 -- | The Queue view. The host's has two panes: the queue, with the
 -- | YouTube field and the save-as field above it, and the playlists saved
 -- | on the player, one of which can be open for editing (PlaylistView). A
@@ -200,20 +202,27 @@ clearButton st =
 -- | on the player, and every edit to it is written as it is made.
 queueView :: forall m. State -> Array (H.ComponentHTML Action () m)
 queueView st = case st.role, st.pane of
-  Host, PaneSaved -> [ PlaylistView.paneSwitch st [], pane "saved" (PlaylistView.savedView st) ]
-  Host, PaneEdit name -> [ PlaylistView.paneSwitch st [], pane "saved" (PlaylistView.editView st name) ]
+  -- The lock is on this row in every pane.
+  Host, PaneSaved -> [ PlaylistView.paneSwitch st [ RowView.lockButton st ], pane "saved" (PlaylistView.savedView st) ]
+  -- An open playlist is framed in its own colour.
+  Host, PaneEdit name ->
+    [ PlaylistView.paneSwitch st [ RowView.lockButton st ]
+    , HH.div [ classes [ "pane", "pane-saved" ], HP.style ("--tone:" <> Marks.tone (Marks.hueOf st name)) ] (PlaylistView.editView st name)
+    ]
+  Host, PaneSmart -> [ PlaylistView.paneSwitch st [ RowView.lockButton st ], pane "saved" (smartView st) ]
   Host, PaneQueue ->
-    [ PlaylistView.paneSwitch st [ clearButton st ]
+    [ PlaylistView.paneSwitch st [ RowView.lockButton st, clearButton st ]
     , HH.div [ cls "queuewide" ]
         [ deck st
         , pane "queue"
             ( [ PlaylistView.paneHead "list" "Queue"
                   ( if st.status.queueLength == 0 then "What plays next. Empty."
-                    else "What plays next, top to bottom. Drag the handle to reorder. It is not saved anywhere until you save it as a playlist."
+                    else "What plays next, top to bottom. Drag a row by its handle; tick rows to move or remove several. Only the button at the right of a row plays it. It is not saved anywhere until you save it as a playlist."
                   )
               ]
                 <> youtubeForm st
                 <> PlaylistView.saveForm st
+                <> (if null st.queue then [] else [ RowView.bulk st (length st.queue) true ])
                 <> [ queueList ]
             )
         ]
@@ -264,11 +273,13 @@ queueView st = case st.role, st.pane of
       ( ( if st.role == Host then
             [ HH.button
                 [ cls "grip"
-                , HP.title "Drag to reorder, or focus and use the arrow keys"
+                , HP.title "Drag to reorder, or focus and use the arrow keys. A ticked row takes the other ticked rows with it."
                 , HE.handler (EventType "pointerdown") (GrabRow i)
                 , HE.onKeyDown (GripKey pos)
                 ]
                 [ icon "grip" ]
+            , RowView.tick st i
+            , RowView.marks st s.file
             ]
           else []
         )
@@ -276,7 +287,11 @@ queueView st = case st.role, st.pane of
           <> (if partyOn st then [ vetoButton st s ] else [])
           <>
             ( if st.role == Host then
-                [ HH.button [ cls "ghost icon-btn", HP.title "Remove from the queue", HE.onClick \_ -> DeletePos i ] [ iconSized "sm" "x" ] ]
+                [ HH.button [ cls "ghost icon-btn", HP.title "Remove from the queue", HE.onClick \_ -> DeletePos i ] [ iconSized "sm" "x" ]
+                -- The one thing on a row that plays it, apart from the
+                -- rest at the far right.
+                , RowView.playButton st "Play this track now" (PlayPos pos)
+                ]
               else []
             )
       )
@@ -324,8 +339,10 @@ queueView st = case st.role, st.pane of
     -- MPD is used when it is there and the index covers a reply that
     -- left it out.
     pos = fromMaybe i s.pos
+    -- The words do not play the track. On the host's page a press on
+    -- them ticks the row (RowView).
     rowBody =
-      if st.role == Host then HH.button [ cls "grow", HE.onClick \_ -> PlayPos pos ] rowInner
+      if st.role == Host then RowView.body i rowInner
       else HH.div [ cls "grow" ] rowInner
     rowInner =
       [ HH.div [ cls "title" ] [ HH.text (Mpd.songTitle s) ]

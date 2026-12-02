@@ -1150,6 +1150,104 @@
 --              still a comma-separated name list written by
 --              read-modify-write).
 
+-- Decisions taken 2026-12-02 (afternoon), for long sessions in the
+-- queue and the playlists. All built. P13's "play next" is built here.
+--
+--   P69. A ROW IS FOR BUILDING, AND ONE BUTTON ON IT PLAYS. On the
+--       host's page a row of the queue, and of an open playlist, is,
+--       left to right: the handle that moves it, a tick box, the marks
+--       of P72 (queue only), its words, the badge, the length, the
+--       remove button, and at the far right, set apart, the play
+--       button. AMENDS P63's row: the words no longer play the track. A
+--       press on them ticks the row, so a thumb landing on a row while
+--       scrolling changes nothing that can be heard. A drag starts only
+--       on the handle, which is the one part of a row that does not
+--       scroll the view under a finger.
+--         a. TICKS. A click on the box or the words ticks the row or
+--            unticks it. A shift click ticks every row from the last
+--            one clicked to this. The bar over the list ticks every row
+--            or none. The ticks are of the list on screen and are
+--            dropped when another pane opens; in the queue a ticked row
+--            stays ticked wherever a new reading of the queue puts it,
+--            by its song id.
+--         b. THE BLOCK. With rows ticked the bar offers: Play next
+--            (queue only: to just after the row that is playing, or the
+--            top with nothing playing), Top, Up, Down, Bottom, Remove,
+--            None. The ticked rows move as one block, gathered in their
+--            order, and stay ticked where they land. Dragging a ticked
+--            row by its handle takes the block with it; dragging a row
+--            that is not ticked moves that row alone and drops the
+--            ticks. A block's move is single moves in one MPD command
+--            list (`move`, or `playlistmove` in a playlist), and rows
+--            already in place cost nothing.
+--         c. REMOVE. In the queue each ticked row goes by its song id.
+--            In a playlist they go by position, last first.
+--         d. PLAY. The queue's play button plays that row. A playlist
+--            row's replaces the queue with the playlist and starts it
+--            at that row (`clear`, `load NAME`, `play ROW`).
+--       A guest's queue is unchanged: no handle, no tick, no play.
+--
+--   P70. SMART PLAYLISTS. The Playlists side of the Queue view has a
+--       builder. A rule is: artists (one or several between
+--       semicolons, matched against a file's artist or album artist
+--       whatever the case), words, a first and a last year, lossless
+--       only, identified recordings only, each recording once, an
+--       order (release date, title, album, artist, length, date added,
+--       folder) with "last first", and a most. The builder opens on the
+--       strict rule: identified only, each recording once, by release
+--       date. The catalog answers it (nixtune-catalog.allium rule
+--       ApiQuery); with no catalog named the builder says so and offers
+--       nothing.
+--         a. Find shows how many tracks the rule finds and the first
+--            200 of them.
+--         b. What it finds can be added to the queue, played in place
+--            of the queue, or saved under a name as an ordinary stored
+--            playlist: one command list of `playlistadd`, after
+--            `playlistclear` when the name is already a playlist, which
+--            takes a second press. At most config.album_fetch_limit
+--            tracks; a rule that finds more says so and the first that
+--            many are taken.
+--         c. A SMART PLAYLIST IS NOT A LIVE VIEW. Saving runs the rule
+--            once. The playlist then plays and is edited like any
+--            other. The rule is kept on it as a sticker
+--            (`nixtune.rule`), and an open playlist that has one says
+--            what it was made from and offers Edit rule, which opens
+--            the builder on it with its result, and Rebuild, which in
+--            two presses replaces the playlist with what the rule finds
+--            now. Rows moved or removed by hand are lost by a rebuild,
+--            and the second press says so.
+--
+--   P71. THE LOCK. A Lock key on the Queue view's first row, in every
+--       pane. While it is on, nothing done on this page changes which
+--       track is playing or where in it the player is: no row's play
+--       button, no play or replace from the library, a station, a
+--       playlist or the builder, no skip, no held scrub, no seek, no
+--       stop, no clearing the queue, no removing the row that is
+--       playing. The row play buttons are drawn off. Adding, ticking,
+--       moving, removing other rows, saving, pause and the level are
+--       untouched. It is this browser's own and is kept between visits.
+--       The limit is the page's, like the guest page's (P1): another
+--       page, or another client of MPD, is not locked.
+--
+--   P72. EVERY PLAYLIST HAS A COLOUR. A saved playlist is given a hue
+--       at random by the host's page the first time it is seen without
+--       one: of a dozen tries, the one furthest round the wheel from
+--       the hues already given. It is kept on the playlist as a sticker
+--       (`sticker set playlist NAME nixtune.color HUE`, MPD 0.24), so
+--       every page shows the same colour, and it follows a rename and
+--       goes with a delete. It is the stripe on the playlist's row in
+--       the list, the frame round it when it is open, and:
+--         a. THE QUEUE SHOWS WHICH PLAYLISTS A TRACK IS IN. Each queue
+--            row carries a bar in the colour of every saved playlist
+--            its file is in. The page reads every playlist's files
+--            (`listplaylist`, one command list) whenever MPD says the
+--            stored playlists changed, so a track added to a playlist
+--            is marked in the queue as it is added.
+--         b. On a player that refuses stickers on playlists the colour
+--            is worked out from the name: the same on every page, not
+--            random, and changed by a rename. Rules (P70 c) are then
+--            not kept.
+
 ------------------------------------------------------------
 -- Given
 ------------------------------------------------------------

@@ -35,6 +35,12 @@ module Playlists
   , rename
   , remove
   , move
+  , touched
+  , playFrom
+  , badName
+  , exists
+  , arm
+  , armedFor
   ) where
 
 import Prelude
@@ -49,6 +55,7 @@ import Effect.Aff (Milliseconds(..), delay)
 import Effect.Aff.Class (class MonadAff)
 import Effect.Class (liftEffect)
 import Halogen as H
+import Marks as Marks
 import Mpd as Mpd
 import Net (send, softly)
 import Types
@@ -99,6 +106,9 @@ setPane :: forall o m. MonadAff m => QueuePane -> M o m Unit
 setPane p = do
   H.modify_ \st -> st
     { pane = p
+    -- The ticks were of rows of the list that was on screen.
+    , rowPicks = []
+    , rowAnchor = Nothing
     , plArmed = Nothing
     , plNote = Nothing
     , plSongs = if p == st.pane then st.plSongs else []
@@ -117,6 +127,9 @@ savedReply block = do
   -- settles; with none open this is the only reply.
   open <- H.gets editing
   when (open == Nothing) settle
+  -- What the playlists carry besides their tracks follows the list of
+  -- them: colours, rules, and which files are in which.
+  Marks.refresh
   where
   parse :: Array String -> Array SavedPlaylist
   parse = Array.foldl step []
@@ -134,7 +147,14 @@ savedReply block = do
 songsReply :: forall o m. MonadAff m => String -> Array String -> M o m Unit
 songsReply name block = do
   H.modify_ \st ->
-    if editing st == Just name && not st.plAsk.again then st { plSongs = Mpd.parseSongs block } else st
+    if editing st == Just name && not st.plAsk.again then
+      let
+        songs = Mpd.parseSongs block
+      in
+        -- A playlist that changed under the ticks, from another page,
+        -- has rows the ticks no longer name.
+        st { plSongs = songs, rowPicks = if map _.file songs == map _.file st.plSongs then st.rowPicks else [] }
+    else st
   settle
 
 keyValue :: String -> Maybe { key :: String, value :: String }
@@ -187,6 +207,10 @@ play name = do
   softly [ "clear", "load " <> Mpd.quote name, "play" ]
   H.modify_ _ { pane = PaneQueue, plArmed = Nothing, plNote = Just ("Playing " <> name <> ".") }
 
+-- | The queue becomes a playlist and starts at one of its rows.
+playFrom :: forall o m. MonadAff m => String -> Int -> M o m Unit
+playFrom name row = softly [ "clear", "load " <> Mpd.quote name, "play " <> show row ]
+
 -- | A playlist onto the end of the queue.
 append :: forall o m. MonadAff m => String -> M o m Unit
 append name = do
@@ -210,6 +234,7 @@ delete name = do
   st <- H.get
   if armedFor (ArmDelete name) st then do
     send Cmd RFire ("rm " <> Mpd.quote name)
+    Marks.dropped name
     H.modify_ \s -> s
       { plArmed = Nothing
       , pane = if editing s == Just name then PaneSaved else s.pane
@@ -232,6 +257,7 @@ rename ev = do
         | exists st new -> note ("A playlist called " <> new <> " is already saved.")
         | otherwise -> do
             send Cmd RFire ("rename " <> Mpd.quote old <> " " <> Mpd.quote new)
+            Marks.renamed old new
             H.modify_ _ { pane = PaneEdit new, plRename = new, plArmed = Nothing, plNote = Just ("Renamed " <> old <> " to " <> new <> ".") }
 
 -- | One row out of the open playlist. The row leaves the page at once
