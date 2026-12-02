@@ -25,6 +25,49 @@
 --                     backslash inside a value are escaped. A path the
 --                     catalog has not read has no line.
 --
+--   POST /v1/query    The track list a player's page shows: the files
+--                     that pass a filter, one row for each sound, in
+--                     an order, a window at a time. The body is lines
+--                     of a name, a tab and a value, the value in COPY's
+--                     text format:
+--
+--                       genre, artist, album   a value the file's tag
+--                                 must equal; several lines of one name
+--                                 are alternatives. artist is the album
+--                                 artist, or the artist of a file with
+--                                 none, as MPD's albumartist is
+--                       q         text that must be in the title,
+--                                 artist, album artist, album, genre or
+--                                 date, whatever the case
+--                       lossless  1 for files of a lossless format only
+--                       sort      one of `sortKeys`; another name, or
+--                                 none, is the library's own order,
+--                                 which is by path
+--                       desc      1 to turn the sort round
+--                       offset, limit   the window; limit is at most
+--                                 `maxPage`
+--
+--                     The filter is applied first, and then files that
+--                     hold the same sound (one audio id) are shown
+--                     once, as the best of them: lossless before lossy,
+--                     then depth and rate, then one with a recording id
+--                     before one without, then bit rate. So a search for an
+--                     album finds its tracks even where another album
+--                     holds the same recordings.
+--
+--                     The reply is one line a row, `queryFields`
+--                     fields between tabs, in the same format:
+--
+--                       path, audio id, title, artist, album artist,
+--                       album, date, original date, genre, disc, track,
+--                       duration in ms, codec, sample rate, bits,
+--                       channels, bit rate, size in bytes, when the
+--                       catalog first saw it (unix seconds), 1 if it
+--                       has a MusicBrainz recording id and 0 if not,
+--                       composer, how many files hold this sound among
+--                       those the filter passed, and how many rows the
+--                       whole result has
+--
 -- Anything else is 404 or 405. A body over `maxBody` bytes, or with
 -- more than `maxPaths` lines, is 413: a page never asks for more than
 -- album mode orders at once.
@@ -57,6 +100,11 @@ module Nixtune.Catalog.Api
   , respond
   , maxBody
   , maxPaths
+  , maxPage
+  , Query (..)
+  , readQuery
+  , sortKeys
+  , queryFields
   ) where
 
 import Control.Concurrent (forkFinally)
@@ -84,7 +132,7 @@ import Network.Socket
   , withSocketsDo
   )
 import Network.Socket.ByteString (recv, sendAll)
-import Nixtune.Catalog.Psql (Db, copyIn, copyLine, exec, rows)
+import Nixtune.Catalog.Psql (Db, copyIn, copyLine, exec, rows, uncopyLine)
 import Nixtune.Catalog.Psql qualified as Psql
 import Nixtune.Catalog.Settings (Settings (..))
 import System.IO (hPutStrLn, stderr)
@@ -102,6 +150,15 @@ maxPaths = 5000
 -- | Seconds one request may take, from its first byte to its last.
 patience :: Int
 patience = 15
+
+-- | The most rows one reply to a query holds: what album mode orders at
+-- once, so a page can fetch a whole selection to queue it.
+maxPage :: Int
+maxPage = 4000
+
+-- | How many fields a row of a query's reply has.
+queryFields :: Int
+queryFields = 23
 
 data Request = Request
   { method :: !ByteString
@@ -223,6 +280,8 @@ route s held r body = case (target r, method r) of
     where
       paths = filter (not . B.null) (map (B.dropWhileEnd (== '\r')) (B.lines body))
   ("/v1/tracks", _) -> pure (plain 405 "POST only\n")
+  ("/v1/query", "POST") -> asking s held (queried (readQuery body)) (respond 200 "text/tab-separated-values; charset=utf-8" . B.unlines . map copyLine)
+  ("/v1/query", _) -> pure (plain 405 "POST only\n")
   _ -> pure (plain 404 "no such thing here\n")
 
 -- | What the catalog knows of these paths. A file under two roots at
@@ -237,6 +296,117 @@ tracks paths db = do
     \ from files f join tracks t on t.path = f.path\
     \ where f.stage = 'probed' and f.rel in (select rel from asked)\
     \ order by f.rel, f.path"
+
+-- | A query, as read from a request's body.
+data Query = Query
+  { wants :: ![(ByteString, ByteString)]
+  -- ^ genre, artist, album and q lines, the values as text
+  , lossless :: !Bool
+  , sortBy :: !ByteString
+  , descending :: !Bool
+  , offset :: !Int
+  , limit :: !Int
+  }
+  deriving stock (Eq, Show)
+
+-- | Read a body. A line that is not a known name and a value is left
+-- out. The sort is a name from `sortKeys` or it is the library's own
+-- order, and the window is numbers within bounds, so everything of a
+-- query that reaches a statement is this program's own text. The
+-- values a client sent are decoded here and written out again by
+-- `copyIn`, so they reach the database as COPY rows of this program's
+-- making and a line of the body can never end the COPY early.
+readQuery :: ByteString -> Query
+readQuery body =
+  Query
+    { wants = [ (k, v) | (k, v) <- pairs, k `elem` [ "genre", "artist", "album", "q" ], not (B.null v) ]
+    , lossless = lookup "lossless" pairs == Just "1"
+    , sortBy = case lookup "sort" pairs of
+        Just k | k `elem` map fst sortKeys -> k
+        _ -> "path"
+    , descending = lookup "desc" pairs == Just "1"
+    , offset = max 0 (number "offset" 0)
+    , limit = max 1 (min maxPage (number "limit" 200))
+    }
+  where
+    pairs = [ (k, v) | line <- B.lines body, [ Just k, Just v ] <- [ uncopyLine (B.dropWhileEnd (== '\r') line) ] ]
+    number name fallback = case lookup name pairs >>= B.readInt of
+      Just (n, rest) | B.null rest -> n
+      _ -> fallback
+
+-- | What a result can be ordered by, and the SQL each name stands for,
+-- over the columns of `best` below. Text is ordered without case.
+sortKeys :: [(ByteString, ByteString)]
+sortKeys =
+  [ ("path", "rel")
+  , ("title", "lower(coalesce(title, rel))")
+  , ("artist", "lower(artist)")
+  , ("albumartist", "lower(coalesce(nullif(album_artist, ''), artist))")
+  , ("album", "lower(album)")
+  , ("year", "left(coalesce(nullif(original_date, ''), date), 4)")
+  , ("genre", "lower(genre)")
+  , ("composer", "lower((select value from tags g where g.path = best.path and g.key = 'composer'))")
+  , ("track", "track")
+  , ("disc", "disc")
+  , ("time", "duration_ms")
+  , ("codec", "codec")
+  , ("rate", "sample_rate")
+  , ("bits", "bits")
+  , ("bitrate", "bit_rate")
+  , ("size", "size")
+  , ("added", "added")
+  , ("copies", "copies")
+  ]
+
+-- | The extensions of the formats that keep every sample, as the page
+-- has them (Mpd.losslessExtensions).
+losslessFiles :: ByteString
+losslessFiles = "('flac', 'wav', 'aiff', 'aif', 'alac', 'ape', 'wv', 'dsf', 'dff')"
+
+-- | Run a query. The names and values go in through COPY; the
+-- statement is put together from the fixed pieces here.
+queried :: Query -> Db -> IO [[Maybe ByteString]]
+queried q db = do
+  exec db "delete from wanted_of"
+  copyIn db "wanted_of (kind, value)" [ [ Just k, Just v ] | (k, v) <- wants q ]
+  rows db $
+    "with hit as (\
+    \ select t.*, f.rel, f.size, extract(epoch from f.first_seen)::bigint as added,\
+    \ lower(substring(f.rel from '[^.]+$')) in "
+      <> losslessFiles
+      <> " as keeps\
+         \ from tracks t join files f on f.path = t.path\
+         \ where f.stage = 'probed'"
+      <> narrowed "genre" "t.genre"
+      <> narrowed "artist" "coalesce(nullif(t.album_artist, ''), t.artist)"
+      <> narrowed "album" "t.album"
+      <> " and (not exists (select 1 from wanted_of where kind = 'q')\
+         \ or exists (select 1 from wanted_of where kind = 'q' and position(lower(value) in lower(concat_ws(chr(1), t.title, t.artist, t.album_artist, t.album, t.genre, t.date))) > 0))"
+      <> (if lossless q then " and lower(substring(f.rel from '[^.]+$')) in " <> losslessFiles else "")
+      <> "), best as (\
+         \ select distinct on (audio_id) *, count(*) over (partition by audio_id) as copies from hit\
+         \ order by audio_id, keeps desc, bits desc nulls last, sample_rate desc nulls last, (mb_recording is not null) desc, bit_rate desc nulls last, rel)\
+         \ select rel, audio_id, title, artist, album_artist, album, date, original_date, genre, disc, track, duration_ms,\
+         \ codec, sample_rate, bits, channels, bit_rate, size, added,\
+         \ case when mb_recording is null then 0 else 1 end,\
+         \ (select value from tags g where g.path = best.path and g.key = 'composer'),\
+         \ copies, count(*) over ()\
+         \ from best order by "
+      <> maybe "rel" id (lookup (sortBy q) sortKeys)
+      <> (if descending q then " desc" else " asc")
+      <> " nulls last, lower(album), disc, track, rel limit "
+      <> B.pack (show (limit q))
+      <> " offset "
+      <> B.pack (show (offset q))
+  where
+    narrowed kind column =
+      " and (not exists (select 1 from wanted_of where kind = '"
+        <> kind
+        <> "') or "
+        <> column
+        <> " in (select value from wanted_of where kind = '"
+        <> kind
+        <> "'))"
 
 -- | Run one piece of database work on the one session, which is opened
 -- when first needed and opened again after it has failed. Requests take
@@ -260,13 +430,14 @@ asking s held work shape = modifyMVar held $ \current -> do
       say ("api: the database did not answer: " <> show e)
       pure (Nothing, plain 503 "the catalog's database is not answering\n")
 
--- | A session for reading: read-only by default, with its one temporary
--- table. The table is made first, because a read-only transaction may
--- fill a temporary table but not create one.
+-- | A session for reading: read-only by default, with its two temporary
+-- tables. The tables are made first, because a read-only transaction
+-- may fill a temporary table but not create one.
 session :: Settings -> IO Db
 session s = do
   db <- Psql.open (psqlPath s) (database s)
   exec db "create temporary table asked (rel text)"
+  exec db "create temporary table wanted_of (kind text, value text)"
   exec db "set default_transaction_read_only to on"
   exec db ("set statement_timeout to " <> B.pack (show ((patience - 5) * 1000)))
   pure db

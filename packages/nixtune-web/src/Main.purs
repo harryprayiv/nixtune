@@ -55,6 +55,9 @@
 -- |   Led.purs      the player's LED display and its change of track
 -- |   Glides.purs   how the level moves in Kissaten mode, as drawn
 -- |   Album.purs    album mode: one copy of each track, in playing order
+-- |   Canon.purs    the catalog: which release a file is from, and the
+-- |                 track list asked of it
+-- |   Props.purs    the track table's columns
 -- |   Rooms.purs          multiroom: the coordinators' sockets and requests
 -- |   RoomsView.purs      multiroom: the Rooms view
 -- |   Layout.purs   the library's layout, kept between visits
@@ -78,6 +81,7 @@ import Data.Number as Number
 import Data.String (joinWith, trim)
 import Data.String as String
 import Data.String.CodeUnits (toCharArray)
+import Data.Traversable (traverse)
 import Data.Tuple (Tuple(..))
 import Effect (Effect)
 import Effect.Aff (Milliseconds(..), delay)
@@ -119,6 +123,7 @@ import Types
   , kissFades
   , morphDefaultMs
   , columnsRef
+  , headRef
   , holdDelayMs
   , holdEveryMs
   , holdFastAfter
@@ -128,6 +133,7 @@ import Types
   , keepaliveMs
   , offlineNoticeMs
   , pageRef
+  , propFloor
   , quietAsk
   , idleCommand
   , initial
@@ -138,6 +144,7 @@ import Types
   , shownVolume
   , stickerFind
   , stickerName
+  , titleFloor
   , unmuteFloor
   , vetoFind
   , vetoLimit
@@ -150,7 +157,10 @@ import Art (artUrl)
 import Glides (nextGlide)
 import Youtube as Youtube
 import Playlists as Playlists
+import Props as Props
 import Web.DOM.Element as Element
+import Web.DOM.HTMLCollection as HTMLCollection
+import Web.DOM.ParentNode as ParentNode
 import Web.Event.Event (EventType(..), preventDefault)
 import Web.HTML (window)
 import Web.HTML.HTMLDocument as HTMLDocument
@@ -188,7 +198,8 @@ handle = case _ of
         -- The library's layout is this browser's own, kept between
         -- visits. Kissaten mode is the deck's, and arrives from it.
         browser <- liftEffect (Layout.restore (emptyBrowser (toNumber height)))
-        H.modify_ _ { caps = Just caps, role = role, nickname = nick, browser = browser }
+        table <- liftEffect (Layout.restoreProps { shown: Props.defaults, widths: [] })
+        H.modify_ _ { caps = Just caps, role = role, nickname = nick, browser = browser, props = table.shown, propWidths = table.widths }
         connect Cmd
         connect Idle
         connect Lib
@@ -306,7 +317,8 @@ handle = case _ of
       st <- H.get
       when (st.role == Host) Playlists.refresh
     when (v == Library) do
-      st <- H.get
+      -- A catalog that did not answer is asked again from here on.
+      st <- H.modify _ { catalogDown = false }
       case st.mode of
         Folders -> browse st.path
         Tags -> showTags
@@ -525,7 +537,8 @@ handle = case _ of
         H.modify_ _ { colMoved = false }
   ToggleLossless -> Tags.toggleLossless *> saveLayout
   ResetLibrary -> do
-    H.modify_ \s -> s { query = "", queryTick = s.queryTick + 1 }
+    -- Reset also asks the catalog again, if it had stopped answering.
+    H.modify_ \s -> s { query = "", queryTick = s.queryTick + 1, catalogDown = false }
     Tags.reset
   GrabDivider divider ev -> do
     st <- H.get
@@ -580,6 +593,71 @@ handle = case _ of
   TrackKey ev -> Tags.trackKey ev
   Scrolled axis ev -> Tags.scrolled axis ev
   ScrolledTracks ev -> Tags.scrolledTracks ev
+  -- The press that ends a drag of a column's edge is not a sort.
+  SortBy key -> do
+    moved <- H.gets _.propMoved
+    unless moved (Tags.sortBy key)
+  ToggleProps -> H.modify_ \s -> s { propsOpen = not s.propsOpen }
+  -- A property switched on goes to the end of the shown ones.
+  ToggleProp key -> do
+    H.modify_ \s -> s { props = if elem key s.props then filter (_ /= key) s.props else snoc s.props key }
+    saveTable
+  -- One place earlier or later among the shown properties.
+  MoveProp key by -> do
+    H.modify_ \s -> s
+      { props = fromMaybe s.props do
+          at <- Array.elemIndex key s.props
+          other <- Array.index s.props (at + by)
+          Array.updateAt (at + by) key s.props >>= Array.updateAt at other
+      }
+    saveTable
+  ResetPropWidths -> do
+    H.modify_ _ { propWidths = [] }
+    saveTable
+  -- The left edge of a property's column, grabbed in the heading row.
+  -- Every shown column is first given the width it has on the page at
+  -- this moment, so the title is the only thing left that stretches and
+  -- the edge under the pointer moves exactly as far as the pointer.
+  GrabProp key ev -> do
+    st <- H.get
+    for_ (MouseEvent.fromEvent ev) \me -> when (isNothing st.propDrag) do
+      liftEffect (preventDefault ev)
+      box <- H.getRef headRef
+      for_ box \el -> do
+        cells <- liftEffect (ParentNode.children (Element.toParentNode el) >>= HTMLCollection.toArray)
+        rects <- liftEffect (traverse Element.getBoundingClientRect cells)
+        let
+          keys = map _.key (Props.shown st.props)
+          -- The first cell is the title's; the rest are the properties'.
+          measured = Array.zipWith (\k r -> { key: k, px: r.width }) keys (Array.drop 1 rects)
+          title = maybe 0.0 _.width (head rects)
+        for_ (Props.widthOf measured key) \width -> do
+          doc <- liftEffect (window >>= document)
+          let
+            target = HTMLDocument.toEventTarget doc
+            kept = filter (\w -> not (elem w.key keys)) st.propWidths
+          move <- H.subscribe (HQE.eventListener (EventType "pointermove") target (Just <<< DragProp))
+          up <- H.subscribe (HQE.eventListener (EventType "pointerup") target (const (Just DropProp)))
+          off <- H.subscribe (HQE.eventListener (EventType "pointercancel") target (const (Just DropProp)))
+          H.modify_ _
+            { propWidths = kept <> measured
+            , propDrag = Just { key, start: toNumber (MouseEvent.clientX me), width, most: width + max 0.0 (title - titleFloor), subs: [ move, up, off ] }
+            }
+  DragProp ev -> do
+    st <- H.get
+    for_ st.propDrag \d -> for_ (MouseEvent.fromEvent ev) \me -> do
+      let
+        px = clamp propFloor (max propFloor d.most) (d.width - (toNumber (MouseEvent.clientX me) - d.start))
+      H.modify_ \s -> s { propWidths = map (\w -> if w.key == d.key then w { px = px } else w) s.propWidths }
+  DropProp -> do
+    st <- H.get
+    for_ st.propDrag \d -> do
+      for_ d.subs H.unsubscribe
+      H.modify_ _ { propDrag = Nothing, propMoved = true }
+      saveTable
+      -- The browser sends a click after the release; by now it has.
+      H.liftAff (delay (Milliseconds 80.0))
+      H.modify_ _ { propMoved = false }
   AddFilter -> Tags.filterCommand false
   PlayFilter -> Tags.filterCommand true
   -- One browser, one vote, per track. The tally is an MPD sticker on the
@@ -746,7 +824,6 @@ handle = case _ of
   RoomBring origin -> Rooms.bring origin
   RoomSilence name -> Rooms.silence name
   RoomEverywhere -> Rooms.everywhere
-
 -- | A queue with every row's position set to where it now sits, after
 -- | the page has moved or removed one itself.
 renumbered :: Array Mpd.Song -> Array Mpd.Song
@@ -825,6 +902,13 @@ modeShown on = do
 -- | Write the library's layout to the browser's store.
 saveLayout :: forall o m. MonadAff m => M o m Unit
 saveLayout = H.gets _.browser >>= (liftEffect <<< Layout.save)
+
+-- | Write which properties the track table shows, and their widths, to
+-- | the browser's store.
+saveTable :: forall o m. MonadAff m => M o m Unit
+saveTable = do
+  st <- H.get
+  liftEffect (Layout.saveProps { shown: st.props, widths: st.propWidths })
 
 -- | Where the scrolling view is scrolled to.
 viewScroll :: forall o m. MonadAff m => M o m Number

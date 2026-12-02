@@ -606,6 +606,68 @@
 --       none, or that the catalog did not answer. With no catalog named
 --       the note is P39's, unchanged.
 --
+--   P21c. THE TRACK LIST IS THE CATALOG'S WHERE THERE IS ONE. Added
+--       2026-12-02. Where capabilities.json names a catalog, the track
+--       list under the columns is asked of it (POST
+--       <catalogPath>/v1/query, nixtune-catalog.allium rule ApiQuery)
+--       with the same choices the MPD filter is made of: the values
+--       chosen in each shown column, the search and the lossless
+--       switch. The columns themselves are still MPD's lists. Then:
+--         a. ONE ROW A SOUND. Files that hold the same sound are one
+--            row, the best copy. The count above the list is of rows.
+--         b. A HEADING SORTS THE WHOLE RESULT. In the table a click on
+--            a heading orders every row of the result by it, not the
+--            rows on screen; a second click turns it round; a third
+--            goes back to the library's own order, which is by path.
+--            The heading in force carries an arrow. A new order starts
+--            the list over and clears the selection, whose rows were
+--            rows of the old order.
+--         c. THE COLUMNS ARE CHOSEN. The number, the title, the file
+--            badge and the length are always shown. A button at the end
+--            of the heading row opens a checklist of the rest: artist,
+--            album, year, album artist, genre, composer, disc, codec,
+--            sample rate, depth, bit rate, size, date added, copies and
+--            path. The choice is kept in this browser. It starts as
+--            artist, album, year, which is what the table always had.
+--            THEIR ORDER IS CHOSEN TOO. The shown columns stand in the
+--            order they were switched on, and each shown one has two
+--            arrows in the checklist that move it one place earlier or
+--            later. The checklist lists the shown ones first, in that
+--            order. The title is always first and the badge and length
+--            always last.
+--            AND THEIR WIDTHS. The left edge of each chosen column's
+--            heading is a handle. Dragging it sizes that column: the
+--            columns to its right stay where they are, the ones to its
+--            left move with the edge, and the title has what is left,
+--            never less than 7rem. A column goes no narrower than 28
+--            pixels. A drag first fixes every shown column at the width
+--            it has, so only the title stretches afterwards; in a list
+--            too narrow for the fixed widths the columns give way and
+--            the title keeps its floor. The widths are kept in this
+--            browser with the choice, and "Reset widths" in the
+--            checklist forgets them. Sizing works whichever list this
+--            is, the catalog's or MPD's. Letting go of a handle does
+--            not sort.
+--         d. A file with no MusicBrainz recording id has a small dot
+--            after its title.
+--         e. ADDS FOLLOW THE LIST. The rows are the catalog's, so they
+--            are not rows of MPD's result and P21a's `findadd ... window`
+--            cannot name them. Picked rows the page holds are sent by
+--            URI. Anything else up to config.album_fetch_limit tracks is
+--            fetched from the catalog and sent by URI in the order
+--            shown; Kissaten mode then orders it as P39 and P39a say.
+--            The whole list when it is more than that goes to MPD as
+--            one filter command, as P21a's whole filter does, and the
+--            note says so: MPD's order, every copy. Picked rows or
+--            Kissaten mode over the limit are refused with the reason.
+--       FALLING BACK. With no catalog named, the list is MPD's exactly
+--       as P21 to P21b have it: no heading sorts, and a column only the
+--       catalog can fill is blank. When the catalog does not answer,
+--       the list starts over as MPD's and the catalog is not asked
+--       again until the Library view is opened or Reset is pressed.
+--       Where the list is not wide enough to be a table (P21) there are
+--       no headings, so nothing sorts there and no column is chosen.
+--
 --   P40. ADDS HAVE A DESTINATION. Builds P13's add_to_playlist, in a
 --       different shape from PlaylistPickerOpened. The host's track list
 --       carries "Add to": the queue, or one saved playlist. With a

@@ -64,6 +64,7 @@ config {
     api_max_body: Integer = 2000000         -- bytes
     api_max_paths: Integer = 5000
     api_patience: Duration = 15.seconds     -- one request, first byte to last
+    api_max_page: Integer = 4000            -- rows in one reply to a query
 }
 
 -- ---------------------------------------------------------------------
@@ -373,6 +374,48 @@ rule ApiTracks {
         -- One request a connection. Requests take turns on one session.
 }
 
+rule ApiQuery {
+    when: HttpRequest(POST, "/v1/query", body)
+    requires: config.api_enable
+    let wanted = Lines(body) as (name, value)     -- value in COPY's text format
+    let passing = { f in ProbedFiles :
+        (no wanted.genre  or f.genre in wanted.genre) and
+        (no wanted.artist or (f.album_artist ?? f.artist) in wanted.artist) and
+        (no wanted.album  or f.album in wanted.album) and
+        (no wanted.q or ContainsAnyCase(Concat(f.title, f.artist, f.album_artist, f.album, f.genre, f.date), wanted.q)) and
+        (wanted.lossless != "1" or Extension(f.rel) in LosslessExtensions) }
+    let sounds = for each audio_id in passing: Best(files of that audio_id)
+    ensures:
+        Replied(200, Slice(Ordered(sounds, wanted.sort, wanted.desc), wanted.offset, wanted.limit) as CopyLine(
+            rel, audio_id, title, artist, album_artist, album, date, original_date, genre, disc, track,
+            duration_ms, codec, sample_rate, bits, channels, bit_rate, size, first_seen, identified,
+            composer, copies, Count(sounds)))
+
+    @guidance
+        -- Added 2026-12-02. This is the track list a player's page
+        -- shows (nixtune-page.allium P21c).
+        -- THE FILTER FIRST, THEN ONE ROW A SOUND. Files that hold the
+        -- same sound are one row, the Best of those that passed the
+        -- filter: lossless before lossy, then depth, then rate, then a
+        -- file with a recording id before one without, then bit rate,
+        -- then path. So an album's tracks are found under that album
+        -- even where another album holds the same recordings. copies is
+        -- how many passing files hold the sound.
+        -- sort is a name from the program's own list (path, title,
+        -- artist, albumartist, album, year, genre, composer, track,
+        -- disc, time, codec, rate, bits, bitrate, size, added, copies);
+        -- any other, or none, is path. Text is ordered without case,
+        -- absent values last, and ties by album, disc, track and path.
+        -- limit is 1 to config.api_max_page. Only those names and
+        -- numbers, the program's own, are written into the statement;
+        -- every value a client sent is decoded and reaches the database
+        -- as a COPY row the program writes.
+        -- artist is the album artist, or the artist of a file with
+        -- none, as MPD's albumartist is. A file whose genre tag holds
+        -- several values is matched on the whole tag, where MPD matches
+        -- each value: KnownIssue query_differs_from_mpd.
+}
+
 invariant TheApiOnlyReads {
     -- Every statement the api sends is a constant of the program, and
     -- none of them changes a catalog table. Paths reach the database
@@ -380,7 +423,15 @@ invariant TheApiOnlyReads {
     -- never part of a statement. The session is read-only by default
     -- as well, which makes the server refuse a plain UPDATE, DROP or
     -- CREATE on it; that is a second guard and not the guarantee (see
-    -- KnownIssue api_shares_the_catalogs_account
+    -- KnownIssue query_differs_from_mpd
+--   The page's columns are MPD's lists and its track list is the
+--   catalog's. The two read the same tags and agree for single values.
+--   They can differ for a file with several genre or album artist
+--   values (MPD matches each, the catalog the whole tag), and the
+--   search reads title, artist, album artist, album, genre and date
+--   where MPD's reads every tag. The count is of sounds, not files.
+--
+-- KnownIssue api_shares_the_catalogs_account
 --   The api runs as the catalog's own database role, because that is
 --   the one role the database admits, and that role owns the tables.
 --   Its session is read-only by default, which a session can override

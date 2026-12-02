@@ -9,7 +9,7 @@ import Prelude
 import Album as Album
 import Canon as Canon
 import Browse
-  ( Axis
+  ( Axis(..)
   , Browser
   , Column
   , TagValue
@@ -53,6 +53,7 @@ import Browse
 import Cache as Cache
 import Data.Array as Array
 import Data.Foldable (for_)
+import Data.Traversable (sequence, traverse)
 import Data.Int (toNumber)
 import Data.Int as Int
 import Data.Maybe (Maybe(..), fromMaybe, isJust, isNothing, maybe)
@@ -283,7 +284,8 @@ recount :: forall o m. MonadAff m => M o m Unit
 recount = do
   br <- getBrowser
   for_ (shownAxes br) (load false)
-  for_ (trackFilter br) \f -> send Lib (RTrackCount br.tracks.gen) ("count " <> Mpd.quote f)
+  catalog <- H.gets _.fromCatalog
+  unless catalog (for_ (trackFilter br) \f -> send Lib (RTrackCount br.tracks.gen) ("count " <> Mpd.quote f))
 
 loadColumn :: forall o m. MonadAff m => Axis -> M o m Unit
 loadColumn = load true
@@ -451,7 +453,6 @@ sync = do
   el <- H.getRef tracksRef
   for_ el \e -> liftEffect (Element.setScrollTop br.tracks.vp.top e)
   measure
-
 -- ---------------------------------------------------------------------
 -- The track list
 
@@ -469,28 +470,69 @@ loadTracks = do
   let
     f = trackFilter st.browser
     gen = st.browser.tracks.gen + 1
+    -- The catalog's list when this host names a catalog that has been
+    -- answering, and MPD's otherwise (Canon). The catalog's reply
+    -- carries its own count, so nothing is counted beforehand.
+    catalog = useCatalog st
   modifyTracks \t -> t
     { rows = []
     , from = 0
     , pending = false
     , gen = gen
-    , total = if isNothing f then st.songs else 0
-    , counted = isNothing f
+    , total = if isNothing f && not catalog then st.songs else 0
+    , counted = isNothing f && not catalog
     , vp = t.vp { top = 0.0 }
     -- The selection belonged to the list that has just been replaced.
     , picked = Picks.none
     , anchor = Nothing
     }
+  H.modify_ _ { facts = [], fromCatalog = catalog }
   el <- H.getRef tracksRef
   for_ el \e -> liftEffect (Element.setScrollTop 0.0 e)
-  for_ f \e -> send Lib (RTrackCount gen) ("count " <> Mpd.quote e)
+  unless catalog (for_ f \e -> send Lib (RTrackCount gen) ("count " <> Mpd.quote e))
   trackPageFrom 0
+
+-- | Whether the track list is asked of the catalog: this host names one
+-- | and it has not just failed to answer.
+useCatalog :: State -> Boolean
+useCatalog st = isJust (st.caps >>= _.catalogPath) && not st.catalogDown
+
+-- | What the list is of, as the catalog is asked it: the same choices
+-- | the MPD filter is made of (Browse.trackFilter), a column that is
+-- | not shown narrowing nothing.
+wantedOf :: State -> Int -> Int -> Canon.Wanted
+wantedOf st from want =
+  { genre: chosen AxGenre
+  , artist: chosen AxArtist
+  , album: chosen AxAlbum
+  , q: br.query
+  , lossless: br.lossless && br.regex
+  , sort: st.trackSort
+  , from
+  , want
+  }
+  where
+  br = st.browser
+  chosen axis = if isShown axis br then (columnOf axis br).selected else []
+
+-- | A click on a heading: sort by it; again, turn it round; a third
+-- | time, back to the library's own order. The list starts over, and
+-- | with it the selection, whose rows were rows of the old order.
+sortBy :: forall o m. MonadAff m => String -> M o m Unit
+sortBy key = do
+  H.modify_ \st -> st
+    { trackSort = case st.trackSort of
+        Just s | s.key == key -> if s.desc then Nothing else Just { key, desc: true }
+        _ -> Just { key, desc: false }
+    }
+  loadTracks
 
 -- | `stats` came in: with no filter, the list is that many songs.
 setLibraryCount :: forall o m. Int -> M o m Unit
 setLibraryCount n = do
-  br <- getBrowser
-  when (isNothing (trackFilter br)) $
+  st <- H.get
+  -- The catalog's list counts sounds, not files, and says so itself.
+  when (isNothing (trackFilter st.browser) && not st.fromCatalog) $
     modifyTracks _ { total = n, counted = true }
 
 -- | Ask for whatever rows the viewport needs that are not held. Asking
@@ -512,6 +554,7 @@ fetchAround = do
       let
         base = (want / trackPage) * trackPage
       modifyTracks _ { rows = [], from = base }
+      H.modify_ _ { facts = [] }
       trackPageFrom base
     else when (reach >= held && held < t.total) (trackPageFrom held)
 
@@ -520,13 +563,16 @@ fetchAround = do
 -- | one request of two hundred rather than the lot.
 trackPageFrom :: forall o m. MonadAff m => Int -> M o m Unit
 trackPageFrom from = do
-  br <- getBrowser
+  st <- H.get
   let
+    br = st.browser
     t = br.tracks
     want = if t.counted then min trackPage (t.total - from) else trackPage
   unless (t.pending || want <= 0) do
     modifyTracks _ { pending = true }
-    send Lib (RTracks { gen: t.gen, from, want }) (listing (trackFilter br) from (from + want))
+    case st.caps >>= _.catalogPath of
+      Just path | st.fromCatalog -> void (H.fork (catalogPage path { gen: t.gen, from, want }))
+      _ -> send Lib (RTracks { gen: t.gen, from, want }) (listing (trackFilter br) from (from + want))
   where
   -- An empty needle matches every song, which is the only way MPD will
   -- list the whole library through a search.
@@ -540,13 +586,33 @@ trackPageFrom from = do
       <> ":"
       <> show b
 
+-- | One window of the list from the catalog. It runs beside whatever
+-- | else the click started, so the columns are not kept waiting on it.
+-- |
+-- | A catalog that does not answer is not asked again until the Library
+-- | is opened or reset, and the list starts over as MPD's own, which is
+-- | the list as it was before there was a catalog. A reply for a list
+-- | that has since been replaced is dropped, like MPD's.
+catalogPage :: forall o m. MonadAff m => String -> { gen :: Int, from :: Int, want :: Int } -> M o m Unit
+catalogPage path w = do
+  st <- H.get
+  got <- H.liftAff (Canon.query path (wantedOf st w.from w.want))
+  t <- getTracks
+  when (w.gen == t.gen) case got of
+    Just page -> landed w page.songs (Just page)
+    Nothing -> do
+      H.modify_ _ { catalogDown = true }
+      loadTracks
+
 -- | How many tracks the filter matches.
 trackCount :: forall o m. MonadAff m => Int -> Array String -> M o m Unit
 trackCount gen block = do
   t <- getTracks
-  when (gen == t.gen) do
+  catalog <- H.gets _.fromCatalog
+  when (gen == t.gen && not catalog) do
     modifyTracks _ { total = Mpd.parseCount block, counted = true }
     fetchAround
+
 -- | One page of tracks. Appended when it is the next page of the held
 -- | run; a page for a selection that has since changed, or for a run
 -- | that has since been abandoned, answers a request nobody is asking
@@ -557,23 +623,31 @@ trackCount gen block = do
 -- | `count` was the estimate; without this a count that overstates by a
 -- | row would have the list asking for that row for ever.
 tracks :: forall o m. MonadAff m => { gen :: Int, from :: Int, want :: Int } -> Array String -> M o m Unit
-tracks w block = do
+tracks w block = landed w (Mpd.parseSongs block) Nothing
+
+-- | A page of tracks has arrived, from MPD or from the catalog. The
+-- | catalog's comes with what it knows of each row beyond a Song, which
+-- | is kept one for one with the rows, and with the size of the whole
+-- | result, which MPD's needed a `count` for.
+landed :: forall o m. MonadAff m => { gen :: Int, from :: Int, want :: Int } -> Array Mpd.Song -> Maybe Canon.Page -> M o m Unit
+landed w page catalog = do
   t <- getTracks
   when (w.gen == t.gen) do
     let
-      page = Mpd.parseSongs block
       got = Array.length page
       reached = w.from + got
       short = got < w.want
+      next = w.from == heldTo t
     modifyTracks \u -> u
       { pending = false
-      , rows = if w.from == heldTo u then u.rows <> page else u.rows
-      , total = if short then reached else max u.total reached
-      , counted = u.counted || short
+      , rows = if next then u.rows <> page else u.rows
+      , total = if short then reached else max reached (maybe u.total _.total catalog)
+      , counted = u.counted || short || isJust catalog
       -- A result that ends sooner than it was counted has no rows past
       -- its end to be picked.
       , picked = if short then Picks.within reached u.picked else u.picked
       }
+    for_ catalog \c -> when next (H.modify_ \st -> st { facts = st.facts <> c.facts })
     fetchAround
 
 -- | A click on a track row. Plain picks that row, the platform's
@@ -668,7 +742,8 @@ filterCommand play = do
     f = trackFilter br
     n = pickedCount t
     whole = n == 0 || allPicked t
-  if whole then wholeFilter st play (n > 0)
+  if st.fromCatalog then catalogCommand st play
+  else if whole then wholeFilter st play (n > 0)
   else if st.albumMode then gather st play true
   else case st.dest of
     ToPlaylist _ -> gather st play false
@@ -682,6 +757,50 @@ filterCommand play = do
           (pickedParts t)
       if play then softly ([ "clear" ] <> lines <> [ "play" ]) else sendList Cmd lines
       note (said st.dest play (tally n))
+
+-- | The same press while the list is the catalog's. Its rows are in the
+-- | catalog's order, with one row for each sound, so MPD cannot be told
+-- | "rows forty to ninety of this filter": its rows are other rows. The
+-- | tracks are fetched from the catalog and sent by URI, in the order
+-- | the list shows them.
+-- |
+-- |   picked rows the page holds   sent at once
+-- |   anything else, up to         fetched first, then sent; Kissaten
+-- |   albumFetchLimit tracks       mode orders them as it does MPD's
+-- |   the whole list, when it is   the filter is given to MPD in one
+-- |   more than that               command, as before there was a
+-- |                                catalog, and the note says what that
+-- |                                means: MPD's order, every copy
+-- |   picked rows, or Kissaten     refused with the reason, as before
+-- |   mode, over the limit
+catalogCommand :: forall o m. MonadAff m => State -> Boolean -> M o m Unit
+catalogCommand st play = do
+  let
+    t = st.browser.tracks
+    n = pickedCount t
+    whole = n == 0 || allPicked t
+    count = if whole then t.total else n
+    runs = if whole then [ { from: 0, to: t.total } ] else Picks.runs t.picked
+  -- Nothing picked and nothing narrowing is the entire library, which
+  -- the buttons are not offered for; see Library.statusStrip.
+  unless (n == 0 && isNothing (trackFilter st.browser)) do
+    case (if whole then Nothing else pickedHeld t), st.caps >>= _.catalogPath of
+      Just songs, _ -> pickedSongs st.dest play st.albumMode songs
+      Nothing, Just path
+        | count <= albumFetchLimit -> unless (st.albumBusy || count == 0) do
+            H.modify_ _ { albumBusy = true, libNote = Just ("Fetching " <> tally count <> ".") }
+            pages <- traverse (\r -> H.liftAff (Canon.query path (wantedOf st r.from (r.to - r.from)))) runs
+            H.modify_ _ { albumBusy = false }
+            now <- getTracks
+            if now.gen /= t.gen then note "The selection changed before the tracks came back, so nothing was added."
+            else case sequence pages of
+              Just got -> pickedSongs st.dest play st.albumMode (Array.concatMap _.songs got)
+              Nothing -> note "The catalog did not answer, so nothing was added."
+        | whole && not st.albumMode -> do
+            wholeFilter st play (n > 0)
+            note ("Sent everything this matches to " <> (if st.dest == ToQueue then "the queue" else "the playlist") <> ". It is more than " <> show albumFetchLimit <> " tracks, so it went in the library's own order with every copy.")
+        | otherwise -> tooMany (if st.albumMode then "Kissaten mode orders" else "A selection sends") count
+      Nothing, Nothing -> note "The catalog is not named on this player, so nothing was added."
 
 -- | Everything the list is of. `asked` says the person picked every row,
 -- | which is the only way to act on the whole library with no filter.

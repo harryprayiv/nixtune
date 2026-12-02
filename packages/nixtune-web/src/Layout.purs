@@ -12,6 +12,9 @@
 module Layout
   ( save
   , restore
+  , Table
+  , saveProps
+  , restoreProps
   ) where
 
 import Prelude
@@ -26,7 +29,8 @@ import Data.Either (Either(..), hush)
 import Data.Maybe (Maybe(..), fromMaybe)
 import Effect (Effect)
 import Effect.Exception (try)
-import Types (layoutKey)
+import Props (Sized)
+import Types (layoutKey, propsKey)
 import Web.HTML (window)
 import Web.HTML.Window (localStorage)
 import Web.Storage.Storage as Storage
@@ -87,3 +91,24 @@ restore br = do
   sane :: Widths -> Widths
   sane w = { genre: weight w.genre, artist: weight w.artist, album: weight w.album }
   weight n = if n > 0.05 && n < 100.0 then n else 1.0
+
+-- | Which properties the track table shows, in their order, and the
+-- | widths columns were dragged to (Props), kept under a key of their own
+-- | so a layout saved before there were any still reads.
+type Table = { shown :: Array String, widths :: Array Sized }
+
+saveProps :: Table -> Effect Unit
+saveProps table = void $ attempt do
+  s <- window >>= localStorage
+  Storage.setItem propsKey (stringify (encodeJson table)) s
+
+-- | The stored table, or the one given when nothing is stored. A width
+-- | that is not a sensible number of pixels is dropped.
+restoreProps :: Table -> Effect Table
+restoreProps fallback = do
+  got <- attempt do
+    s <- window >>= localStorage
+    Storage.getItem propsKey s
+  pure case join got >>= (hush <<< jsonParser) >>= (hush <<< decodeJson) of
+    Just (t :: Table) -> t { widths = Array.filter (\w -> w.px >= 20.0 && w.px < 4000.0) t.widths }
+    Nothing -> fallback

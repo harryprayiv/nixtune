@@ -51,7 +51,8 @@ import Halogen.HTML.Events as HE
 import Halogen.HTML.Properties as HP
 import Mpd (Entry(..), Song)
 import Mpd as Mpd
-import Types (Action(..), BrowseMode(..), Dest(..), Divider(..), Role(..), State, browserRef, colRef, columnsRef, tracksRef)
+import Props as Props
+import Types (Action(..), BrowseMode(..), Dest(..), Divider(..), Role(..), State, browserRef, colRef, columnsRef, headRef, tracksRef)
 import Ui (classes, cls, gradeBadge, iconSized)
 import Web.Event.Event (EventType(..))
 
@@ -442,6 +443,7 @@ tagColumn st axis =
       , HE.onClick \_ -> JumpTo axis l
       ]
       [ HH.text l ]
+
 -- | One track in the tag browser's list, where a row is a thing to pick
 -- | as well as a thing to queue.
 -- |
@@ -465,21 +467,22 @@ trackRow st t row s =
     [ HH.span [ cls "num" ] [ HH.text (maybe "" show s.track) ]
     -- One button holds every text cell, so the whole width of the row
     -- selects. Where the list is a table its cells sit side by side
-    -- under the headings (trackHead); where it is not, the title stands
-    -- over one line that carries the artist and album, and the cells
-    -- that repeat them are not drawn. index.html does both from the
-    -- same markup.
+    -- under the headings (trackHead), one for the title and one for
+    -- each property that is switched on (Props); where it is not, the
+    -- title stands over one line that carries the artist and album, and
+    -- the property cells are not drawn. index.html does both from the
+    -- same markup; the grid's tracks are set here, since which
+    -- properties are shown is the person's choice.
     , HH.button
         [ cls "grow cells"
         , HP.title "Click to select, ctrl or cmd click to add to the selection, shift click for a run, ctrl or cmd A for all"
+        , HP.style (gridOf st)
         , HE.onClick (ChooseTrack row)
         ]
-        [ HH.span [ cls "c-title" ] [ HH.text (Mpd.songTitle s) ]
-        , HH.span [ cls "c-artist" ] [ HH.text (fromMaybe "" s.artist) ]
-        , HH.span [ cls "c-album" ] [ HH.text (fromMaybe "" s.album) ]
-        , HH.span [ cls "c-year" ] [ HH.text (fromMaybe "" (Mpd.songYear s)) ]
-        , HH.span [ cls "c-line" ] [ HH.text (Mpd.songLine s) ]
-        ]
+        ( [ HH.span [ cls "c-title" ] ([ HH.text (Mpd.songTitle s) ] <> unidentified) ]
+            <> map (\p -> HH.span [ cls (cellClass p), HP.style cellInset ] [ HH.text (Props.cell p s fact) ]) (Props.shown st.props)
+            <> [ HH.span [ cls "c-line" ] [ HH.text (Mpd.songLine s) ] ]
+        )
     , HH.span [ cls "c-fmt" ] [ gradeBadge s ]
     , HH.span [ cls "time" ] [ HH.text (if s.duration > 0.0 then Mpd.clock s.duration else "") ]
     , HH.button
@@ -491,22 +494,139 @@ trackRow st t row s =
     ]
   where
   on = isPicked t row
+  -- What the catalog knows of this row, while the list is the
+  -- catalog's (Types.State.facts).
+  fact = if st.fromCatalog then Array.index st.facts (row - t.from) else Nothing
+  -- A small dot after the title of a file with no MusicBrainz recording
+  -- id: Kissaten mode places such a file by its tags.
+  unidentified = case fact of
+    Just f | not f.identified ->
+      [ HH.span
+          [ HP.title "This file has no MusicBrainz recording id"
+          , HP.style "display:inline-block;width:.36rem;height:.36rem;border-radius:50%;margin-left:.45rem;vertical-align:middle;background:currentColor;opacity:.45"
+          ]
+          []
+      ]
+    _ -> []
+
+-- | The class a property's cell takes: the stylesheet already has one
+-- | for a name and one for a figure, and draws neither where the list
+-- | is not a table.
+cellClass :: Props.Prop -> String
+cellClass p = if p.figures then "c-year" else "c-album"
+
+-- | A property's cell and its heading start a little way in from the
+-- | column's left edge, which is where the heading's resize handle is.
+cellInset :: String
+cellInset = "padding-left:.5rem"
+
+-- | The grid a row's cells and the headings are laid out on.
+gridOf :: State -> String
+gridOf st = "grid-template-columns:" <> Props.gridColumns st.propWidths (Props.shown st.props)
 
 -- | The headings over the table. Same cells, same widths, as a row.
-trackHead :: forall w i. HH.HTML w i
-trackHead =
-  HH.div [ cls "trackcols" ]
-    [ HH.span [ cls "num" ] [ HH.text "#" ]
-    , HH.div [ cls "grow cells" ]
-        [ HH.span [ cls "c-title" ] [ HH.text "Title" ]
-        , HH.span [ cls "c-artist" ] [ HH.text "Artist" ]
-        , HH.span [ cls "c-album" ] [ HH.text "Album" ]
-        , HH.span [ cls "c-year" ] [ HH.text "Year" ]
+-- |
+-- | While the list is the catalog's, a heading is a button: a click
+-- | sorts the whole result by it, a second turns the order round, and a
+-- | third goes back to the library's own order (Tags.sortBy). The
+-- | heading in force carries an arrow. While the list is MPD's own
+-- | nothing sorts, because MPD cannot.
+-- |
+-- | The left edge of every property's heading is a handle: dragged, it
+-- | sizes that column (Main.GrabProp). The columns stand against the
+-- | right of the row and the title has what they leave, so the edge
+-- | stays under the pointer.
+-- |
+-- | At the end of the row is the column settings: the properties the
+-- | table can show (Props), each with a box to show it, and for the
+-- | shown ones two arrows that move it earlier or later in the row. All
+-- | of it is kept in the browser.
+trackHead :: forall m. State -> H.ComponentHTML Action () m
+trackHead st =
+  HH.div [ cls "trackcols", HP.style "position:relative" ]
+    ( [ heading "num" "#" "track" []
+      , HH.div [ cls "grow cells", HP.ref headRef, HP.style (gridOf st) ]
+          ([ heading "c-title" "Title" "title" [] ] <> map (\p -> heading (cellClass p) p.label p.sort [ handle p ]) shown)
+      , heading "c-fmt" "File" "codec" []
+      , heading "time" "Time" "time" []
+      , HH.button
+          [ classes ([ "ghost", "icon-btn" ] <> (if st.propsOpen then [ "on" ] else []))
+          , HP.title "Choose which columns the list shows, and their order"
+          , HP.style "padding:0;display:flex;align-items:center;justify-content:center"
+          , HE.onClick \_ -> ToggleProps
+          ]
+          [ iconSized "sm" "sliders" ]
+      ]
+        <> (if st.propsOpen then [ settings ] else [])
+    )
+  where
+  shown = Props.shown st.props
+  heading c label key extra =
+    HH.span
+      ( [ cls c, HP.style ("position:relative" <> (if null extra then "" else ";" <> cellInset) <> (if st.fromCatalog then ";cursor:pointer" else "")) ]
+          <> (if st.fromCatalog then [ HP.title ("Sort by " <> label), HE.onClick \_ -> SortBy key ] else [])
+      )
+      ( extra
+          <> [ HH.text label ]
+          <> case st.trackSort of
+            Just o | st.fromCatalog && o.key == key -> [ iconSized "sm" (if o.desc then "down" else "up") ]
+            _ -> []
+      )
+  -- The handle is the first few pixels of its heading, with a line down
+  -- the column's edge. The heading's inset keeps its text clear of it.
+  handle p =
+    HH.span
+      [ HP.title ("Drag to resize the " <> p.label <> " column")
+      , HP.style
+          ( "position:absolute;left:0;top:-.3rem;bottom:-.3rem;width:.5rem;cursor:col-resize;touch-action:none;border-left:1px solid "
+              <> (if map _.key st.propDrag == Just p.key then "currentColor" else "var(--line)")
+          )
+      , HE.handler (EventType "pointerdown") (GrabProp p.key)
+      ]
+      []
+  settings =
+    HH.div
+      [ HP.style "position:absolute;right:.25rem;top:100%;z-index:30;display:flex;flex-direction:column;gap:.15rem;padding:.6rem .7rem;border-radius:10px;border:1px solid var(--line);background:var(--tui-face, var(--panel));box-shadow:0 10px 30px rgb(0 0 0 / .35);text-transform:none;letter-spacing:0;font-size:.82rem;color:var(--tui-ink, inherit)" ]
+      ( map option (Props.listed st.props)
+          <>
+            [ HH.button
+                [ cls "ghost"
+                , HP.disabled (null st.propWidths)
+                , HP.title "Forget the widths the columns were dragged to"
+                , HP.style "margin-top:.4rem;font-size:.78rem"
+                , HE.onClick \_ -> ResetPropWidths
+                ]
+                [ HH.text "Reset widths" ]
+            ]
+      )
+  option p =
+    HH.div [ HP.style "display:flex;align-items:center;gap:.5rem;white-space:nowrap" ]
+      ( [ HH.label [ HP.style "display:flex;align-items:center;gap:.4rem;cursor:pointer;flex:1" ]
+            [ HH.input
+                [ HP.type_ HP.InputCheckbox
+                , HP.checked (elem p.key st.props)
+                , HE.onChecked \_ -> ToggleProp p.key
+                ]
+            , HH.text p.label
+            ]
         ]
-    , HH.span [ cls "c-fmt" ] [ HH.text "File" ]
-    , HH.span [ cls "time" ] [ HH.text "Time" ]
-    , HH.span [ cls "icon-btn" ] []
-    ]
+          <>
+            ( if elem p.key st.props then
+                [ mover p (-1) "up" "earlier" (Array.head st.props == Just p.key)
+                , mover p 1 "down" "later" (Array.last st.props == Just p.key)
+                ]
+              else []
+            )
+      )
+  mover p by icon word atEnd =
+    HH.button
+      [ cls "ghost"
+      , HP.disabled atEnd
+      , HP.title ("Move " <> p.label <> " " <> word)
+      , HP.style "padding:.1rem .3rem;min-width:0;display:flex;align-items:center"
+      , HE.onClick \_ -> MoveProp p.key by
+      ]
+      [ iconSized "sm" icon ]
 
 -- | Where adds are going, in words.
 destWords :: State -> String
@@ -631,7 +751,7 @@ trackList st =
   -- build a new list and drop the old one, and dropping the old one
   -- takes the list's ref with it: nothing could measure the list again
   -- and it would stay in whichever layout it had.
-  [ if br.wide then trackHead else HH.div [ cls "trackcols off" ] [] ]
+  [ if br.wide then trackHead st else HH.div [ cls "trackcols off" ] [] ]
     <>
       [ HH.ul
           [ classes ([ "list", "tracks" ] <> (if br.wide then [ "table" ] else []))

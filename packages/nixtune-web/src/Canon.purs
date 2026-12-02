@@ -15,6 +15,11 @@
 -- | catalog that is down is an error within seconds. Nothing here is
 -- | needed to play music: with no catalog, or a silent one, album mode
 -- | orders from tags alone, as it did before there was a catalog.
+-- |
+-- | The Library's track list is the catalog's too (`query`): one row
+-- | for each sound, in whatever order a heading asks for, with more
+-- | about each file than MPD's listing carries (`Fact`). With no
+-- | catalog, or a silent one, the list is MPD's own (Tags.loadTracks).
 module Canon
   ( Answer(..)
   , Ids
@@ -23,6 +28,13 @@ module Canon
   , idsOf
   , parse
   , uncopy
+  , Fact
+  , Sort
+  , Wanted
+  , Page
+  , query
+  , queryBody
+  , parseQuery
   ) where
 
 import Prelude
@@ -34,11 +46,13 @@ import Affjax.Web as AX
 import Data.Array as Array
 import Data.Either (Either(..))
 import Data.Int as Int
-import Data.Maybe (Maybe(..))
-import Data.String (Pattern(..), joinWith, split)
+import Data.Maybe (Maybe(..), fromMaybe)
+import Data.Number as Number
+import Data.String (Pattern(..), Replacement(..), joinWith, replaceAll, split)
 import Data.String as String
 import Data.String.CodeUnits as CU
 import Effect.Aff (Aff)
+import Mpd (Song)
 
 -- | One file, as the catalog has it. `audio` is the same for two files
 -- | holding the same encoded sound, whatever their tags and names.
@@ -130,3 +144,132 @@ idsOf rows file = go 0 (Array.length rows - 1)
               EQ -> Just r.ids
               LT -> go lo (mid - 1)
               GT -> go (mid + 1) hi
+
+-- ---------------------------------------------------------------------
+-- The track list, asked of the catalog
+
+-- | What the catalog knows of a track beyond what a Song carries. One
+-- | for each row of the track list while the list is the catalog's.
+-- |
+-- |   identified  whether the file has a MusicBrainz recording id
+-- |   copies      how many files hold this sound among those the filter
+-- |               passed; the row is the best of them and the rest are
+-- |               not shown
+-- |   added       when the catalog first saw the file, in unix seconds
+type Fact =
+  { albumArtist :: Maybe String
+  , genre :: Maybe String
+  , composer :: Maybe String
+  , codec :: Maybe String
+  , rate :: Maybe Int
+  , bits :: Maybe Int
+  , bitrate :: Maybe Int
+  , size :: Maybe Number
+  , added :: Maybe Int
+  , identified :: Boolean
+  , copies :: Int
+  }
+
+-- | An order: one of the names the catalog sorts by (Props.sortOf), and
+-- | whether it is turned round.
+type Sort = { key :: String, desc :: Boolean }
+
+-- | What the list is of and which part of it is asked for: the values
+-- | chosen in each column, the search, the lossless switch, the order,
+-- | and a window of rows.
+type Wanted =
+  { genre :: Array String
+  , artist :: Array String
+  , album :: Array String
+  , q :: Maybe String
+  , lossless :: Boolean
+  , sort :: Maybe Sort
+  , from :: Int
+  , want :: Int
+  }
+
+-- | A window of the result, and how many rows the whole result has.
+type Page = { total :: Int, songs :: Array Song, facts :: Array Fact }
+
+-- | The body of a query: a name, a tab and a value on each line, the
+-- | value in COPY's text format (packages/nixtune-catalog, Api).
+queryBody :: Wanted -> String
+queryBody w =
+  joinWith "\n"
+    ( map (line "genre") w.genre
+        <> map (line "artist") w.artist
+        <> map (line "album") w.album
+        <> Array.fromFoldable (map (line "q") w.q)
+        <> (if w.lossless then [ "lossless\t1" ] else [])
+        <> case w.sort of
+          Just s -> [ "sort\t" <> s.key ] <> (if s.desc then [ "desc\t1" ] else [])
+          Nothing -> []
+        <> [ "offset\t" <> show w.from, "limit\t" <> show w.want ]
+    )
+  where
+  line name v = name <> "\t" <> copied v
+  copied =
+    replaceAll (Pattern "\\") (Replacement "\\\\")
+      >>> replaceAll (Pattern "\t") (Replacement "\\t")
+      >>> replaceAll (Pattern "\n") (Replacement "\\n")
+      >>> replaceAll (Pattern "\r") (Replacement "\\r")
+
+-- | One window of the track list. Nothing when the catalog did not
+-- | answer.
+query :: String -> Wanted -> Aff (Maybe Page)
+query path w = do
+  r <- AX.post ResponseFormat.string (path <> "/v1/query") (Just (RequestBody.string (queryBody w)))
+  pure $ case r of
+    Right res | res.status == StatusCode 200 -> Just (parseQuery res.body)
+    _ -> Nothing
+
+-- | The reply: a line a row, twenty three fields between tabs, in the
+-- | catalog's order, which is kept. The last field of every row is the
+-- | size of the whole result. A line of another shape is left out.
+parseQuery :: String -> Page
+parseQuery body =
+  { total: fromMaybe 0 (Array.head rows >>= _.total)
+  , songs: map _.song rows
+  , facts: map _.fact rows
+  }
+  where
+  rows = Array.mapMaybe row (split (Pattern "\n") body)
+  int v = v >>= Int.fromString
+  row line = case map uncopy (split (Pattern "\t") line) of
+    [ Just file, _, title, artist, albumArtist, album, date, originalDate, genre, disc, track, ms, codec, rate, bits, _, bitrate, size, added, identified, composer, copies, total ] ->
+      Just
+        { total: int total
+        , song:
+            { file
+            , title
+            , artist
+            , album
+            , name: Nothing
+            , pos: Nothing
+            , id: Nothing
+            , duration: fromMaybe 0.0 (map (\n -> Int.toNumber n / 1000.0) (int ms))
+            , albumArtist
+            , track: int track
+            , disc: int disc
+            , date
+            , originalDate
+            , genre
+            -- As MPD writes a format: rate, depth, channels. A lossy
+            -- file has no depth, which MPD writes as f.
+            , format: map (\r -> r <> ":" <> fromMaybe "f" bits <> ":2") rate
+            }
+        , fact:
+            { albumArtist
+            , genre
+            , composer
+            , codec
+            , rate: int rate
+            , bits: int bits
+            , bitrate: int bitrate
+            , size: size >>= Number.fromString
+            , added: int added
+            , identified: identified == Just "1"
+            , copies: fromMaybe 1 (int copies)
+            }
+        }
+    _ -> Nothing

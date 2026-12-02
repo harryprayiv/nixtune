@@ -1,7 +1,7 @@
 module ApiSpec (spec) where
 
 import Data.ByteString.Char8 qualified as B
-import Nixtune.Catalog.Api (Problem (..), Request (..), maxBody, parseHead, respond)
+import Nixtune.Catalog.Api (Problem (..), Query (..), Request (..), maxBody, maxPage, parseHead, readQuery, respond, sortKeys)
 import Nixtune.Catalog.Settings (Command (..), Settings (..), parse)
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 import Test.QuickCheck (property)
@@ -18,6 +18,26 @@ spec = describe "Api" $ do
 
   it "takes a request with no body as length 0, and drops a query string" $
     parseHead "GET /v1/health?x=1 HTTP/1.0\r" `shouldBe` Right (Request "GET" "/v1/health" 0)
+
+  it "reads a query: alternatives, the search, the sort and the window" $ do
+    let q = readQuery "artist\tMiles Davis\nartist\tBill Evans\nq\tblue\nlossless\t1\nsort\tyear\ndesc\t1\noffset\t400\nlimit\t200\n"
+    wants q `shouldBe` [ ("artist", "Miles Davis"), ("artist", "Bill Evans"), ("q", "blue") ]
+    (lossless q, sortBy q, descending q, offset q, limit q) `shouldBe` (True, "year", True, 400, 200)
+
+  it "reads an empty query as the whole library in its own order" $
+    readQuery "" `shouldBe` Query [] False "path" False 0 200
+
+  it "takes only a sort it knows, and a window within bounds" $ do
+    sortBy (readQuery "sort\trel; drop table files\n") `shouldBe` "path"
+    map (sortBy . readQuery . ("sort\t" <>) . fst) sortKeys `shouldBe` map fst sortKeys
+    limit (readQuery "limit\t999999\n") `shouldBe` maxPage
+    (offset (readQuery "offset\t-5\n"), limit (readQuery "limit\t0\n")) `shouldBe` (0, 1)
+
+  it "decodes a value, so a line that would end a COPY is only text" $
+    wants (readQuery "album\t\\.\nalbum\ta\\tb\nq\t\\.\n") `shouldBe` [ ("album", "."), ("album", "a\tb"), ("q", ".") ]
+
+  it "reads any body to a query within bounds" $
+    property $ \b -> let q = readQuery (B.pack b) in offset q >= 0 && limit q >= 1 && limit q <= maxPage && sortBy q `elem` map fst sortKeys
 
   it "refuses a body over the limit before reading it" $
     parseHead (B.pack ("POST /v1/tracks HTTP/1.1\r\nContent-Length: " <> show (maxBody + 1) <> "\r")) `shouldBe` Left TooLarge

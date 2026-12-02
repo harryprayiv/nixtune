@@ -2,12 +2,14 @@
 -- | state the component carries, and every constant the rest of the
 -- | modules agree on. Nothing here does anything; it is the vocabulary
 -- | the other modules are written in, so it depends on none of them
--- | except Browse, which is the tag browser's own vocabulary.
+-- | except Browse, which is the tag browser's own vocabulary, and Canon
+-- | and Props, which are the catalog's and the track table's.
 module Types where
 
 import Prelude
 
 import Browse (Axis, Browser, Widths, emptyBrowser, tagOf)
+import Canon (Fact, Sort)
 import Caps (Caps, Station)
 import Data.Array as Array
 import Data.Maybe (Maybe(..), isJust, maybe)
@@ -18,6 +20,7 @@ import Effect.Ref (Ref)
 import Halogen as H
 import Mpd (Entry, Song, Status)
 import Mpd as Mpd
+import Props as Props
 import Web.Event.Event (Event)
 import Web.UIEvent.MouseEvent (MouseEvent)
 import Web.Socket.WebSocket (WebSocket)
@@ -140,6 +143,23 @@ type ColDrag =
 -- | glide's name (Glides). The deck holds them, the same for every page;
 -- | the page shows what the deck last said.
 type Kiss = { fade :: Int, glide :: String }
+
+-- | The left edge of a property's column being dragged in the track
+-- | table's heading row. The columns stand against the right of the
+-- | row and the title has what is left, so the edge under the pointer
+-- | moves with it: dragged left the column widens, and the title pays.
+-- |
+-- |   key     the property
+-- |   start   where the pointer went down
+-- |   width   the column's width at the grab, in pixels
+-- |   most    the widest it may go, which leaves the title titleFloor
+type PropDrag =
+  { key :: String
+  , start :: Number
+  , width :: Number
+  , most :: Number
+  , subs :: Array H.SubscriptionId
+  }
 
 type Resize =
   { divider :: Divider
@@ -413,6 +433,32 @@ type State =
   , mode :: BrowseMode
   -- The tag browser: its columns, their selections and the track list.
   , browser :: Browser
+  -- The track list as the catalog gives it (Canon, Tags.loadTracks).
+  --
+  --   fromCatalog  whether the rows now held came from the catalog. When
+  --                they did not, the list is MPD's, as it was before
+  --                there was a catalog.
+  --   facts        what the catalog knows of each held row beyond a
+  --                Song, one for one with browser.tracks.rows
+  --   catalogDown  the catalog did not answer, so it is not asked again
+  --                until the Library is opened or reset
+  --   trackSort    the order a heading asked for; Nothing is the
+  --                library's own
+  --   props        which properties the table shows, in order (Props)
+  --   propWidths   the widths columns were dragged to
+  --   propsOpen    whether the column settings are open
+  --   propDrag     a column's edge being dragged in the heading row
+  --   propMoved    the click that follows such a drag is still to be
+  --                ignored, so letting go over a heading does not sort
+  , fromCatalog :: Boolean
+  , facts :: Array Fact
+  , catalogDown :: Boolean
+  , trackSort :: Maybe Sort
+  , props :: Array String
+  , propWidths :: Array Props.Sized
+  , propsOpen :: Boolean
+  , propDrag :: Maybe PropDrag
+  , propMoved :: Boolean
   -- The reads that follow every change, one in flight each (Ask).
   , statusAsk :: Ask
   , currentAsk :: Ask
@@ -509,6 +555,15 @@ initial =
   , plNote: Nothing
   , mode: Tags
   , browser: emptyBrowser 800.0
+  , fromCatalog: false
+  , facts: []
+  , catalogDown: false
+  , trackSort: Nothing
+  , props: Props.defaults
+  , propWidths: []
+  , propsOpen: false
+  , propDrag: Nothing
+  , propMoved: false
   , statusAsk: quietAsk
   , currentAsk: quietAsk
   , queueAsk: quietAsk
@@ -585,6 +640,21 @@ data Action
   | TrackKey KeyboardEvent
   | Scrolled Axis Event
   | ScrolledTracks Event
+  -- A click on a heading of the track table, by the catalog's name for
+  -- the order: sort by it, turn it round, and the third click goes back
+  -- to the library's own order. The column settings opened or shut, and
+  -- one property switched on or off.
+  | SortBy String
+  | ToggleProps
+  | ToggleProp String
+  -- In the column settings: a shown property moved one place earlier
+  -- (-1) or later (1), and every dragged width forgotten. In the heading
+  -- row: the left edge of a property's column grabbed, dragged, let go.
+  | MoveProp String Int
+  | ResetPropWidths
+  | GrabProp String Event
+  | DragProp Event
+  | DropProp
   -- The window changed size, or a view with lists in it was opened:
   -- measure the lists again.
   | Measure
@@ -847,6 +917,18 @@ isQuiet = case _ of
 layoutKey :: String
 layoutKey = "nixtune.layout"
 
+-- | And the key for which properties the track table shows.
+propsKey :: String
+propsKey = "nixtune.props"
+
+-- | The narrowest a dragged column goes, and what a drag leaves the
+-- | title, in pixels. The second is the 7rem of Props.gridColumns.
+propFloor :: Number
+propFloor = 28.0
+
+titleFloor :: Number
+titleFloor = 112.0
+
 -- | Every attribution in the database, in one command.
 stickerFind :: String
 stickerFind = "sticker find song \"\" " <> stickerName
@@ -891,3 +973,8 @@ columnsRef = H.RefLabel "columns"
 
 browserRef :: H.RefLabel
 browserRef = H.RefLabel "browser"
+
+-- | The cells of the track table's heading row, which a drag of a
+-- | column's edge measures.
+headRef :: H.RefLabel
+headRef = H.RefLabel "trackhead"
