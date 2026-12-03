@@ -72,6 +72,10 @@ all =
   , { key: "added", label: "Added", sort: "added", width: "6.6rem", figures: true }
   , { key: "copies", label: "Copies", sort: "copies", width: "4.6rem", figures: true }
   , { key: "path", label: "Path", sort: "path", width: "minmax(0, 2.4fr)", figures: false }
+  -- What the catalog's analysis found (Canon.Fact): blank for a
+  -- recording it has not analysed yet.
+  , { key: "bpm", label: "BPM", sort: "bpm", width: "4.4rem", figures: true }
+  , { key: "key", label: "Key", sort: "key", width: "3.6rem", figures: true }
   ]
 
 -- | What the table shows until somebody chooses: what it always showed,
@@ -150,6 +154,8 @@ cell p s fact = case p.key of
   "added" -> from (\f -> map dateOf f.added)
   -- One is what a track is expected to be, and is not worth a figure.
   "copies" -> from (\f -> if f.copies > 1 then Just (show f.copies) else Nothing)
+  "bpm" -> from (\f -> map tenths f.bpm)
+  "key" -> from _.key
   _ -> ""
   where
   from :: (Fact -> Maybe String) -> String

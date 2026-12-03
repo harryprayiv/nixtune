@@ -19,6 +19,8 @@ module RowView
 import Prelude
 
 import Data.Array (elem, length, null)
+import Data.Array as Array
+import Data.Maybe (Maybe(..), isJust)
 import Halogen as H
 import Halogen.HTML as HH
 import Halogen.HTML.Events as HE
@@ -108,7 +110,14 @@ bulk st total queue =
         <>
           ( if n == 0 then []
             else
-              ( if queue then [ act "Play next" "Move the selected rows to just after the track that is playing" (MovePicked 0) ] else [] )
+              -- With one row ticked, and a catalog to ask: the smart
+              -- playlist builder, opened on tracks that mix with it
+              -- (Smart.set, Rule.alike).
+              ( case like of
+                  Just file -> [ act "Similar" "Find tracks in a key and at a tempo that mix with this one" (SmartSet "like" file) ]
+                  Nothing -> []
+              )
+                <> ( if queue then [ act "Play next" "Move the selected rows to just after the track that is playing" (MovePicked 0) ] else [] )
                 <>
                   [ act "Top" "Move the selected rows to the top" (MovePicked (-2))
                   , act "Up" "Move the selected rows up one" (MovePicked (-1))
@@ -120,6 +129,10 @@ bulk st total queue =
           )
     )
   where
+  like =
+    if n == 1 && isJust (st.caps >>= _.catalogPath) then
+      Array.head st.rowPicks >>= Array.index (if queue then st.queue else st.plSongs) <#> _.file
+    else Nothing
   n = length st.rowPicks
   all = total > 0 && n == total && not (null st.rowPicks)
   act label title action = HH.button [ HP.title title, HE.onClick \_ -> action ] [ HH.text label ]

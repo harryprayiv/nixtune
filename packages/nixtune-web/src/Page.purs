@@ -24,7 +24,7 @@ import Mpd (PlayState(..))
 import Mpd as Mpd
 import Player (display, playerBar, qualityBadges, record, seekRow)
 import PlaylistView as PlaylistView
-import Reorder (rowRef, rowShift)
+import Reorder (drawn, lifted, rowRef, rowStyle)
 import RoomsView (roomsView)
 import RowView as RowView
 import SmartView (smartView)
@@ -190,6 +190,7 @@ clearButton st =
     [ HH.text (if armed then "Press again to clear" else "Clear queue") ]
   where
   armed = isJust st.clearArmed
+
 -- | The Queue view. The host's has two panes: the queue, with the
 -- | YouTube field and the save-as field above it, and the playlists saved
 -- | on the player, one of which can be open for editing (PlaylistView). A
@@ -244,7 +245,8 @@ queueView st = case st.role, st.pane of
   -- with random on the order is not the order they were heard in, so
   -- nothing is dimmed.
   playing = st.status.song
-  held = map _.from st.drag
+  -- Where every row is drawn while one is dragged (Reorder.drawn).
+  shape = drawn st.drag st.rowPicks
   item i s =
     HH.li
       ( [ HP.ref (rowRef i)
@@ -252,7 +254,7 @@ queueView st = case st.role, st.pane of
             ( [ "song" ]
                 <> (if Just pos == playing then [ "current" ] else [])
                 <> (if not st.status.random && playing /= Nothing && Just pos < playing && voice == Nothing then [ "past" ] else [])
-                <> (if held == Just i then [ "held" ] else [])
+                <> (if lifted shape i then [ "held" ] else [])
                 <> (if isJust headAt then [ "playhead" ] else [])
                 <> (case voice of
                       Just v | v.state == Going -> [ "going" ]
@@ -297,10 +299,7 @@ queueView st = case st.role, st.pane of
       )
     where
     styles =
-      ( case rowShift st.drag i of
-          0.0 -> []
-          dy -> [ PlaylistView.shiftStyle (held == Just i) dy ]
-      )
+      maybe [] pure (rowStyle shape i)
         <> maybe [] (\p -> [ "--at:" <> show p <> "%" ]) headAt
         <> maybe [] (\v -> [ "--gain:" <> show (gainOf v) ]) voice
     -- Where the playhead is in this row, as a share of the row's width.

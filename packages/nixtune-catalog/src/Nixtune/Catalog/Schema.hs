@@ -9,6 +9,11 @@
 --   tracks   what a probed file is: the tags the catalog has columns
 --            for, the format, and the audio id.
 --   tags     every tag of every probed file, by normal name.
+--   sound    what an analysis found in a recording: tempo, key, and the
+--            rest of Sound.Traits, or why it could not be analysed. One
+--            row for each audio id, not for each file, so two copies of
+--            one rip are analysed once and a retag is not analysed
+--            again (Catalog, the ANALYSE stage).
 --   wanted   tracks somebody wants that the library lacks, and how far
 --            the fetch command has got with each (Catalog, rule Fetch).
 --   meta     the schema's version and the walk counter.
@@ -64,6 +69,16 @@ schema =
     \ value text not null,\
     \ primary key (path, key))"
   , "create index if not exists tags_key_value on tags (key, left(value, 200))"
+  , "create table if not exists sound (\
+    \ audio_id text primary key,\
+    \ state text not null check (state in ('analysed', 'failed')),\
+    \ error text,\
+    \ bpm real, key text, scale text, camelot text, wheel smallint, minor boolean,\
+    \ key_strength real, loudness real, danceability real, dynamics real,\
+    \ timbre real[],\
+    \ analysed_at timestamptz not null default now())"
+  , "create index if not exists sound_bpm on sound (bpm)"
+  , "create index if not exists sound_wheel on sound (wheel, minor)"
   , "create table if not exists wanted (\
     \ id bigserial primary key,\
     \ mb_recording text, isrc text, artist text, title text, album text,\

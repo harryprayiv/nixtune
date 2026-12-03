@@ -9,7 +9,6 @@
 module PlaylistView
   ( paneSwitch
   , paneHead
-  , shiftStyle
   , saveForm
   , savedView
   , editView
@@ -27,7 +26,7 @@ import Halogen.HTML.Events as HE
 import Halogen.HTML.Properties as HP
 import Marks as Marks
 import Mpd as Mpd
-import Reorder (rowRef, rowShift)
+import Reorder (drawn, lifted, rowRef, rowStyle)
 import RowView as RowView
 import Rule as Rule
 import Types (Action(..), PlArm(..), QueuePane(..), State)
@@ -70,14 +69,6 @@ paneHead glyph title sub =
         , HH.div [ cls "panesub" ] [ HH.text sub ]
         ]
     ]
-
--- | The transform of a row during a drag. The held row is lifted a
--- | little as well as moved, which is what makes it read as picked up;
--- | the scale has to be written here with the offset because an inline
--- | transform replaces the stylesheet's.
-shiftStyle :: Boolean -> Number -> String
-shiftStyle held dy =
-  "transform: translateY(" <> show dy <> "px)" <> (if held then " scale(1.02)" else "")
 
 -- | The queue as a new playlist, or over an old one in two presses.
 saveForm :: forall m. State -> Array (H.ComponentHTML Action () m)
@@ -218,19 +209,17 @@ editView st name =
               [ HH.text (if rebuilding then "Press again to rebuild" else "Rebuild") ]
           ]
       ]
-  held = map _.from st.drag
+  -- Where every row is drawn while one is dragged (Reorder.drawn).
+  shape = drawn st.drag st.rowPicks
   -- The rows carry the queue's refs and drag handlers: only one of the
   -- two lists is ever on the page, and Main sends a drag in an open
   -- playlist to playlistmove instead of move.
   row i s =
     HH.li
       ( [ HP.ref (rowRef i)
-        , classes ([ "song" ] <> (if held == Just i then [ "held" ] else []))
+        , classes ([ "song" ] <> (if lifted shape i then [ "held" ] else []))
         ]
-          <> ( case rowShift st.drag i of
-                 0.0 -> []
-                 dy -> [ HP.style (shiftStyle (held == Just i) dy) ]
-             )
+          <> maybe [] (\style -> [ HP.style style ]) (rowStyle shape i)
       )
       [ HH.button
           [ cls "grip"

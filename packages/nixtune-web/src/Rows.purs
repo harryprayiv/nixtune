@@ -64,9 +64,15 @@ slotFor code playing n picks =
         Nothing -> 0
 
 -- | Where a block goes when one of its rows was dragged from `from` and
--- | let go at `to`, the place a single row would have landed.
+-- | let go at `to`, the place a single row would have landed. The
+-- | grabbed row itself lands at `to`, with the rest of the block around
+-- | it in their order, so the block is put after as many rows as leave
+-- | the grabbed row there; near either end of the list, as close to
+-- | that as the block fits. With nothing moved (`to` is `from`) the
+-- | block gathers around the grabbed row.
 slotAfterDrag :: Int -> Int -> Int -> Array Int -> Int
-slotAfterDrag from to n picks = before n picks (if to > from then to + 1 else to)
+slotAfterDrag from to n picks =
+  clamp 0 (max 0 (n - Array.length picks)) (to - Array.length (Array.filter (_ < from) picks))
 
 -- | One row taken from one place and put at another.
 type Step = { from :: Int, to :: Int }

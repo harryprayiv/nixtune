@@ -2,7 +2,7 @@ module Main (main) where
 
 import GHC.IO.Encoding (setFileSystemEncoding, setLocaleEncoding, utf8)
 import Nixtune.Catalog.Api (answer)
-import Nixtune.Catalog.Catalog (serve, status, want)
+import Nixtune.Catalog.Catalog (hear, serve, status, want)
 import Nixtune.Catalog.Machine (describe, survey)
 import Nixtune.Catalog.Settings (Command (..), parse)
 import System.Environment (getArgs)
@@ -24,3 +24,4 @@ main = do
     Right (Status s) -> status s
     Right (Want s w) -> want s w
     Right (Api s) -> answer s
+    Right (Sound s file) -> hear s file

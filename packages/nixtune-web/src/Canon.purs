@@ -169,6 +169,11 @@ type Fact =
   , added :: Maybe Int
   , identified :: Boolean
   , copies :: Int
+  -- What the catalog's analysis found in the recording, when it has
+  -- analysed it: beats a minute, and the key as its place on the
+  -- Camelot wheel (8A, 11B).
+  , bpm :: Maybe Number
+  , key :: Maybe String
   }
 
 -- | An order: one of the names the catalog sorts by (a Prop's `sort`), and
@@ -205,6 +210,10 @@ queryBody w =
         <> case w.sort of
           Just s -> [ "sort\t" <> s.key ] <> (if s.desc then [ "desc\t1" ] else [])
           Nothing -> []
+        -- Asks for the tempo and the key at the end of each row. A
+        -- catalog older than the analysis does not know the line and
+        -- leaves them off, which `parseQuery` reads as not analysed.
+        <> [ "sound\t1" ]
         <> [ "offset\t" <> show w.from, "limit\t" <> show w.want ]
     )
   where
@@ -230,8 +239,10 @@ queryRaw path body = do
     _ -> Nothing
 
 -- | The reply: a line a row, twenty three fields between tabs, in the
--- | catalog's order, which is kept. The last field of every row is the
--- | size of the whole result. A line of another shape is left out.
+-- | catalog's order, which is kept. The twenty third field of every row
+-- | is the size of the whole result. A request that asked for them
+-- | (`sound`) has two more after it, the tempo and the key. A line of
+-- | another shape is left out.
 parseQuery :: String -> Page
 parseQuery body =
   { total: fromMaybe 0 (Array.head rows >>= _.total)
@@ -241,8 +252,13 @@ parseQuery body =
   where
   rows = Array.mapMaybe row (split (Pattern "\n") body)
   int v = v >>= Int.fromString
-  row line = case map uncopy (split (Pattern "\t") line) of
-    [ Just file, _, title, artist, albumArtist, album, date, originalDate, genre, disc, track, ms, codec, rate, bits, _, bitrate, size, added, identified, composer, copies, total ] ->
+  row line =
+    let
+      fields = map uncopy (split (Pattern "\t") line)
+    in
+      shaped (Array.take 23 fields) (Array.drop 23 fields)
+  shaped fields more = case fields of
+    [ Just file, _, title, artist, albumArtist, album, date, originalDate, genre, disc, track, ms, codec, rate, bits, _, bitrate, size, added, identified, composer, copies, total ] | Array.length more == 0 || Array.length more == 2 ->
       Just
         { total: int total
         , song:
@@ -276,6 +292,8 @@ parseQuery body =
             , added: int added
             , identified: identified == Just "1"
             , copies: fromMaybe 1 (int copies)
+            , bpm: join (Array.index more 0) >>= Number.fromString
+            , key: join (Array.index more 1)
             }
         }
     _ -> Nothing

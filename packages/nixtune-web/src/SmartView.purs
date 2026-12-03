@@ -8,7 +8,9 @@ module SmartView
 import Prelude
 
 import Data.Array (length, null)
-import Data.Maybe (Maybe(..), isNothing, maybe)
+import Data.Array as Array
+import Data.Maybe (Maybe(..), fromMaybe, isNothing, maybe)
+import Data.String (Pattern(..), split)
 import Halogen as H
 import Halogen.HTML as HH
 import Halogen.HTML.Events as HE
@@ -17,7 +19,7 @@ import Mpd as Mpd
 import PlaylistView (paneHead)
 import Rule as Rule
 import Types (Action(..), PlArm(..), QueuePane(..), State)
-import Ui (classes, cls, gradeBadge)
+import Ui (classes, cls, gradeBadge, iconSized)
 
 smartView :: forall m. State -> Array (H.ComponentHTML Action () m)
 smartView st =
@@ -64,17 +66,41 @@ smartView st =
             ]
         , field "At most" "limit" r.limit (show Rule.most) "5rem"
         ]
-    , HH.div [ HP.style "display:flex;flex-wrap:wrap;gap:.5rem 1.2rem;align-items:center;font-size:.85rem" ]
-        [ switch "Identified recordings only" "identified" r.identified "Only files that carry a MusicBrainz recording id, so each one is known to be the recording it says it is"
-        , switch "Each recording once" "once" r.once "Of the files of one recording, the one from its earliest release, and the best copy of that"
-        , switch "Lossless only" "lossless" r.lossless "Only files that keep every sample"
-        , switch "Last first" "desc" r.desc "Turn the order round"
-        , HH.div [ cls "grow-space" ] []
-        , HH.button [ cls "primary", HP.disabled st.smartBusy, HE.onClick \_ -> SmartRun ] [ HH.text (if st.smartBusy then "Asking…" else "Find") ]
+    -- What the catalog's analysis of each recording can be asked.
+    , HH.div [ HP.style "display:flex;flex-wrap:wrap;gap:.7rem 1rem;align-items:flex-end" ]
+        [ field "Slowest, bpm" "bpmFrom" r.bpmFrom "118" "5rem"
+        , field "Fastest, bpm" "bpmTo" r.bpmTo "126" "5rem"
+        , field "Key, on the wheel" "keys" r.keys "8A; 9A" "8rem"
         ]
-    , HH.p [ cls "note" ] [ HH.text (Rule.said r <> ".") ]
     ]
+      <> likeness
+      <>
+        [ HH.div [ HP.style "display:flex;flex-wrap:wrap;gap:.5rem 1.2rem;align-items:center;font-size:.85rem" ]
+            [ switch "Identified recordings only" "identified" r.identified "Only files that carry a MusicBrainz recording id, so each one is known to be the recording it says it is"
+            , switch "Each recording once" "once" r.once "Of the files of one recording, the one from its earliest release, and the best copy of that"
+            , switch "Lossless only" "lossless" r.lossless "Only files that keep every sample"
+            , switch "Last first" "desc" r.desc "Turn the order round"
+            , HH.div [ cls "grow-space" ] []
+            , HH.button [ cls "primary", HP.disabled st.smartBusy, HE.onClick \_ -> SmartRun ] [ HH.text (if st.smartBusy then "Asking…" else "Find") ]
+            ]
+        , HH.p [ cls "note" ] [ HH.text (Rule.said r <> ".") ]
+        ]
       <> maybe [] (\n -> [ HH.p [ cls "note" ] [ HH.text n ] ]) st.smartNote
+  -- The file the rule finds things like, when it has one, and in what.
+  likeness =
+    if r.like == "" then []
+    else
+      [ HH.div [ HP.style "display:flex;flex-wrap:wrap;gap:.5rem 1.2rem;align-items:center;font-size:.85rem" ]
+          [ HH.span [ HP.title r.like, HP.style "min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:min(28rem, 80vw)" ]
+              [ HH.text ("Like " <> leaf r.like) ]
+          , HH.button [ cls "ghost icon-btn", HP.title "Take this file out of the rule", HE.onClick \_ -> SmartSet "like" "" ] [ iconSized "sm" "x" ]
+          , switch "In key" "byKey" r.byKey "In a key that mixes with its key: the same place on the Camelot wheel, or the same mode one place either way"
+          , switch "In tempo" "byTempo" r.byTempo "Within 6 percent of its tempo, or of half or twice it"
+          , switch "Same genre" "byGenre" r.byGenre "Of its genre, as tagged"
+          , switch "With a timbre" "byTimbre" r.byTimbre "Only recordings whose timbre the catalog has, which is what the order Closest in sound goes by"
+          ]
+      ]
+  leaf path = fromMaybe path (Array.last (split (Pattern "/") path))
   replacing = case st.plArmed of
     Just { arm: ArmReplace n } -> n == st.smartName
     _ -> false

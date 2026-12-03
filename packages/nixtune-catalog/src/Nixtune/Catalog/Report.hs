@@ -17,6 +17,7 @@
 module Nixtune.Catalog.Report
   ( Report (..)
   , stages
+  , sounds
   , wants
   , render
   , write
@@ -31,6 +32,8 @@ import System.Directory (renameFile)
 --
 --   files     how many files are at each stage (Schema's stage names);
 --             a stage with none may be left out
+--   sound     how many recordings are at each state of analysis
+--             (`sounds`), likewise; all 0 where nothing is analysed
 --   wanted    how many wanted tracks are in each state, likewise
 --   pace      the percent of the machine the catalog may use now; 0
 --             while it rests (outside its hours, or the machine is in
@@ -42,6 +45,7 @@ import System.Directory (renameFile)
 --             reader that finds it old knows the catalog has stopped.
 data Report = Report
   { files :: ![(ByteString, Int)]
+  , sound :: ![(ByteString, Int)]
   , wanted :: ![(ByteString, Int)]
   , pace :: !Int
   , lastPass :: !(Maybe Integer)
@@ -52,6 +56,11 @@ data Report = Report
 -- | Every stage a file can be at, in the order they are reported.
 stages :: [ByteString]
 stages = [ "found", "probed", "failed", "gone" ]
+
+-- | Every state of analysis a recording can be in: waiting to be
+-- analysed, analysed, and failed (the reason is in the database).
+sounds :: [ByteString]
+sounds = [ "waiting", "analysed", "failed" ]
 
 -- | Every state a wanted track can be in.
 wants :: [ByteString]
@@ -67,6 +76,10 @@ render r =
     , "# TYPE nixtune_catalog_files gauge"
     ]
       <> [ "nixtune_catalog_files{stage=\"" <> s <> "\"} " <> count s (files r) | s <- stages ]
+      <> [ "# HELP nixtune_catalog_sound Recordings, by how far their analysis for tempo and key has got."
+         , "# TYPE nixtune_catalog_sound gauge"
+         ]
+      <> [ "nixtune_catalog_sound{state=\"" <> s <> "\"} " <> count s (sound r) | s <- sounds ]
       <> [ "# HELP nixtune_catalog_wanted Wanted tracks, by how far the fetch command has got with each."
          , "# TYPE nixtune_catalog_wanted gauge"
          ]

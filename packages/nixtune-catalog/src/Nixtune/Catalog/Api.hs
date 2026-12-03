@@ -54,6 +54,33 @@
 --                       from, to  the first and the last year, by the
 --                                 original date, or the date of a file
 --                                 with none
+--                       bpm_from, bpm_to   the slowest and the fastest
+--                                 tempo, in whole beats a minute. Either
+--                                 leaves out every file whose recording
+--                                 has no tempo in the catalog (Sound)
+--                       key       a place on the Camelot wheel the
+--                                 recording's key must be at, as 8A or
+--                                 11B; several are alternatives
+--                       like      one file's path. With it, `by` lines
+--                                 say in what the result must be like
+--                                 that file's recording, which is itself
+--                                 left out:
+--                                   key     in a key that mixes with its
+--                                           key: the same place on the
+--                                           wheel, or the same mode one
+--                                           place either way
+--                                   tempo   within 6 percent of its
+--                                           tempo, or of half or twice it
+--                                   genre   of its genre, whatever the
+--                                           case
+--                                   timbre  with a timbre to compare
+--                                           with its timbre
+--                                 A file whose recording has not been
+--                                 analysed is like nothing by key, tempo
+--                                 or timbre.
+--                       sound     1 to have each row end with two more
+--                                 fields, the tempo and the place on the
+--                                 wheel
 --                       sort      one of `sortKeys`; another name, or
 --                                 none, is the library's own order,
 --                                 which is by path
@@ -81,6 +108,11 @@
 --                       composer, how many files hold this sound among
 --                       those the filter passed, and how many rows the
 --                       whole result has
+--
+--                     and, when the request said `sound 1`,
+--                     `soundFields` more: the tempo in beats a minute to
+--                     one decimal place, and the place on the wheel.
+--                     Both are absent for a recording not analysed.
 --
 -- Anything else is 404 or 405. A body over `maxBody` bytes, or with
 -- more than `maxPaths` lines, is 413: a page never asks for more than
@@ -119,6 +151,8 @@ module Nixtune.Catalog.Api
   , readQuery
   , sortKeys
   , queryFields
+  , soundFields
+  , likenesses
   ) where
 
 import Control.Concurrent (forkFinally)
@@ -127,7 +161,7 @@ import Control.Exception (SomeException, bracket, onException, try)
 import Control.Monad (forever, void)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as B
-import Data.Char (isSpace, toLower)
+import Data.Char (isSpace, toLower, toUpper)
 import Network.Socket
   ( AddrInfo (..)
   , AddrInfoFlag (..)
@@ -173,6 +207,10 @@ maxPage = 4000
 -- | How many fields a row of a query's reply has.
 queryFields :: Int
 queryFields = 23
+
+-- | How many more a row has when the request said `sound 1`.
+soundFields :: Int
+soundFields = 2
 
 data Request = Request
   { method :: !ByteString
@@ -314,7 +352,8 @@ tracks paths db = do
 -- | A query, as read from a request's body.
 data Query = Query
   { wants :: ![(ByteString, ByteString)]
-  -- ^ genre, artist, album, who and q lines, the values as text
+  -- ^ genre, artist, album, who, q and key lines, and at most one
+  -- like line, the values as text
   , lossless :: !Bool
   , identified :: !Bool
   -- ^ only files that carry a MusicBrainz recording id
@@ -322,12 +361,20 @@ data Query = Query
   -- ^ one row for each recording, not one for each sound
   , years :: !(Maybe Int, Maybe Int)
   -- ^ the first and the last year, either or both
+  , tempo :: !(Maybe Int, Maybe Int)
+  -- ^ the slowest and the fastest tempo, either or both
+  , likeBy :: ![ByteString]
+  -- ^ in what the result must be like the `like` file: names from
+  -- `likenesses`. Empty when the request named no such file.
+  , withSound :: !Bool
+  -- ^ each row ends with the tempo and the place on the wheel
   , sortBy :: !ByteString
   , descending :: !Bool
   , offset :: !Int
   , limit :: !Int
   }
   deriving stock (Eq, Show)
+
 -- | Read a body. A line that is not a known name and a value is left
 -- out. The sort is a name from `sortKeys` or it is the library's own
 -- order, and the window is numbers within bounds, so everything of a
@@ -338,11 +385,17 @@ data Query = Query
 readQuery :: ByteString -> Query
 readQuery body =
   Query
-    { wants = [ (k, v) | (k, v) <- pairs, k `elem` [ "genre", "artist", "album", "who", "q" ], not (B.null v) ]
+    { wants =
+        [ (k, v) | (k, v) <- pairs, k `elem` [ "genre", "artist", "album", "who", "q" ], not (B.null v) ]
+          <> [ ("key", B.map toUpper v) | ("key", v) <- pairs, onWheel v ]
+          <> take 1 [ ("like", v) | ("like", v) <- pairs, not (B.null v) ]
     , lossless = lookup "lossless" pairs == Just "1"
     , identified = lookup "identified" pairs == Just "1"
     , perRecording = lookup "once" pairs == Just "1"
     , years = (year "from", year "to")
+    , tempo = (beats "bpm_from", beats "bpm_to")
+    , likeBy = if any ((== "like") . fst) pairs then [ v | v <- likenesses, ("by", v) `elem` pairs ] else []
+    , withSound = lookup "sound" pairs == Just "1"
     , sortBy = case lookup "sort" pairs of
         Just k | k `elem` map fst sortKeys -> k
         _ -> "path"
@@ -360,6 +413,17 @@ readQuery body =
     year name = case lookup name pairs >>= B.readInt of
       Just (n, rest) | B.null rest, n >= 0, n <= 9999 -> Just n
       _ -> Nothing
+    beats name = case lookup name pairs >>= B.readInt of
+      Just (n, rest) | B.null rest, n >= 1, n <= 999 -> Just n
+      _ -> Nothing
+    -- 1A to 12B, in either case.
+    onWheel v = case B.readInt v of
+      Just (n, mode) -> n >= 1 && n <= 12 && B.map toUpper mode `elem` [ "A", "B" ]
+      Nothing -> False
+
+-- | In what a result can be asked to be like one file.
+likenesses :: [ByteString]
+likenesses = [ "key", "tempo", "genre", "timbre" ]
 
 -- | What a result can be ordered by, and the SQL each name stands for,
 -- over the columns of `best` below. Text is ordered without case.
@@ -384,6 +448,11 @@ sortKeys =
   , ("size", "size")
   , ("added", "added")
   , ("copies", "copies")
+  , ("bpm", "bpm")
+  -- Round the wheel, the minor key of a place before its major.
+  , ("key", "(wheel * 2 + case when minor then 0 else 1 end)")
+  -- How far the timbre is from the `like` file's; nothing without one.
+  , ("near", "near")
   ]
 
 -- | The extensions of the formats that keep every sample, as the page
@@ -398,16 +467,34 @@ queried q db = do
   exec db "delete from wanted_of"
   copyIn db "wanted_of (kind, value)" [ [ Just k, Just v ] | (k, v) <- wants q ]
   rows db $
-    "with hit as (\
+    -- The file a result is to be like, with what its recording sounds
+    -- like when that is known: one row, or none when no file is named
+    -- or the catalog has not read it.
+    "with seed as (\
+    \ select t.audio_id as seed_id, lower(t.genre) as seed_genre, h.bpm as seed_bpm, h.wheel as seed_wheel, h.minor as seed_minor, h.timbre as seed_timbre\
+    \ from wanted_of w join files f on f.rel = w.value and f.stage = 'probed' join tracks t on t.path = f.path\
+    \ left join sound h on h.audio_id = t.audio_id and h.state = 'analysed'\
+    \ where w.kind = 'like' order by f.path limit 1),\
+    \ hit as (\
     \ select t.*, f.rel, f.size, extract(epoch from f.first_seen)::bigint as added,\
+    \ s.bpm, s.camelot, s.wheel, s.minor,\
+    \ case when seed.seed_timbre is null or s.timbre is null then null else\
+    \ (select sqrt(sum((a - b) ^ 2)) from unnest(s.timbre[2:13], seed.seed_timbre[2:13]) as pair (a, b)) end as near,\
     \ lower(substring(f.rel from '[^.]+$')) in "
       <> losslessFiles
       <> " as keeps, "
       <> (if perRecording q then "coalesce(t.mb_recording, t.audio_id)" else "t.audio_id")
       <> " as one\
          \ from tracks t join files f on f.path = t.path\
+         \ left join sound s on s.audio_id = t.audio_id and s.state = 'analysed'\
+         \ left join seed on true\
          \ where f.stage = 'probed'"
       <> narrowed "genre" "t.genre"
+      <> narrowed "key" "s.camelot"
+      <> maybe "" (\n -> " and s.bpm >= " <> B.pack (show n)) (fst (tempo q))
+      <> maybe "" (\n -> " and s.bpm <= " <> B.pack (show n)) (snd (tempo q))
+      <> (if any ((== "like") . fst) (wants q) then " and seed.seed_id is not null and t.audio_id <> seed.seed_id" else "")
+      <> concatMap' alike (likeBy q)
       <> narrowed "artist" "coalesce(nullif(t.album_artist, ''), t.artist)"
       <> narrowed "album" "t.album"
       <> " and (not exists (select 1 from wanted_of where kind = 'q')\
@@ -430,8 +517,9 @@ queried q db = do
          \ codec, sample_rate, bits, channels, bit_rate, size, added,\
          \ case when mb_recording is null then 0 else 1 end,\
          \ (select value from tags g where g.path = best.path and g.key = 'composer'),\
-         \ copies, count(*) over ()\
-         \ from best order by "
+         \ copies, count(*) over ()"
+      <> (if withSound q then ", round(bpm::numeric, 1), camelot" else "")
+      <> " from best order by "
       <> maybe "rel" id (lookup (sortBy q) sortKeys)
       <> (if descending q then " desc" else " asc")
       <> " nulls last, lower(album), disc, track, rel limit "
@@ -439,6 +527,16 @@ queried q db = do
       <> " offset "
       <> B.pack (show (offset q))
   where
+    concatMap' f = B.concat . map f
+    -- One likeness, as a condition on a file's recording (s) and the
+    -- named file's (seed). Each is false where either has no analysis.
+    alike = \case
+      "key" -> " and (s.wheel = seed.seed_wheel or (s.minor = seed.seed_minor and (s.wheel - seed.seed_wheel + 12) % 12 in (1, 11)))"
+      -- ln 1.06 is 0.0583 and ln 2 is 0.6931.
+      "tempo" -> " and s.bpm > 0 and seed.seed_bpm > 0 and (abs(ln(s.bpm / seed.seed_bpm)) <= 0.0583 or abs(abs(ln(s.bpm / seed.seed_bpm)) - 0.6931) <= 0.0583)"
+      "genre" -> " and lower(t.genre) = seed.seed_genre"
+      "timbre" -> " and s.timbre is not null and seed.seed_timbre is not null"
+      _ -> ""
     fourDigits y = let t = B.pack (show y) in B.replicate (4 - B.length t) '0' <> t
     narrowed kind column =
       " and (not exists (select 1 from wanted_of where kind = '"

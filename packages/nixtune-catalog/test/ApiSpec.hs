@@ -25,13 +25,25 @@ spec = describe "Api" $ do
     (lossless q, sortBy q, descending q, offset q, limit q) `shouldBe` (True, "year", True, 400, 200)
 
   it "reads an empty query as the whole library in its own order" $
-    readQuery "" `shouldBe` Query [] False False False (Nothing, Nothing) "path" False 0 200
+    readQuery "" `shouldBe` Query [] False False False (Nothing, Nothing) (Nothing, Nothing) [] False "path" False 0 200
 
   it "reads what a smart playlist asks: who, identified, once, and the years" $ do
     let q = readQuery "who\tMetallica\nidentified\t1\nonce\t1\nfrom\t1983\nto\t1991\nsort\tdate\n"
     wants q `shouldBe` [ ("who", "Metallica") ]
     (identified q, perRecording q, years q, sortBy q) `shouldBe` (True, True, (Just 1983, Just 1991), "date")
     years (readQuery "from\t1983; drop table files\nto\t-4\n") `shouldBe` (Nothing, Nothing)
+  it "reads a tempo range and places on the wheel, and nothing that is not one" $ do
+    let q = readQuery "bpm_from\t118\nbpm_to\t126\nkey\t8a\nkey\t9A\nkey\t13A\nkey\t8C\nkey\t8A' or true\nsound\t1\nsort\tbpm\n"
+    tempo q `shouldBe` (Just 118, Just 126)
+    wants q `shouldBe` [ ("key", "8A"), ("key", "9A") ]
+    (withSound q, sortBy q) `shouldBe` (True, "bpm")
+    tempo (readQuery "bpm_from\t0\nbpm_to\t120 or 1=1\n") `shouldBe` (Nothing, Nothing)
+  it "reads one file to be like, and in what, only with a file named" $ do
+    let q = readQuery "like\tMusic/A/b.flac\nlike\tMusic/A/c.flac\nby\ttempo\nby\tkey\nby\tmood\nsort\tnear\n"
+    wants q `shouldBe` [ ("like", "Music/A/b.flac") ]
+    likeBy q `shouldBe` [ "key", "tempo" ]
+    sortBy q `shouldBe` "near"
+    likeBy (readQuery "by\ttempo\nby\tkey\n") `shouldBe` []
 
   it "takes only a sort it knows, and a window within bounds" $ do
     sortBy (readQuery "sort\trel; drop table files\n") `shouldBe` "path"

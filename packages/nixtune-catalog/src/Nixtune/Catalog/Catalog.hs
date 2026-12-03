@@ -1,5 +1,6 @@
 -- | The catalog at work: walk the library, probe what is new, ask for
--- what is wanted, wait, and do it again, at the pace it is allowed.
+-- what is wanted, analyse recordings until the next walk is due, and
+-- do it again, at the pace it is allowed.
 --
 -- Everything it knows is in the database, and every stage keeps its
 -- place there, so the process can be stopped at any moment and loses
@@ -24,6 +25,20 @@
 --          program; the catalog only says what is wanted and where to
 --          put it, and finds the file on a later walk like any other.
 --
+--   ANALYSE With an extractor configured, every recording is analysed
+--          for its tempo, its key and the rest of Sound.Traits: once
+--          for each audio id, from whichever file of it is first by
+--          path. One recording takes a good part of a minute of one
+--          processor, so a library takes weeks at a small share, and
+--          the stage never holds up the others: it works from the end
+--          of one pass until the next walk is due, and is picked up
+--          again after that walk and probe, from the table. A
+--          recording that could not be analysed is marked failed with
+--          the reason and tried again after thirty days. One longer
+--          than the configured length is left out. A file that is not
+--          there when its turn comes (a NAS that went away) marks
+--          nothing, and the stage rests until the next pass.
+--
 --   STATUS With a status file configured, the counts of files at each
 --          stage, the pace and the time of the last whole pass are
 --          kept in it (Report), for the node exporter and for a status
@@ -33,6 +48,7 @@ module Nixtune.Catalog.Catalog
   ( serve
   , status
   , want
+  , hear
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -48,6 +64,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8', encodeUtf8)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Time.LocalTime (LocalTime (..), TimeOfDay (..), ZonedTime (..), getZonedTime)
+import Nixtune.Catalog.Analyse (Rig (..), analyse, prepare)
 import Nixtune.Catalog.Machine (Plan (..), describe, ownSeconds, sample, survey)
 import Nixtune.Catalog.Pace (Limits (..), Mode (..), Purse, Watch, crew, earn, observe, purse, restFor, waitFor, watching)
 import Nixtune.Catalog.Probe (Facts (..), Tools (..), ffmpegVersion, probe)
@@ -57,11 +74,14 @@ import Nixtune.Catalog.Report (Report (..))
 import Nixtune.Catalog.Report qualified as Report
 import Nixtune.Catalog.Schema (schema)
 import Nixtune.Catalog.Settings (Settings (..), Wish (..))
+import Nixtune.Catalog.Sound (Traits (..), Wheel (..), arrayLiteral, camelot)
+import Nixtune.Catalog.Sound qualified as Sound
 import Nixtune.Catalog.Walk (Found (..), nameCrc, relativeTo, walk)
-import System.Directory (doesDirectoryExist)
+import Numeric (showFFloat)
+import System.Directory (doesDirectoryExist, doesFileExist)
 import System.Environment (getEnvironment)
-import System.Exit (ExitCode (..))
-import System.IO (hFlush, stdout)
+import System.Exit (ExitCode (..), exitFailure)
+import System.IO (hFlush, hPutStrLn, stderr, stdout)
 import System.Process (CreateProcess (..), proc, waitForProcess, withCreateProcess)
 
 say :: String -> IO ()
@@ -167,6 +187,7 @@ serve s = do
   own0 <- ownSeconds
   board <- newStatus s db
   pacer <- Pacer (limits s) (pCores plan) <$> newIORef watching <*> newIORef Nothing <*> newIORef 0 <*> newMVar (purse t0 own0) <*> pure (paceChanged board) <*> pure (beat board)
+  rig <- analysisRig s
   recount board db
   let pass = do
         walkAll s pacer db
@@ -174,16 +195,24 @@ serve s = do
         probeAll s plan pacer board db
         fetchAll s pacer db
         passDone board db
+      -- The machine is still watched while waiting, so the pace in
+      -- the status file stays true and the file stays fresh.
+      waitUntil due = do
+        t <- now
+        when (t < due) $ do
+          void (look pacer)
+          threadDelay (round (min 30 (due - t) * 1e6))
+          waitUntil due
       forever' = do
         pass
-        say ("pass done; the next walk is in " <> show (rescanMinutes s) <> " minutes")
-        -- The machine is still watched while waiting, so the pace in
-        -- the status file stays true and the file stays fresh.
-        forM_ [ 1 .. rescanMinutes s * 2 ] $ \_ -> do
-          void (look pacer)
-          threadDelay 30000000
+        say ("pass done; the next walk is in " <> show (rescanMinutes s) <> " minutes" <> maybe "" (const ", and recordings are analysed until then") rig)
+        due <- (+ fromIntegral (rescanMinutes s * 60)) <$> now
+        forM_ rig (\r -> analyseAll plan pacer board db r (Just due))
+        waitUntil due
         forever'
-  if once s then pass >> Psql.close db else forever'
+  if once s
+    then pass >> forM_ rig (\r -> analyseAll plan pacer board db r Nothing) >> Psql.close db
+    else forever'
 
 -- | Write down which ffmpeg is making the audio ids, and say so when
 -- it is not the one that made the ids already there.
@@ -210,6 +239,9 @@ noteFfmpeg s db = do
 data Status = Status
   { sPath :: !(Maybe FilePath)
   , sLast :: !(MVar Report)
+  , sUnheard :: !(Maybe ByteString)
+  -- ^ which recordings are waiting to be analysed, as the FROM and
+  -- WHERE of a statement (`unheard`); none where nothing is analysed
   }
 
 -- | Start from what the database remembers: when a whole pass last
@@ -220,7 +252,8 @@ newStatus s db = do
   let finished = case before of
         [ [ Just v ] ] -> fst <$> B.readInteger v
         _ -> Nothing
-  Status (statusFile s) <$> newMVar (Report [] [] 0 finished 0)
+  let waiting = const (unheard s) <$> extractorPath s
+  (\held -> Status (statusFile s) held waiting) <$> newMVar (Report [] [] [] 0 finished 0)
 
 -- | Change what is reported and write the file.
 publish :: Status -> (Report -> Report) -> IO ()
@@ -252,8 +285,11 @@ recount :: Status -> Db -> IO ()
 recount st db = forM_ (sPath st) $ \_ -> do
   byStage <- rows db "select stage, count(*) from files group by stage"
   byState <- rows db "select state, count(*) from wanted group by state"
+  bySound <- rows db "select state, count(*) from sound group by state"
+  waiting <- maybe (pure []) (\from -> rows db ("select count(distinct t.audio_id) " <> from)) (sUnheard st)
   let pairs rs = [ (k, fromInteger n) | [ Just k, Just v ] <- rs, Just (n, _) <- [ B.readInteger v ] ]
-  publish st (\r -> r { files = pairs byStage, wanted = pairs byState })
+      still = [ ("waiting", fromInteger n) | [ Just v ] <- waiting, Just (n, _) <- [ B.readInteger v ] ]
+  publish st (\r -> r { files = pairs byStage, sound = pairs bySound <> still, wanted = pairs byState })
 
 -- | A whole pass has finished. The time is written to the database as
 -- well as to the file.
@@ -265,6 +301,7 @@ passDone st db = do
   recount st db
   -- With no status file `recount` does nothing, which is right: the
   -- time is in the database either way.
+
 -- ---------------------------------------------------------------------
 -- Walk
 
@@ -393,6 +430,136 @@ store db outcomes = do
   exec db "commit"
 
 -- ---------------------------------------------------------------------
+-- Analyse
+
+-- | The programs and the scratch directory, when an extractor is
+-- configured and the scratch directory can be used. A scratch
+-- directory that cannot be used is said in the journal, and nothing
+-- is analysed; the rest of the catalog's work goes on.
+analysisRig :: Settings -> IO (Maybe Rig)
+analysisRig s = case extractorPath s of
+  Nothing -> pure Nothing
+  Just extractor -> do
+    let rig = Rig (ffmpegPath s) extractor (scratch s)
+    problem <- prepare rig
+    case problem of
+      Just why -> say ("analysis: " <> why <> ", so nothing is analysed") >> pure Nothing
+      Nothing -> do
+        say ("analysis: recordings of up to " <> show (analyseMaxMinutes s) <> " minutes are analysed by " <> extractor)
+        pure (Just rig)
+
+-- | The recordings waiting to be analysed, as the FROM and WHERE of a
+-- statement: files that have been read, of a length worth analysing,
+-- whose sound has no analysis and no failure in the last thirty days.
+unheard :: Settings -> ByteString
+unheard s =
+  "from tracks t join files f on f.path = t.path\
+  \ where f.stage = 'probed' and t.duration_ms between 1000 and "
+    <> int (analyseMaxMinutes s * 60000)
+    <> " and not exists (select 1 from sound h where h.audio_id = t.audio_id and (h.state = 'analysed' or h.analysed_at > now() - interval '30 days'))"
+
+data Heard = Heard !ByteString !(Either String Traits) | Absent
+
+-- | Analyse recordings until none is waiting, or until `due`.
+analyseAll :: Plan -> Pacer -> Status -> Db -> Rig -> Maybe Double -> IO ()
+analyseAll plan pacer board db rig due = do
+  exec db "create temporary table if not exists heard (audio_id text primary key, state text, error text, bpm real, key text, scale text, camelot text, wheel smallint, minor boolean, key_strength real, loudness real, danceability real, dynamics real, timbre real[])"
+  let finish total why = when (total > 0) (say ("analysis: " <> why <> ", " <> show total <> " recordings analysed since the last walk"))
+      loop total = do
+        t <- now
+        if maybe False (t >=) due
+          then finish total "the next walk is due"
+          else do
+            percent <- allowed pacer
+            -- A recording takes long enough that a batch is two for
+            -- each worker: a restart loses at most that.
+            let workers = crew percent (pCores plan) (pReaders plan)
+            batch <- maybe (pure []) (\from -> rows db ("select distinct on (t.audio_id) t.audio_id, t.path, f.size " <> from <> " order by t.audio_id, t.path limit " <> int (workers * 2))) (sUnheard board)
+            let todo = [ (a, p, maybe 0 (fromMaybe 0 . fmap fst . B.readInteger) size) | [ Just a, Just p, size ] <- batch ]
+            if null todo
+              then finish total "caught up"
+              else do
+                queue <- newMVar todo
+                done <- newMVar []
+                forConcurrently_ [ 1 .. workers ] (\n -> hearer rig pacer ("worker" <> show n) queue done)
+                outcomes <- readMVar done
+                let heard = [ (a, r) | Heard a r <- outcomes ]
+                storeSound db heard
+                recount board db
+                let n = total + length heard
+                when (n `div` 100 /= total `div` 100) (say ("analysis: " <> show n <> " recordings analysed since the last walk"))
+                -- With every file of a batch away there is nothing to
+                -- mark, and asking again would get the same batch.
+                if null heard
+                  then say "analysis: the files waiting are not there to read, so it rests until after the next walk"
+                  else loop n
+  loop (0 :: Int)
+
+hearer :: Rig -> Pacer -> String -> MVar [(ByteString, ByteString, Integer)] -> MVar [Heard] -> IO ()
+hearer rig pacer name queue done = do
+  next <- modifyMVar queue $ \case
+    [] -> pure ([], Nothing)
+    (x : rest) -> pure (rest, Just x)
+  forM_ next $ \(audio, path, size) -> do
+    void (allowed pacer)
+    there <- doesFileExist (untext path)
+    if not there
+      then modifyMVar_ done (pure . (Absent :))
+      else do
+        began <- now
+        result <- analyse rig name (untext path)
+        took <- subtract began <$> now
+        modifyMVar_ done (pure . (Heard audio result :))
+        restFrom pacer took size
+    hearer rig pacer name queue done
+
+storeSound :: Db -> [(ByteString, Either String Traits)] -> IO ()
+storeSound db heard = unless (null heard) $ do
+  let real = fmap (\d -> B.pack (showFFloat (Just 4) d ""))
+      row (audio, Left why) = [ Just audio, Just "failed", Just (text why) ] <> replicate 11 Nothing
+      row (audio, Right t) =
+        [ Just audio
+        , Just "analysed"
+        , Nothing
+        , real (bpm t)
+        , key t
+        , scale t
+        , camelot <$> wheel t
+        , int . place <$> wheel t
+        , (\w -> if minor w then "t" else "f") <$> wheel t
+        , real (keyStrength t)
+        , real (loudness t)
+        , real (danceability t)
+        , real (dynamics t)
+        , if null (timbre t) then Nothing else Just (arrayLiteral (timbre t))
+        ]
+  exec db "begin"
+  exec db "truncate heard"
+  copyIn db "heard (audio_id, state, error, bpm, key, scale, camelot, wheel, minor, key_strength, loudness, danceability, dynamics, timbre)" (map row heard)
+  exec db
+    "insert into sound (audio_id, state, error, bpm, key, scale, camelot, wheel, minor, key_strength, loudness, danceability, dynamics, timbre, analysed_at)\
+    \ select audio_id, state, error, bpm, key, scale, camelot, wheel, minor, key_strength, loudness, danceability, dynamics, timbre, now() from heard\
+    \ on conflict (audio_id) do update set state = excluded.state, error = excluded.error, bpm = excluded.bpm, key = excluded.key, scale = excluded.scale,\
+    \ camelot = excluded.camelot, wheel = excluded.wheel, minor = excluded.minor, key_strength = excluded.key_strength, loudness = excluded.loudness,\
+    \ danceability = excluded.danceability, dynamics = excluded.dynamics, timbre = excluded.timbre, analysed_at = excluded.analysed_at"
+  exec db "commit"
+
+-- | Analyse one file and say what was found. For trying the extractor
+-- on a machine before the service is given it: nothing is written but
+-- the scratch files, which are removed.
+hear :: Settings -> FilePath -> IO ()
+hear s file = case extractorPath s of
+  Nothing -> hPutStrLn stderr "sound needs --extractor" >> exitFailure
+  Just extractor -> do
+    let rig = Rig (ffmpegPath s) extractor (scratch s)
+    problem <- prepare rig
+    forM_ problem (\why -> hPutStrLn stderr why >> exitFailure)
+    result <- analyse rig "one" file
+    case result of
+      Left why -> hPutStrLn stderr ("not analysed: " <> why) >> exitFailure
+      Right traits -> mapM_ say (Sound.describe traits)
+
+-- ---------------------------------------------------------------------
 -- Fetch
 
 -- | How many times a wanted track is handed to the fetch command
@@ -450,6 +617,10 @@ status s = do
   forM_ ids $ \case
     [ Just a, Just b, Just c ] -> say ("tracks " <> untext a <> ", distinct audio ids " <> untext b <> ", with a MusicBrainz recording id " <> untext c)
     _ -> pure ()
+  heard <- rows db "select state, count(*) from sound group by state order by state"
+  forM_ heard $ \r -> say ("sound " <> unwords [ untext v | Just v <- r ])
+  recent <- rows db "select error from sound where state = 'failed' order by analysed_at desc limit 5"
+  forM_ recent $ \r -> say ("sound failed lately: " <> unwords [ untext v | Just v <- r ])
   wants <- rows db "select state, count(*) from wanted group by state order by state"
   forM_ wants $ \r -> say ("wanted " <> unwords [ untext v | Just v <- r ])
   Psql.close db

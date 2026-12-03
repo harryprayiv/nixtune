@@ -19,6 +19,12 @@ data Settings = Settings
   , limits :: !Limits
   , rescanMinutes :: !Int
   , psqlPath, ffprobePath, ffmpegPath :: !FilePath
+  , extractorPath :: !(Maybe FilePath)
+  -- ^ Essentia's music extractor; with none, nothing is analysed
+  , scratch :: !FilePath
+  -- ^ where a recording is decoded to while it is analysed
+  , analyseMaxMinutes :: !Int
+  -- ^ a recording longer than this is not analysed
   , fetchCommand :: !(Maybe FilePath)
   , intake :: !(Maybe FilePath)
   , statusFile :: !(Maybe FilePath)
@@ -39,6 +45,7 @@ data Command
   | Status !Settings
   | Want !Settings !Wish
   | Api !Settings
+  | Sound !Settings !FilePath
   deriving stock (Eq, Show)
 
 defaults :: Settings
@@ -51,6 +58,9 @@ defaults =
     , psqlPath = "psql"
     , ffprobePath = "ffprobe"
     , ffmpegPath = "ffmpeg"
+    , extractorPath = Nothing
+    , scratch = "/tmp/nixtune-catalog-scratch"
+    , analyseMaxMinutes = 30
     , fetchCommand = Nothing
     , intake = Nothing
     , statusFile = Nothing
@@ -65,6 +75,7 @@ usage =
     , "nixtune-catalog plan --root DIR [--root DIR ...]            say what this machine is and how it would be used"
     , "nixtune-catalog status [--database URI]                     count the files at each stage"
     , "nixtune-catalog api [--listen HOST:PORT] [--database URI]   answer a player's page over HTTP, reading only"
+    , "nixtune-catalog sound FILE --extractor PATH [--ffmpeg PATH]  analyse one file and say what was found; writes nothing"
     , "nixtune-catalog want --title T [--artist A] [--album B] [--isrc I] [--recording MBID] [--source S] [--ref R] [--note N]"
     , ""
     , "options:"
@@ -76,6 +87,9 @@ usage =
     , "  --hours HH:MM-HH:MM   only work between these times; may cross midnight"
     , "  --max-read-mbps N     megabytes a second read from the library, on average"
     , "  --rescan-minutes N    how long after one pass the next walk starts (30)"
+    , "  --extractor PATH      Essentia's streaming_extractor_music; with it, every recording is analysed for tempo and key"
+    , "  --scratch DIR         where a recording is decoded to while it is analysed (/tmp/nixtune-catalog-scratch)"
+    , "  --analyse-max-minutes N  a recording longer than this is not analysed (30)"
     , "  --fetch-command PATH  a program run once for each wanted track"
     , "  --intake DIR          where that program is told to put files; list it as a --root too"
     , "  --status-file PATH    keep a file of counts there, in Prometheus's text format; name it *.prom"
@@ -94,6 +108,12 @@ parse = \case
     if null (roots s) then Left "plan needs at least one --root" else Right (Plan (roots s))
   ("status" : rest) -> Status <$> settings defaults rest
   ("api" : rest) -> Api <$> settings defaults rest
+  ("sound" : file : rest) | take 2 file /= "--" -> do
+    s <- settings defaults rest
+    case extractorPath s of
+      Nothing -> Left "sound needs --extractor, the path of streaming_extractor_music"
+      Just _ -> Right (Sound s file)
+  ("sound" : _) -> Left "sound takes a file first: nixtune-catalog sound FILE --extractor PATH"
   ("want" : rest) -> do
     (s, w) <- wish defaults (Wish Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing) rest
     case (wTitle w, wRecording w, wIsrc w) of
@@ -130,6 +150,9 @@ one s flag v =
           Nothing -> Left "--hours takes HH:MM-HH:MM"
         "--max-read-mbps" -> (\n -> s { limits = l { maxRead = Just (fromIntegral n * 1e6) } }) <$> number flag v 1 100000
         "--rescan-minutes" -> (\n -> s { rescanMinutes = n }) <$> number flag v 1 100000
+        "--extractor" -> Right s { extractorPath = Just v }
+        "--scratch" -> if take 1 v == "/" then Right s { scratch = v } else Left "--scratch takes an absolute path"
+        "--analyse-max-minutes" -> (\n -> s { analyseMaxMinutes = n }) <$> number flag v 1 1440
         "--fetch-command" -> Right s { fetchCommand = Just v }
         "--intake" -> Right s { intake = Just v }
         "--status-file" -> if take 1 v == "/" then Right s { statusFile = Just v } else Left "--status-file takes an absolute path"

@@ -6,10 +6,12 @@ description:
   One process on whichever machine is given the job. It walks the music
   library, which it only ever reads, and keeps a PostgreSQL database of
   every audio file: where it is, every tag it carries, its format, and
-  an id made from its sound alone, which a retag does not change. It
-  works at a share of the machine set in the configuration, at a higher
-  share when the machine is otherwise quiet, and only in the hours it
-  is allowed. Specified in .inference/nixtune-catalog.allium.
+  an id made from its sound alone, which a retag does not change. Given
+  Essentia's music extractor it also analyses every recording for its
+  tempo, key and timbre. It works at a share of the machine set in the
+  configuration, at a higher share when the machine is otherwise quiet,
+  and only in the hours it is allowed. Specified in
+  .inference/nixtune-catalog.allium.
 license:            AGPL-3.0-or-later
 author:             Harry Pray IV
 maintainer:         harry@harryprayiv.com
@@ -28,8 +30,10 @@ library
   hs-source-dirs:   src
   default-language: GHC2021
   exposed-modules:
+    Nixtune.Catalog.Analyse
     Nixtune.Catalog.Api
     Nixtune.Catalog.Catalog
+    Nixtune.Catalog.Json
     Nixtune.Catalog.Machine
     Nixtune.Catalog.Pace
     Nixtune.Catalog.Probe
@@ -37,6 +41,7 @@ library
     Nixtune.Catalog.Report
     Nixtune.Catalog.Schema
     Nixtune.Catalog.Settings
+    Nixtune.Catalog.Sound
     Nixtune.Catalog.Walk
   build-depends:
     , async       >=2.2  && <2.3
@@ -67,12 +72,15 @@ test-suite catalog-tests
   default-language: GHC2021
   main-is:          CatalogTests.hs
   other-modules:
+    AnalyseSpec
     ApiSpec
+    JsonSpec
     MachineSpec
     PaceSpec
     ProbeSpec
     PsqlSpec
     ReportSpec
+    SoundSpec
     WalkSpec
   ghc-options:      -threaded
   build-depends:

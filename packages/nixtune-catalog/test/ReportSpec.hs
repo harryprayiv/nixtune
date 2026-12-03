@@ -10,6 +10,7 @@ report :: Report
 report =
   Report
     { files = [ ("probed", 70123), ("found", 412), ("gone", 3) ]
+    , sound = [ ("analysed", 1200), ("waiting", 68000) ]
     , wanted = [ ("arrived", 2) ]
     , pace = 5
     , lastPass = Just 1796140800
@@ -22,6 +23,7 @@ spec = describe "the status file" $ do
       value name = [ B.drop (B.length name + 1) l | l <- ls, (name <> " ") `B.isPrefixOf` l ]
   it "has every stage and every state, with 0 for one that has no rows" $ do
     map (\s -> value ("nixtune_catalog_files{stage=\"" <> s <> "\"}")) stages `shouldBe` [ [ "412" ], [ "70123" ], [ "0" ], [ "3" ] ]
+    map (\s -> value ("nixtune_catalog_sound{state=\"" <> s <> "\"}")) sounds `shouldBe` [ [ "68000" ], [ "1200" ], [ "0" ] ]
     map (\s -> value ("nixtune_catalog_wanted{state=\"" <> s <> "\"}")) wants `shouldBe` [ [ "0" ], [ "0" ], [ "2" ], [ "0" ] ]
   it "says the pace, the last whole pass and when it was written" $ do
     value "nixtune_catalog_pace_percent" `shouldBe` [ "5" ]

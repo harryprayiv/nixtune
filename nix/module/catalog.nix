@@ -44,6 +44,35 @@
 # most two workers however many processors there are.
 #
 # ============================================================================
+# THE ANALYSIS
+# ============================================================================
+#
+# With analysis.enable, every recording is also analysed for its tempo,
+# its key and a description of its timbre, which is what lets a player's
+# page find tracks that mix with one another (the api's bpm_from, bpm_to,
+# key and like, in packages/nixtune-catalog/src/Nixtune/Catalog/Api.hs).
+#
+# The analysis is Essentia's music extractor, nixpkgs' essentia-extractor.
+# That package is not built from source: it is the program the
+# AcousticBrainz project published in 2015, fetched as it was built then,
+# for x86 only. So analysis.enable is refused on any other kind of
+# machine, and the catalog never hands that program a music file. ffmpeg
+# decodes each file to plain 16 bit sound in analysis.scratch, and the
+# extractor reads that.
+#
+# analysis.scratch is in the service's runtime directory, which is
+# memory, so decoding wears no disk. A recording is about ten megabytes a
+# minute there for as long as it is being analysed, and one longer than
+# analysis.maxMinutes is not analysed at all.
+#
+# One recording takes a good part of a minute of one processor. A large
+# library is weeks of work at a small cpu.percent. The catalog does it
+# between passes: after a walk and probe it analyses until the next walk
+# is due, so new files are still found and read on time. Each sound is
+# analysed once, however many files hold it, and the work is kept as it
+# goes, so stopping the service loses at most the few recordings in hand.
+#
+# ============================================================================
 # THE STATUS FILE
 # ============================================================================
 #
@@ -56,6 +85,9 @@
 #   nixtune_catalog_files{stage="probed"}    read and in the catalog
 #   nixtune_catalog_files{stage="failed"}    could not be read
 #   nixtune_catalog_files{stage="gone"}      no longer in the library
+#   nixtune_catalog_sound{state="waiting"}   recordings still to analyse
+#   nixtune_catalog_sound{state="analysed"}  recordings analysed
+#   nixtune_catalog_sound{state="failed"}    recordings that could not be
 #   nixtune_catalog_wanted{state="..."}      wanted, asked, arrived, failed
 #   nixtune_catalog_pace_percent             its share now; 0 while resting
 #   nixtune_catalog_last_pass_timestamp_seconds   when a whole pass last ended
@@ -121,6 +153,11 @@ let
   catalog = pkgs.callPackage ../../packages/nixtune-catalog { };
   localUrl = "postgresql:///nixtune-catalog?host=/run/postgresql";
 
+  # Whether the extractor is built for this kind of machine. Where it is
+  # not, the assertion below says so, and the package is never asked for,
+  # so that is the message a person sees.
+  canAnalyse = lib.meta.availableOn pkgs.stdenv.hostPlatform cfg.analysis.package;
+
   args = [
     "run"
     "--database"
@@ -157,6 +194,14 @@ let
   ++ lib.optionals cfg.status.enable [
     "--status-file"
     cfg.status.file
+  ]
+  ++ lib.optionals (cfg.analysis.enable && canAnalyse) [
+    "--extractor"
+    (lib.getExe cfg.analysis.package)
+    "--scratch"
+    cfg.analysis.scratch
+    "--analyse-max-minutes"
+    (toString cfg.analysis.maxMinutes)
   ]
   ++ lib.optionals (cfg.fetch.command != null) [
     "--fetch-command"
@@ -312,6 +357,44 @@ in
       };
     };
 
+    analysis = {
+      enable = lib.mkEnableOption ''
+        analysing every recording for its tempo, key and timbre with
+        Essentia's music extractor. x86 only. See "The analysis" at the
+        top of nix/module/catalog.nix
+      '';
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = pkgs.essentia-extractor;
+        defaultText = lib.literalExpression "pkgs.essentia-extractor";
+        description = ''
+          The extractor: a package whose main program takes a sound file
+          and the name of a JSON file to write, as
+          streaming_extractor_music does.
+        '';
+      };
+      maxMinutes = lib.mkOption {
+        type = lib.types.ints.between 1 1440;
+        default = 30;
+        description = ''
+          A recording longer than this many minutes is not analysed. A
+          recording is decoded into memory to be analysed, at about ten
+          megabytes a minute, and the tempo and key of an hour-long file
+          say little about any part of it.
+        '';
+      };
+      scratch = lib.mkOption {
+        type = lib.types.str;
+        default = "/run/nixtune-catalog/scratch";
+        readOnly = true;
+        description = ''
+          Where a recording is decoded to while it is analysed: a
+          directory of the catalog's own inside its runtime directory,
+          which is memory. Read it; it cannot be set.
+        '';
+      };
+    };
+
     api = {
       enable = lib.mkEnableOption ''
         nixtune-catalog-api, which answers players' pages over HTTP from
@@ -366,6 +449,10 @@ in
       {
         assertion = cfg.fetch.command == null || cfg.fetch.intake != null;
         message = "services.nixtune-catalog.fetch.command is set without fetch.intake, so the command would have nowhere to write.";
+      }
+      {
+        assertion = cfg.analysis.enable -> canAnalyse;
+        message = "services.nixtune-catalog.analysis.enable is on, and ${cfg.analysis.package.name} is not built for ${pkgs.stdenv.hostPlatform.system}. nixpkgs' essentia-extractor is x86 only. Turn analysis off on this machine, or set analysis.package to an extractor that runs on it.";
       }
       {
         assertion = cfg.database.createLocally -> cfg.database.url == localUrl;
@@ -461,6 +548,9 @@ in
         IOSchedulingClass = "idle";
         CPUWeight = 1;
         IOWeight = 1;
+        # The program reads its own processor time from its control
+        # group, which counts ffmpeg while it is still running.
+        CPUAccounting = true;
         # /run/nixtune-catalog, for the status file. Readable by anyone,
         # and kept while the service is stopped or restarting, so the
         # node exporter is never pointed at a directory that is not

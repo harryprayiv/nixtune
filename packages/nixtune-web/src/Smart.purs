@@ -42,7 +42,18 @@ import Web.Event.Event (Event, preventDefault)
 
 -- | A field of the rule, typed in. What the rule last found is no
 -- | longer what it finds.
-set :: forall o m. String -> String -> M o m Unit
+-- |
+-- | The field `like` is a file, and is not typed: it is set from a row
+-- | of the queue or of a playlist ("Similar", RowView.bulk). Setting it
+-- | opens the builder on the rule for what mixes with that file
+-- | (Rule.alike) and runs it. Setting it to nothing takes the file out
+-- | of the rule that is there.
+set :: forall o m. MonadAff m => String -> String -> M o m Unit
+set "like" file
+  | file /= "" = do
+      Playlists.setPane PaneSmart
+      H.modify_ _ { smart = Rule.alike file, smartName = "", smartHits = Nothing, smartNote = Nothing }
+      run
 set field v = H.modify_ \st -> st
   { smart = case field of
       "who" -> st.smart { who = v }
@@ -51,6 +62,10 @@ set field v = H.modify_ \st -> st
       "to" -> st.smart { to = v }
       "limit" -> st.smart { limit = v }
       "order" -> st.smart { order = v }
+      "bpmFrom" -> st.smart { bpmFrom = v }
+      "bpmTo" -> st.smart { bpmTo = v }
+      "keys" -> st.smart { keys = v }
+      "like" -> st.smart { like = v }
       _ -> st.smart
   , smartHits = Nothing
   , smartNote = Nothing
@@ -64,6 +79,10 @@ flip field = H.modify_ \st -> st
       "identified" -> st.smart { identified = not st.smart.identified }
       "once" -> st.smart { once = not st.smart.once }
       "desc" -> st.smart { desc = not st.smart.desc }
+      "byKey" -> st.smart { byKey = not st.smart.byKey }
+      "byTempo" -> st.smart { byTempo = not st.smart.byTempo }
+      "byGenre" -> st.smart { byGenre = not st.smart.byGenre }
+      "byTimbre" -> st.smart { byTimbre = not st.smart.byTimbre }
       _ -> st.smart
   , smartHits = Nothing
   , smartNote = Nothing
@@ -101,10 +120,14 @@ run = do
     Just page -> H.modify_ _
       { smartHits = Just { total: page.total, songs: page.songs }
       , smartNote =
-          if page.total == 0 then Just "Nothing matches this rule."
+          if page.total == 0 then Just (if needsSound rule then "Nothing matches this rule. Tempo, key and likeness only find recordings the catalog has analysed, and a file is like nothing until its own recording has been." else "Nothing matches this rule.")
           else if page.total > Rule.most then Just ("This matches " <> show page.total <> " tracks. A playlist takes the first " <> show Rule.most <> ".")
           else Nothing
       }
+
+-- | Whether a rule asks anything of the catalog's analysis.
+needsSound :: Rule -> Boolean
+needsSound r = trim r.like /= "" || trim r.bpmFrom /= "" || trim r.bpmTo /= "" || trim r.keys /= ""
 
 -- | Every file a rule finds, in its order.
 files :: forall o m. MonadAff m => Rule -> M o m (Maybe (Array String))

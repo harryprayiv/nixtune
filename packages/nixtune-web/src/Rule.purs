@@ -5,6 +5,7 @@
 module Rule
   ( Rule
   , blank
+  , alike
   , orders
   , body
   , most
@@ -15,15 +16,15 @@ module Rule
 
 import Prelude
 
-import Data.Argonaut.Core (stringify)
-import Data.Argonaut.Decode (decodeJson)
+import Data.Argonaut.Core (stringify, toBoolean, toObject, toString)
 import Data.Argonaut.Encode (encodeJson)
 import Data.Argonaut.Parser (jsonParser)
 import Data.Array as Array
 import Data.Either (hush)
 import Data.Int as Int
 import Data.Maybe (Maybe(..), fromMaybe)
-import Data.String (Pattern(..), Replacement(..), joinWith, replaceAll, split, trim)
+import Data.String (Pattern(..), Replacement(..), joinWith, replaceAll, split, toUpper, trim)
+import Foreign.Object as Object
 
 -- | A rule. The text fields are as typed.
 -- |
@@ -38,6 +39,20 @@ import Data.String (Pattern(..), Replacement(..), joinWith, replaceAll, split, t
 -- |   order       one of `orders`, by its key
 -- |   desc        the order turned round
 -- |   limit       the most tracks, as typed; empty is `most`
+-- |
+-- | And from the catalog's analysis of each recording, which leaves out
+-- | every recording it has not analysed:
+-- |
+-- |   bpmFrom, bpmTo   the slowest and the fastest tempo, beats a minute
+-- |   keys        places on the Camelot wheel, one or several between
+-- |               semicolons: 8A; 9A
+-- |   like        one file. With it the rule finds what is like that
+-- |               file's recording, in each way that is switched on:
+-- |   byKey       in a key that mixes with its key
+-- |   byTempo     within 6 percent of its tempo, or of half or twice it
+-- |   byGenre     of its genre
+-- |   byTimbre    with a timbre to compare with its timbre, which is
+-- |               what the order "Closest in sound" goes by
 type Rule =
   { who :: String
   , q :: String
@@ -49,6 +64,14 @@ type Rule =
   , order :: String
   , desc :: Boolean
   , limit :: String
+  , bpmFrom :: String
+  , bpmTo :: String
+  , keys :: String
+  , like :: String
+  , byKey :: Boolean
+  , byTempo :: Boolean
+  , byGenre :: Boolean
+  , byTimbre :: Boolean
   }
 
 -- | The rule the builder opens on: the strict one. Only identified
@@ -65,7 +88,22 @@ blank =
   , order: "date"
   , desc: false
   , limit: ""
+  , bpmFrom: ""
+  , bpmTo: ""
+  , keys: ""
+  , like: ""
+  , byKey: false
+  , byTempo: false
+  , byGenre: false
+  , byTimbre: false
   }
+
+-- | The rule the builder opens on for "Similar" on a row: what mixes
+-- | with that file, by key and by tempo, the closest in sound first.
+-- | Not only identified recordings: a track that mixes is wanted
+-- | whether or not it carries a recording id.
+alike :: String -> Rule
+alike file = blank { like = file, byKey = true, byTempo = true, identified = false, order = "near" }
 
 -- | The orders offered, by the catalog's name for each (Api.sortKeys).
 orders :: Array { key :: String, label :: String }
@@ -77,6 +115,9 @@ orders =
   , { key: "time", label: "Length" }
   , { key: "added", label: "Date added" }
   , { key: "path", label: "Folder" }
+  , { key: "bpm", label: "Tempo" }
+  , { key: "key", label: "Key, round the wheel" }
+  , { key: "near", label: "Closest in sound" }
   ]
 
 -- | The most tracks a rule gives: the catalog's largest reply
@@ -96,11 +137,22 @@ body r want =
   joinWith "\n"
     ( map (line "who") (names r.who)
         <> text "q" r.q
-        <> year "from" r.from
-        <> year "to" r.to
+        <> whole "from" r.from
+        <> whole "to" r.to
         <> flag "lossless" r.lossless
         <> flag "identified" r.identified
         <> flag "once" r.once
+        <> whole "bpm_from" r.bpmFrom
+        <> whole "bpm_to" r.bpmTo
+        <> map (line "key") (places r.keys)
+        <> ( if trim r.like == "" then []
+             else
+               [ line "like" r.like ]
+                 <> by "key" r.byKey
+                 <> by "tempo" r.byTempo
+                 <> by "genre" r.byGenre
+                 <> by "timbre" r.byTimbre
+           )
         <> [ "sort\t" <> r.order ]
         <> flag "desc" r.desc
         <> [ "offset\t0", "limit\t" <> show (min want (wanted r)) ]
@@ -108,14 +160,25 @@ body r want =
   where
   line name v = name <> "\t" <> escaped v
   text name v = if trim v == "" then [] else [ line name (trim v) ]
-  year name v = case Int.fromString (trim v) of
+  whole name v = case Int.fromString (trim v) of
     Just y -> [ name <> "\t" <> show y ]
     Nothing -> []
   flag name on = if on then [ name <> "\t1" ] else []
+  by name on = if on then [ "by\t" <> name ] else []
 
 -- | The artists of a rule, one a name.
 names :: String -> Array String
 names = Array.filter (_ /= "") <<< map trim <<< split (Pattern ";")
+
+-- | The places on the wheel of a rule, as typed between semicolons,
+-- | commas or spaces: 8a is 8A.
+places :: String -> Array String
+places =
+  Array.filter (_ /= "")
+    <<< map (toUpper <<< trim)
+    <<< split (Pattern ";")
+    <<< replaceAll (Pattern ",") (Replacement ";")
+    <<< replaceAll (Pattern " ") (Replacement ";")
 
 -- | A value as PostgreSQL's COPY text format has it, which is what the
 -- | catalog reads a line as.
@@ -126,20 +189,30 @@ escaped =
     <<< replaceAll (Pattern "\r") (Replacement "\\r")
     <<< replaceAll (Pattern "\\") (Replacement "\\\\")
 
+-- | A file's name without its folders.
+leaf :: String -> String
+leaf path = fromMaybe path (Array.last (split (Pattern "/") path))
+
 -- | The rule in words, for the line under a playlist made from it.
 said :: Rule -> String
 said r =
   joinWith ", "
     ( Array.filter (_ /= "")
-        [ case names r.who of
-            [] -> "every artist"
+        [ if trim r.like == "" then ""
+          else
+            "like " <> leaf r.like
+              <> case Array.filter (_ /= "") [ on r.byKey "key", on r.byTempo "tempo", on r.byGenre "genre", on r.byTimbre "timbre" ] of
+                [] -> ""
+                ways -> " in " <> joinWith " and " ways
+        , case names r.who of
+            [] -> if trim r.like == "" then "every artist" else ""
             ns -> joinWith " or " ns
         , if trim r.q == "" then "" else "matching \"" <> trim r.q <> "\""
-        , case trim r.from, trim r.to of
-            "", "" -> ""
-            a, "" -> "from " <> a
-            "", b -> "up to " <> b
-            a, b -> a <> " to " <> b
+        , span "" r.from r.to
+        , span " bpm" r.bpmFrom r.bpmTo
+        , case places r.keys of
+            [] -> ""
+            ks -> "in " <> joinWith " or " ks
         , if r.lossless then "lossless only" else ""
         , if r.identified then "identified recordings only" else ""
         , if r.once then "each recording once" else ""
@@ -147,11 +220,52 @@ said r =
         , if trim r.limit == "" then "" else "at most " <> show (wanted r)
         ]
     )
+  where
+  on flag word = if flag then word else ""
+  span unit a b = case trim a, trim b of
+    "", "" -> ""
+    x, "" -> "from " <> x <> unit
+    "", y -> "up to " <> y <> unit
+    x, y -> x <> " to " <> y <> unit
 
 -- | The rule as the text kept on the playlist it made, and back. Text
--- | this page did not write reads as no rule.
+-- | this page did not write reads as no rule. A rule kept before a
+-- | field existed reads with that field as it is in `blank`, so a
+-- | playlist made by an earlier page still has its rule.
 encode :: Rule -> String
 encode = stringify <<< encodeJson
 
 decode :: String -> Maybe Rule
-decode t = hush (jsonParser t) >>= (hush <<< decodeJson)
+decode t = do
+  fields <- hush (jsonParser t) >>= toObject
+  let
+    string name = Object.lookup name fields >>= toString
+    switch name = Object.lookup name fields >>= toBoolean
+    typed name = fromMaybe "" (string name)
+    turned name fallback = fromMaybe fallback (switch name)
+  -- Every rule this page ever kept names an order and these three
+  -- switches.
+  order <- string "order"
+  lossless <- switch "lossless"
+  identified <- switch "identified"
+  once <- switch "once"
+  pure
+    { who: typed "who"
+    , q: typed "q"
+    , from: typed "from"
+    , to: typed "to"
+    , lossless
+    , identified
+    , once
+    , order
+    , desc: turned "desc" false
+    , limit: typed "limit"
+    , bpmFrom: typed "bpmFrom"
+    , bpmTo: typed "bpmTo"
+    , keys: typed "keys"
+    , like: typed "like"
+    , byKey: turned "byKey" false
+    , byTempo: turned "byTempo" false
+    , byGenre: turned "byGenre" false
+    , byTimbre: turned "byTimbre" false
+    }

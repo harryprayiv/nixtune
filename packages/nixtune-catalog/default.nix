@@ -11,10 +11,12 @@
 #
 # The test suite runs in the build, so a package that builds has passed
 # it: the pace, the machine readings, the tag reader, the walk over a
-# directory it makes, and COPY's text format. It starts no database and
-# runs no ffmpeg; nix/module/catalog.nix hands the program the paths of
-# psql, ffprobe and ffmpeg, so the package itself depends on none of
-# them.
+# directory it makes, COPY's text format, the JSON reader, the key
+# wheel, and the analysis runner against two shell scripts standing in
+# for ffmpeg and the extractor. It starts no database and runs neither
+# ffmpeg nor the extractor; nix/module/catalog.nix hands the program
+# the paths of psql, ffprobe, ffmpeg and the extractor, so the package
+# itself depends on none of them.
 {
   lib,
   haskellPackages,
