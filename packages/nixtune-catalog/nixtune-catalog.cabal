@@ -89,5 +89,5 @@ test-suite catalog-tests
     , directory
     , hspec            >=2.10 && <2.12
     , nixtune-catalog
-    , QuickCheck       >=2.14 && <2.16
+    , QuickCheck       >=2.14 && <2.18
     , unix
