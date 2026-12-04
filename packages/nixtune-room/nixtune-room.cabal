@@ -126,7 +126,7 @@ test-suite nixtune-room-test
     , memory
     , network
     , nixtune-room
-    , QuickCheck    >=2.14 && <2.16
+    , QuickCheck    >=2.14 && <2.18
     , stm
     , text
     , unix
