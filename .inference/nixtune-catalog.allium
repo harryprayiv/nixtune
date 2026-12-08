@@ -68,6 +68,11 @@ config {
     api_max_held: Integer = 6               -- results the api's session holds at once
     api_keep: Duration = 600.seconds        -- how long a held result is used
     api_keep_sound: Duration = 90.seconds   -- the same, for a result that asks the analysis anything
+    analysis_version: Integer = 2           -- what an analysis measures (entity Sound)
+    analysis_retry: Duration = 30.days      -- before a recording that could not be analysed is tried again
+    quiet_below: Number = -60               -- LUFS, momentary; at or under it a recording is making no sound
+    profile_points: Integer = 64
+    edge: Duration = 15.seconds             -- how much of each end loud_in and loud_out are the loudness of
 }
 
 -- ---------------------------------------------------------------------
@@ -114,6 +119,98 @@ entity Wanted {
 
 -- ---------------------------------------------------------------------
 -- Identity
+
+-- Added 2026-12-08. The analysis was built on 2026-12-02 and was not in
+-- this file until now.
+entity Sound {
+    -- One for each sound (audio_id), however many files hold it.
+    audio_id: String
+    state: analysed | failed
+    error: String?
+    analysis: Integer           -- the analysis_version it was measured at
+    tried_at: Timestamp?        -- when it was last put through, worked or not
+    analysed_at: Timestamp
+
+    -- from Essentia's music extractor
+    bpm: Number?
+    key: String?
+    scale: String?
+    camelot: String?            -- its place on the wheel, 8A
+    key_strength: Number?
+    loudness: Number?           -- the extractor's own, 0 to 1
+    danceability: Number?
+    dynamics: Number?
+    timbre: List<Number>        -- thirteen, the mean MFCC
+    onset_rate: Number?         -- since analysis 2: notes and hits begun a second
+    brightness: Number?         -- since analysis 2: mean spectral centroid, Hz
+    detail: Json?               -- since analysis 2: the rest of the extractor's document
+
+    -- from ffmpeg's ebur128 filter, since analysis 2
+    lufs: Number?               -- integrated loudness of the whole recording
+    lra: Number?                -- loudness range, LU
+    peak: Number?               -- highest true peak, dBTP
+    seconds: Number?
+    lead: Number?               -- seconds all but silent at the start
+    tail: Number?               -- and at the end
+    loud_in: Number?            -- loudness of the first config.edge of sound
+    loud_out: Number?           -- and of the last
+    profile: List<Number>       -- loudness at config.profile_points points, start to finish
+}
+
+-- S1. EVERYTHING AN ANALYSIS MEASURES IS KEPT. Analysing is the
+-- expensive part, weeks for a library. A figure worked out from
+-- measurements already kept costs a statement over a table. So the
+-- extractor's whole document is kept as `detail`, less the statistics
+-- that can be done without (the least, greatest, median and the four
+-- of the frame to frame change of each thing measured, the inverse of
+-- a covariance, and the file's tags), and a score such as energy is
+-- worked out from the columns when it is wanted and is not stored.
+invariant NoScoreIsStored {
+    -- Energy, and any later score of how two recordings go together,
+    -- is a function of Sound's measurements. Changing how one is
+    -- reckoned analyses no recording again.
+}
+
+rule Analyse {
+    -- Between passes, until the next walk is due.
+    when: AnalysisTurn()
+    let waiting = Tracks where
+        file.stage = probed and duration between 1.second and config.analyse_max_minutes and
+        not (sound.state = analysed and sound.analysis >= config.analysis_version) and
+        not (sound.tried_at ?? (sound.analysed_at if sound.state = failed)) > now - config.analysis_retry
+    let never = waiting where sound = null or sound.state != analysed
+    let batch = (if never.any: never else: waiting).take(2 * workers)
+    ensures:
+        for t in batch:
+            -- One pass of ffmpeg decodes the file for the extractor and
+            -- measures its loudness (ebur128) on the way past.
+            let decoded, figures = Ffmpeg(t.file)
+            let found = Extractor(decoded)
+            if both worked:
+                Sound(t.audio_id) = all of it, state analysed, analysis config.analysis_version, tried_at now
+            else if Sound(t.audio_id).state = analysed:
+                Sound(t.audio_id).tried_at = now      -- the earlier analysis stays
+            else:
+                Sound(t.audio_id) = failed, with the reason, tried_at now
+
+    @guidance
+        -- S2. A recording analysed at an earlier version is waiting
+        -- again, and is done after every recording never analysed: one
+        -- with no tempo and no key is worth more than a second look at
+        -- one that has them. Until its turn its earlier figures are in
+        -- use, and the status counts it as "outdated".
+        -- S3. A second look that fails does not cost a recording what
+        -- its first look found.
+        -- S4. THE SILENCES ERR TOWARDS KEEPING SOUND. ffmpeg's filter
+        -- gives no figure until its 0.4 s window is full, so sound seen
+        -- in the first full window is taken to have begun at the start
+        -- (lead 0), and tail is short by up to 0.4 s.
+        -- S5. A span's loudness is the loudness of its mean power, not
+        -- the mean of its figures.
+        -- The decoded sound with the filter in the chain differs from
+        -- the sound without it by at most one part in 32768 in a
+        -- sample, from the filter's own arithmetic.
+}
 
 invariant AudioIdIgnoresTags {
     -- The id is made from the audio stream copied without decoding
@@ -534,6 +631,32 @@ invariant TheApiOnlyReads {
 --   catalog reads or analyses in that time is not in a result worked
 --   out before it, and a recording analysed in that time is shown with
 --   its tempo and key but is not moved in an order by them.
+--
+-- KnownIssue analysis_2_tried_with_a_stand_in_extractor
+--   Added 2026-12-08. Essentia's extractor could not be fetched where
+--   this was written, so what was run is: the real ffmpeg (6.1.1) on
+--   generated recordings, a stand-in extractor that writes a document
+--   of the extractor's shape, and PostgreSQL 16. With those: the old
+--   catalog analysed three recordings; the new one added the columns,
+--   counted the three as outdated and analysed them again; a failing
+--   extractor left an earlier analysis as it was and marked a recording
+--   with none as failed; neither was tried again until thirty days had
+--   passed. 102 tests pass with GHC 9.4.7 and no warnings. Not seen: the
+--   real extractor's document going through `kept` and into `detail`,
+--   so its size in the database is an estimate (about a tenth of the
+--   document; of the order of 10 kB a recording). Loudness adds about
+--   two seconds of one processor to a five minute recording, most of
+--   it the true peak.
+--   Closes when: on blade, `nixtune-catalog sound FILE` on a real
+--   record prints every line with a figure, and after a day
+--   `select pg_size_pretty(pg_total_relation_size('sound'))` is known.
+--
+-- KnownIssue energy_is_a_first_reckoning
+--   Sound.energy (1 to 10, from lufs, onset_rate, brightness,
+--   danceability and bpm) has not been set against anyone's ears, and
+--   loudness, its heaviest term, differs between an original and its
+--   remaster. It is printed by `nixtune-catalog sound FILE` and used
+--   nowhere else yet. Nothing of it is stored (NoScoreIsStored).
 --
 -- KnownIssue nix_build_unverified
 --   The package was compiled and tested with GHC 9.4.7 directly. cabal

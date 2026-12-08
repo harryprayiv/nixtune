@@ -1,10 +1,11 @@
--- | JSON, read. Only what the analysis stage needs: the extractor
--- writes its findings as one JSON document (Analyse), and this turns
--- that into a value and finds things in it by name.
+-- | JSON, read and written. Only what the analysis stage needs: the
+-- extractor writes its findings as one JSON document (Analyse), this
+-- turns that into a value and finds things in it by name, and the part
+-- of the document the catalog keeps (Sound.kept) is written back out
+-- for the database.
 --
 -- WHY HERE AND NOT A LIBRARY. The catalog depends on nothing outside
--- GHC's own libraries (Psql says why), and reading JSON is a page of
--- code. It reads; nothing here writes JSON.
+-- GHC's own libraries (Psql says why), and JSON is two pages of code.
 --
 -- It is lenient where the extractor is: a number written as nan or inf,
 -- which JSON does not have and a program printing floats may write, is
@@ -16,6 +17,7 @@ module Nixtune.Catalog.Json
   , number
   , text
   , numbers
+  , render
   ) where
 
 import Data.Bits (shiftR, (.&.), (.|.))
@@ -24,7 +26,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as B
 import Data.Char (chr, isAlpha, isDigit, isHexDigit, isSpace, toLower)
 import Data.Word (Word8)
-import Numeric (readHex)
+import Numeric (readHex, showFFloat, showHex)
 
 data Value
   = Object ![(ByteString, Value)]
@@ -166,3 +168,42 @@ numbers :: Value -> Maybe [Double]
 numbers = \case
   Array vs -> traverse number vs
   _ -> Nothing
+
+-- | A value as JSON, on one line. A number is written to six
+-- significant figures, or to the unit when it has more than six before
+-- the point, which is more than any measurement here is good for, and
+-- one that is no number at all (a NaN, an infinity) as null,
+-- because JSON has no way to write it. A string is written byte for
+-- byte as it was read, with what JSON requires escaped.
+render :: Value -> ByteString
+render = \case
+  Null -> "null"
+  Bool True -> "true"
+  Bool False -> "false"
+  Number d
+    | isNaN d || isInfinite d -> "null"
+    | d == fromInteger (round d) && abs d < 1e15 -> B.pack (show (round d :: Integer))
+    | otherwise -> B.pack (sixFigures d)
+  String t -> quoted t
+  Array vs -> "[" <> B.intercalate "," (map render vs) <> "]"
+  Object ms -> "{" <> B.intercalate "," [ quoted k <> ":" <> render v | (k, v) <- ms ] <> "}"
+  where
+    quoted t = "\"" <> B.concatMap escape t <> "\""
+    escape c = case c of
+      '"' -> "\\\""
+      '\\' -> "\\\\"
+      '\n' -> "\\n"
+      '\r' -> "\\r"
+      '\t' -> "\\t"
+      _ | c < ' ' -> B.pack ("\\u" <> replicate (4 - length (showHex (fromEnum c) "")) '0' <> showHex (fromEnum c) "")
+        | otherwise -> B.singleton c
+    -- Six significant figures, as 0.00123457 or 1.23457e-9, without the
+    -- noughts a fixed number of places would leave on the end.
+    sixFigures d =
+      let e = floor (logBase 10 (abs d)) :: Int
+       in if e >= -5 && e < 15
+            then trim (fixed (max 0 (5 - e)) d)
+            else let m = d / (10 ^^ e) in trim (fixed 5 m) <> "e" <> show e
+    fixed places d = showFFloat (Just places) d ""
+    trim t = if '.' `elem` t then stripDot (reverse (dropWhile (== '0') (reverse t))) else t
+    stripDot t = if not (null t) && last t == '.' then init t else t

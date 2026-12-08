@@ -52,6 +52,20 @@
 # page find tracks that mix with one another (the api's bpm_from, bpm_to,
 # key and like, in packages/nixtune-catalog/src/Nixtune/Catalog/Api.hs).
 #
+# It is also measured for loudness the way broadcasters do (EBU R 128):
+# the loudness of the whole recording, its range, its peak, how long it
+# is silent at each end, how loud it comes in and goes out, and its
+# loudness at sixty four points from start to finish. ffmpeg does that
+# in the pass that decodes the file, so it costs no second reading, and
+# about two seconds of one processor for a five minute recording.
+#
+# Everything the extractor measures is kept, not only what is used
+# today, so a new use of the analysis does not mean analysing the
+# library again (Sound.hs says what is left out). A recording analysed
+# before the analysis measured what it now does is analysed again, after
+# every recording that has never been analysed, and is counted as
+# "outdated" until then.
+#
 # The analysis is Essentia's music extractor, nixpkgs' essentia-extractor.
 # That package is not built from source: it is the program the
 # AcousticBrainz project published in 2015, fetched as it was built then,
@@ -87,6 +101,9 @@
 #   nixtune_catalog_files{stage="gone"}      no longer in the library
 #   nixtune_catalog_sound{state="waiting"}   recordings still to analyse
 #   nixtune_catalog_sound{state="analysed"}  recordings analysed
+#   nixtune_catalog_sound{state="outdated"}  recordings analysed before the
+#                                            analysis measured what it now
+#                                            does; in use, and waiting again
 #   nixtune_catalog_sound{state="failed"}    recordings that could not be
 #   nixtune_catalog_wanted{state="..."}      wanted, asked, arrived, failed
 #   nixtune_catalog_pace_percent             its share now; 0 while resting

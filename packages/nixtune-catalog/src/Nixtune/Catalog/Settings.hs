@@ -87,7 +87,7 @@ usage =
     , "  --hours HH:MM-HH:MM   only work between these times; may cross midnight"
     , "  --max-read-mbps N     megabytes a second read from the library, on average"
     , "  --rescan-minutes N    how long after one pass the next walk starts (30)"
-    , "  --extractor PATH      Essentia's streaming_extractor_music; with it, every recording is analysed for tempo and key"
+    , "  --extractor PATH      Essentia's streaming_extractor_music; with it, every recording is analysed for tempo, key, loudness and the rest"
     , "  --scratch DIR         where a recording is decoded to while it is analysed (/tmp/nixtune-catalog-scratch)"
     , "  --analyse-max-minutes N  a recording longer than this is not analysed (30)"
     , "  --fetch-command PATH  a program run once for each wanted track"

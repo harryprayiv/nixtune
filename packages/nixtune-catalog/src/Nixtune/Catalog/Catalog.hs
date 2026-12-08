@@ -74,7 +74,8 @@ import Nixtune.Catalog.Report (Report (..))
 import Nixtune.Catalog.Report qualified as Report
 import Nixtune.Catalog.Schema (schema)
 import Nixtune.Catalog.Settings (Settings (..), Wish (..))
-import Nixtune.Catalog.Sound (Traits (..), Wheel (..), arrayLiteral, camelot)
+import Nixtune.Catalog.Json qualified as Json
+import Nixtune.Catalog.Sound (Loudness (..), Traits (..), Wheel (..), analysisVersion, arrayLiteral, camelot)
 import Nixtune.Catalog.Sound qualified as Sound
 import Nixtune.Catalog.Walk (Found (..), nameCrc, relativeTo, walk)
 import Numeric (showFFloat)
@@ -285,7 +286,9 @@ recount :: Status -> Db -> IO ()
 recount st db = forM_ (sPath st) $ \_ -> do
   byStage <- rows db "select stage, count(*) from files group by stage"
   byState <- rows db "select state, count(*) from wanted group by state"
-  bySound <- rows db "select state, count(*) from sound group by state"
+  -- An analysis of an earlier version is counted apart, as "outdated":
+  -- it is in use, and it is waiting to be done again.
+  bySound <- rows db ("select case when state = 'analysed' and analysis < " <> int analysisVersion <> " then 'outdated' else state end, count(*) from sound group by 1")
   waiting <- maybe (pure []) (\from -> rows db ("select count(distinct t.audio_id) " <> from)) (sUnheard st)
   let pairs rs = [ (k, fromInteger n) | [ Just k, Just v ] <- rs, Just (n, _) <- [ B.readInteger v ] ]
       still = [ ("waiting", fromInteger n) | [ Just v ] <- waiting, Just (n, _) <- [ B.readInteger v ] ]
@@ -450,20 +453,31 @@ analysisRig s = case extractorPath s of
 
 -- | The recordings waiting to be analysed, as the FROM and WHERE of a
 -- statement: files that have been read, of a length worth analysing,
--- whose sound has no analysis and no failure in the last thirty days.
+-- whose sound has no analysis of this version (Sound.analysisVersion)
+-- and has not been tried in the last thirty days. So a recording
+-- analysed before the analysis measured what it now measures is
+-- waiting again.
 unheard :: Settings -> ByteString
 unheard s =
   "from tracks t join files f on f.path = t.path\
   \ where f.stage = 'probed' and t.duration_ms between 1000 and "
     <> int (analyseMaxMinutes s * 60000)
-    <> " and not exists (select 1 from sound h where h.audio_id = t.audio_id and (h.state = 'analysed' or h.analysed_at > now() - interval '30 days'))"
+    <> " and not exists (select 1 from sound h where h.audio_id = t.audio_id and ((h.state = 'analysed' and h.analysis >= "
+    <> int analysisVersion
+    <> ") or coalesce(h.tried_at, case when h.state = 'failed' then h.analysed_at end) > now() - interval '30 days'))"
 
-data Heard = Heard !ByteString !(Either String Traits) | Absent
+-- | Of those, the ones that have never been analysed at all, as a
+-- further condition. They go first: a recording with no tempo and no
+-- key is worth more than a second look at one that has them.
+neverHeard :: ByteString
+neverHeard = " and not exists (select 1 from sound h where h.audio_id = t.audio_id and h.state = 'analysed')"
+
+data Heard = Heard !ByteString !(Either String (Traits, Loudness)) | Absent
 
 -- | Analyse recordings until none is waiting, or until `due`.
 analyseAll :: Plan -> Pacer -> Status -> Db -> Rig -> Maybe Double -> IO ()
 analyseAll plan pacer board db rig due = do
-  exec db "create temporary table if not exists heard (audio_id text primary key, state text, error text, bpm real, key text, scale text, camelot text, wheel smallint, minor boolean, key_strength real, loudness real, danceability real, dynamics real, timbre real[])"
+  exec db "create temporary table if not exists heard (audio_id text primary key, state text, error text, bpm real, key text, scale text, camelot text, wheel smallint, minor boolean, key_strength real, loudness real, danceability real, dynamics real, timbre real[], lufs real, lra real, peak real, seconds real, lead real, tail real, loud_in real, loud_out real, profile real[], onset_rate real, brightness real, detail jsonb)"
   let finish total why = when (total > 0) (say ("analysis: " <> why <> ", " <> show total <> " recordings analysed since the last walk"))
       loop total = do
         t <- now
@@ -474,7 +488,11 @@ analyseAll plan pacer board db rig due = do
             -- A recording takes long enough that a batch is two for
             -- each worker: a restart loses at most that.
             let workers = crew percent (pCores plan) (pReaders plan)
-            batch <- maybe (pure []) (\from -> rows db ("select distinct on (t.audio_id) t.audio_id, t.path, f.size " <> from <> " order by t.audio_id, t.path limit " <> int (workers * 2))) (sUnheard board)
+            -- Recordings never analysed first, and only when there are
+            -- none of those the ones whose analysis is an older one.
+            let asking more from = rows db ("select distinct on (t.audio_id) t.audio_id, t.path, f.size " <> from <> more <> " order by t.audio_id, t.path limit " <> int (workers * 2))
+            fresh <- maybe (pure []) (asking neverHeard) (sUnheard board)
+            batch <- if null fresh then maybe (pure []) (asking "") (sUnheard board) else pure fresh
             let todo = [ (a, p, maybe 0 (fromMaybe 0 . fmap fst . B.readInteger) size) | [ Just a, Just p, size ] <- batch ]
             if null todo
               then finish total "caught up"
@@ -513,11 +531,19 @@ hearer rig pacer name queue done = do
         restFrom pacer took size
     hearer rig pacer name queue done
 
-storeSound :: Db -> [(ByteString, Either String Traits)] -> IO ()
+-- | Keep what a batch found.
+--
+-- A recording that was analysed has every figure replaced. One that
+-- could not be is marked failed, with the reason, unless it has an
+-- analysis from before: then that analysis stays as it is, only the
+-- time it was tried is kept, and `unheard` leaves it alone for thirty
+-- days. A failed second look does not cost a recording the tempo and
+-- key its first look found.
+storeSound :: Db -> [(ByteString, Either String (Traits, Loudness))] -> IO ()
 storeSound db heard = unless (null heard) $ do
   let real = fmap (\d -> B.pack (showFFloat (Just 4) d ""))
-      row (audio, Left why) = [ Just audio, Just "failed", Just (text why) ] <> replicate 11 Nothing
-      row (audio, Right t) =
+      row (audio, Left why) = [ Just audio, Just "failed", Just (text why) ] <> replicate 23 Nothing
+      row (audio, Right (t, l)) =
         [ Just audio
         , Just "analysed"
         , Nothing
@@ -532,16 +558,36 @@ storeSound db heard = unless (null heard) $ do
         , real (danceability t)
         , real (dynamics t)
         , if null (timbre t) then Nothing else Just (arrayLiteral (timbre t))
+        , real (Just (lufs l))
+        , real (Just (lra l))
+        , real (peak l)
+        , real (Just (seconds l))
+        , real (Just (lead l))
+        , real (Just (tail' l))
+        , real (loudIn l)
+        , real (loudOut l)
+        , if null (profile l) then Nothing else Just (arrayLiteral (profile l))
+        , real (onsetRate t)
+        , real (brightness t)
+        , Just (Json.render (detail t))
         ]
+      measured = "bpm, key, scale, camelot, wheel, minor, key_strength, loudness, danceability, dynamics, timbre, lufs, lra, peak, seconds, lead, tail, loud_in, loud_out, profile, onset_rate, brightness, detail"
+      replaced = B.intercalate ", " [ c <> " = excluded." <> c | c <- B.splitWith (== ',') (B.filter (/= ' ') measured) ]
   exec db "begin"
   exec db "truncate heard"
-  copyIn db "heard (audio_id, state, error, bpm, key, scale, camelot, wheel, minor, key_strength, loudness, danceability, dynamics, timbre)" (map row heard)
+  copyIn db ("heard (audio_id, state, error, " <> measured <> ")") (map row heard)
   exec db
-    "insert into sound (audio_id, state, error, bpm, key, scale, camelot, wheel, minor, key_strength, loudness, danceability, dynamics, timbre, analysed_at)\
-    \ select audio_id, state, error, bpm, key, scale, camelot, wheel, minor, key_strength, loudness, danceability, dynamics, timbre, now() from heard\
-    \ on conflict (audio_id) do update set state = excluded.state, error = excluded.error, bpm = excluded.bpm, key = excluded.key, scale = excluded.scale,\
-    \ camelot = excluded.camelot, wheel = excluded.wheel, minor = excluded.minor, key_strength = excluded.key_strength, loudness = excluded.loudness,\
-    \ danceability = excluded.danceability, dynamics = excluded.dynamics, timbre = excluded.timbre, analysed_at = excluded.analysed_at"
+    ( "insert into sound (audio_id, state, error, " <> measured <> ", analysis, analysed_at, tried_at)\
+      \ select audio_id, state, error, " <> measured <> ", " <> int analysisVersion <> ", now(), now() from heard where state = 'analysed'\
+      \ on conflict (audio_id) do update set state = excluded.state, error = excluded.error, " <> replaced <> ",\
+      \ analysis = excluded.analysis, analysed_at = excluded.analysed_at, tried_at = excluded.tried_at"
+    )
+  exec db
+    "insert into sound (audio_id, state, error, analysed_at, tried_at)\
+    \ select audio_id, state, error, now(), now() from heard where state = 'failed'\
+    \ on conflict (audio_id) do update set tried_at = excluded.tried_at,\
+    \ error = case when sound.state = 'analysed' then sound.error else excluded.error end,\
+    \ analysed_at = case when sound.state = 'analysed' then sound.analysed_at else excluded.analysed_at end"
   exec db "commit"
 
 -- | Analyse one file and say what was found. For trying the extractor
@@ -557,7 +603,7 @@ hear s file = case extractorPath s of
     result <- analyse rig "one" file
     case result of
       Left why -> hPutStrLn stderr ("not analysed: " <> why) >> exitFailure
-      Right traits -> mapM_ say (Sound.describe traits)
+      Right (traits, loudness) -> mapM_ say (Sound.describe traits loudness)
 
 -- ---------------------------------------------------------------------
 -- Fetch
@@ -617,7 +663,7 @@ status s = do
   forM_ ids $ \case
     [ Just a, Just b, Just c ] -> say ("tracks " <> untext a <> ", distinct audio ids " <> untext b <> ", with a MusicBrainz recording id " <> untext c)
     _ -> pure ()
-  heard <- rows db "select state, count(*) from sound group by state order by state"
+  heard <- rows db ("select case when state = 'analysed' and analysis < " <> int analysisVersion <> " then 'outdated' else state end, count(*) from sound group by 1 order by 1")
   forM_ heard $ \r -> say ("sound " <> unwords [ untext v | Just v <- r ])
   recent <- rows db "select error from sound where state = 'failed' order by analysed_at desc limit 5"
   forM_ recent $ \r -> say ("sound failed lately: " <> unwords [ untext v | Just v <- r ])

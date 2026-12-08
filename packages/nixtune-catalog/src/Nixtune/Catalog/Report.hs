@@ -60,7 +60,7 @@ stages = [ "found", "probed", "failed", "gone" ]
 -- | Every state of analysis a recording can be in: waiting to be
 -- analysed, analysed, and failed (the reason is in the database).
 sounds :: [ByteString]
-sounds = [ "waiting", "analysed", "failed" ]
+sounds = [ "waiting", "analysed", "outdated", "failed" ]
 
 -- | Every state a wanted track can be in.
 wants :: [ByteString]
@@ -76,7 +76,7 @@ render r =
     , "# TYPE nixtune_catalog_files gauge"
     ]
       <> [ "nixtune_catalog_files{stage=\"" <> s <> "\"} " <> count s (files r) | s <- stages ]
-      <> [ "# HELP nixtune_catalog_sound Recordings, by how far their analysis for tempo and key has got."
+      <> [ "# HELP nixtune_catalog_sound Recordings, by how far their analysis has got. outdated: analysed before the analysis measured what it now does, in use, and waiting to be analysed again."
          , "# TYPE nixtune_catalog_sound gauge"
          ]
       <> [ "nixtune_catalog_sound{state=\"" <> s <> "\"} " <> count s (sound r) | s <- sounds ]

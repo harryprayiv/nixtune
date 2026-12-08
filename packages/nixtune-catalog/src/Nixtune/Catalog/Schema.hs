@@ -77,6 +77,27 @@ schema =
     \ key_strength real, loudness real, danceability real, dynamics real,\
     \ timbre real[],\
     \ analysed_at timestamptz not null default now())"
+  -- What version 2 of the analysis added (Sound.analysisVersion). A
+  -- row from before it has analysis 1 and none of the rest, and is
+  -- analysed again in its turn. `tried_at` is when a recording was last
+  -- put through the analysis, whether or not that worked: a recording
+  -- with an earlier analysis whose new one fails keeps the earlier one
+  -- and is not tried again for thirty days.
+  , "alter table sound add column if not exists analysis smallint not null default 1"
+  , "alter table sound add column if not exists tried_at timestamptz"
+  , "alter table sound add column if not exists lufs real"
+  , "alter table sound add column if not exists lra real"
+  , "alter table sound add column if not exists peak real"
+  , "alter table sound add column if not exists seconds real"
+  , "alter table sound add column if not exists lead real"
+  , "alter table sound add column if not exists tail real"
+  , "alter table sound add column if not exists loud_in real"
+  , "alter table sound add column if not exists loud_out real"
+  , "alter table sound add column if not exists profile real[]"
+  , "alter table sound add column if not exists onset_rate real"
+  , "alter table sound add column if not exists brightness real"
+  , "alter table sound add column if not exists detail jsonb"
+  , "create index if not exists sound_lufs on sound (lufs)"
   , "create index if not exists sound_bpm on sound (bpm)"
   , "create index if not exists sound_wheel on sound (wheel, minor)"
   , "create table if not exists wanted (\
