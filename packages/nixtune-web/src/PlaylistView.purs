@@ -229,10 +229,7 @@ editView st name =
           ]
           [ icon "grip" ]
       , RowView.tick st i
-      , RowView.body i
-          [ HH.div [ cls "title" ] [ HH.text (Mpd.songTitle s) ]
-          , HH.div [ cls "line" ] [ HH.text (Mpd.songLine s) ]
-          ]
+      , RowView.body i (RowView.words s "")
       , gradeBadge s
       , HH.span [ cls "time" ] [ HH.text (if s.duration > 0.0 then Mpd.clock s.duration else "") ]
       , HH.button [ cls "ghost icon-btn", HP.title "Remove from this playlist", HE.onClick \_ -> PlRemove i ] [ iconSized "sm" "x" ]

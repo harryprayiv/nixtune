@@ -39,6 +39,13 @@
 --                       q         text that must be in the title,
 --                                 artist, album artist, album, genre or
 --                                 date, whatever the case
+--                       file      a path the file's own must equal, as
+--                                 a player's MPD names it; several are
+--                                 alternatives. This is how a page asks
+--                                 about the tracks of its queue, and
+--                                 about the one that is playing
+--                       every     1 for one row for each file, with no
+--                                 choosing between copies of one sound
 --                       who       a name that must be the file's
 --                                 artist or its album artist, whatever
 --                                 the case; several are alternatives
@@ -118,10 +125,37 @@
 -- more than `maxPaths` lines, is 413: a page never asks for more than
 -- album mode orders at once.
 --
--- IT DOES NOT WRITE. Every statement it sends is a constant in this
--- file, and the paths a request names travel through COPY into a
--- temporary table, like every row the catalog writes, so nothing a
--- client sends is ever part of a statement. The session is also made
+-- A RESULT IS WORKED OUT ONCE AND READ A WINDOW AT A TIME. Working a
+-- query out means reading every file the filter passes, choosing the
+-- best copy of each sound and ordering what is left: on a library of
+-- 150,000 files that is about two seconds for an unfiltered list,
+-- whichever 200 rows of it were asked for. A page that scrolls asks for
+-- window after window of the same result, and paid those two seconds
+-- for each, one request at a time. So the first request of a query
+-- writes the whole ordered result, as row numbers and paths, into a
+-- temporary table of the session (`result`), and that request and
+-- every later one for the same filter and order read their window out
+-- of it by row number, which takes milliseconds (`windowStatement`).
+--
+-- A held result is used for `keepFor` seconds and while the catalog's
+-- walk counter stands where it stood, so a walk that changed the
+-- library is seen at the next request. Until then the rows keep their
+-- numbers: two windows of one result can neither repeat a row nor miss
+-- one because a file was read between them, which they could when each
+-- window was worked out afresh. What is shown of a row (tags, tempo,
+-- key) is read at the time of the window and is current. `maxHeld`
+-- results are held; the one unused longest makes room for a new one.
+-- A request that names files (`file`) is about a queue, which changes
+-- with every track added, so its result is worked out into a table of
+-- its own (`scratch`), read once and not held: holding it would push a
+-- library's result out for a question nobody asks twice.
+--
+-- IT DOES NOT WRITE THE CATALOG. Every statement it sends is a constant
+-- in this file, and the paths a request names travel through COPY into
+-- a temporary table, like every row the catalog writes, so nothing a
+-- client sends is ever part of a statement. What it writes is its own
+-- session's temporary tables: the names a request sent, and the
+-- results it is holding. The session is also made
 -- read-only by default once that table exists, and the server then
 -- refuses an UPDATE, a DROP or a CREATE sent on it (tried). That
 -- setting is a default and not a wall: a session can still open a
@@ -153,15 +187,23 @@ module Nixtune.Catalog.Api
   , queryFields
   , soundFields
   , likenesses
+  , queryKey
+  , keepFor
+  , maxHeld
+  , resultStatement
+  , windowStatement
   ) where
 
 import Control.Concurrent (forkFinally)
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
 import Control.Exception (SomeException, bracket, onException, try)
-import Control.Monad (forever, void)
+import Control.Monad (forM_, forever, unless, void)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as B
 import Data.Char (isSpace, toLower, toUpper)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.List (partition)
+import GHC.Clock (getMonotonicTime)
 import Network.Socket
   ( AddrInfo (..)
   , AddrInfoFlag (..)
@@ -293,7 +335,7 @@ answer s = withSocketsDo $ do
       void (forkFinally (void (timeout (patience * 1000000) (one s held conn))) (const (gracefulClose conn 2000)))
 
 -- | One connection: read a request, answer it.
-one :: Settings -> MVar (Maybe Db) -> Socket -> IO ()
+one :: Settings -> MVar (Maybe Session) -> Socket -> IO ()
 one s held conn = do
   got <- readHead conn B.empty
   reply <- case got of
@@ -322,13 +364,13 @@ readBody conn n acc
       more <- recv conn 65536
       if B.null more then pure acc else readBody conn n (acc <> more)
 
-route :: Settings -> MVar (Maybe Db) -> Request -> ByteString -> IO ByteString
+route :: Settings -> MVar (Maybe Session) -> Request -> ByteString -> IO ByteString
 route s held r body = case (target r, method r) of
-  ("/v1/health", "GET") -> asking s held (\db -> rows db "select 1") (const (plain 200 "ok\n"))
+  ("/v1/health", "GET") -> asking s held (\se -> rows (sDb se) "select 1") (const (plain 200 "ok\n"))
   ("/v1/health", _) -> pure (plain 405 "GET only\n")
   ("/v1/tracks", "POST")
     | length paths > maxPaths -> pure (plain 413 "too many paths\n")
-    | otherwise -> asking s held (tracks paths) (respond 200 "text/tab-separated-values; charset=utf-8" . B.unlines . map copyLine)
+    | otherwise -> asking s held (tracks paths . sDb) (respond 200 "text/tab-separated-values; charset=utf-8" . B.unlines . map copyLine)
     where
       paths = filter (not . B.null) (map (B.dropWhileEnd (== '\r')) (B.lines body))
   ("/v1/tracks", _) -> pure (plain 405 "POST only\n")
@@ -352,13 +394,15 @@ tracks paths db = do
 -- | A query, as read from a request's body.
 data Query = Query
   { wants :: ![(ByteString, ByteString)]
-  -- ^ genre, artist, album, who, q and key lines, and at most one
+  -- ^ genre, artist, album, who, q, file and key lines, and at most one
   -- like line, the values as text
   , lossless :: !Bool
   , identified :: !Bool
   -- ^ only files that carry a MusicBrainz recording id
   , perRecording :: !Bool
   -- ^ one row for each recording, not one for each sound
+  , perFile :: !Bool
+  -- ^ one row for each file, with no choosing between copies
   , years :: !(Maybe Int, Maybe Int)
   -- ^ the first and the last year, either or both
   , tempo :: !(Maybe Int, Maybe Int)
@@ -386,12 +430,13 @@ readQuery :: ByteString -> Query
 readQuery body =
   Query
     { wants =
-        [ (k, v) | (k, v) <- pairs, k `elem` [ "genre", "artist", "album", "who", "q" ], not (B.null v) ]
+        [ (k, v) | (k, v) <- pairs, k `elem` [ "genre", "artist", "album", "who", "q", "file" ], not (B.null v) ]
           <> [ ("key", B.map toUpper v) | ("key", v) <- pairs, onWheel v ]
           <> take 1 [ ("like", v) | ("like", v) <- pairs, not (B.null v) ]
     , lossless = lookup "lossless" pairs == Just "1"
     , identified = lookup "identified" pairs == Just "1"
     , perRecording = lookup "once" pairs == Just "1"
+    , perFile = lookup "every" pairs == Just "1"
     , years = (year "from", year "to")
     , tempo = (beats "bpm_from", beats "bpm_to")
     , likeBy = if any ((== "like") . fst) pairs then [ v | v <- likenesses, ("by", v) `elem` pairs ] else []
@@ -460,72 +505,115 @@ sortKeys =
 losslessFiles :: ByteString
 losslessFiles = "('flac', 'wav', 'aiff', 'aif', 'alac', 'ape', 'wv', 'dsf', 'dff')"
 
--- | Run a query. The names and values go in through COPY; the
--- statement is put together from the fixed pieces here.
-queried :: Query -> Db -> IO [[Maybe ByteString]]
-queried q db = do
-  exec db "delete from wanted_of"
-  copyIn db "wanted_of (kind, value)" [ [ Just k, Just v ] | (k, v) <- wants q ]
-  rows db $
+-- | Whether a query names anything of a kind.
+has :: ByteString -> Query -> Bool
+has kind q = any ((== kind) . fst) (wants q)
+
+-- | What makes two requests the same result: everything of a query but
+-- its window and whether the rows end with the tempo and key, which are
+-- read at the time of the window. Two requests with the same key are
+-- two windows of one result.
+queryKey :: Query -> ByteString
+queryKey q =
+  B.pack
+    ( show
+        ( wants q
+        , (lossless q, identified q, perRecording q, perFile q)
+        , years q
+        , tempo q
+        , likeBy q
+        , (sortBy q, descending q)
+        )
+    )
+
+-- | How many results the session holds at once.
+maxHeld :: Int
+maxHeld = 6
+
+-- | How many seconds a held result is used for. A result that asks
+-- anything of the analysis is kept for less, because the analysis is
+-- writing while the library is being listened to and a recording it
+-- has just finished should be found soon.
+keepFor :: Query -> Double
+keepFor q
+  | has "key" q || has "like" q || tempo q /= (Nothing, Nothing) || sortBy q `elem` [ "bpm", "key", "near" ] = 90
+  | otherwise = 600
+
+-- | The statement that works a query out and writes its whole result,
+-- in order, into a table (`result` or `scratch`) under a number. The names and values the
+-- request sent are in `wanted_of` by then; the statement is put
+-- together from the fixed pieces here, the number, and numbers this
+-- program read as numbers.
+--
+-- A condition is written only for a kind of name the request sent. The
+-- earlier form, "no such name was sent, or the value is one of them",
+-- was one statement for every request, and the planner could not use
+-- an index for it or leave it out.
+resultStatement :: ByteString -> Int -> Query -> ByteString
+resultStatement table qid q =
+  "insert into "
+    <> table
+    <> " (qid, ord, path, copies, near) "
     -- The file a result is to be like, with what its recording sounds
     -- like when that is known: one row, or none when no file is named
     -- or the catalog has not read it.
-    "with seed as (\
-    \ select t.audio_id as seed_id, lower(t.genre) as seed_genre, h.bpm as seed_bpm, h.wheel as seed_wheel, h.minor as seed_minor, h.timbre as seed_timbre\
-    \ from wanted_of w join files f on f.rel = w.value and f.stage = 'probed' join tracks t on t.path = f.path\
-    \ left join sound h on h.audio_id = t.audio_id and h.state = 'analysed'\
-    \ where w.kind = 'like' order by f.path limit 1),\
-    \ hit as (\
-    \ select t.*, f.rel, f.size, extract(epoch from f.first_seen)::bigint as added,\
-    \ s.bpm, s.camelot, s.wheel, s.minor,\
-    \ case when seed.seed_timbre is null or s.timbre is null then null else\
-    \ (select sqrt(sum((a - b) ^ 2)) from unnest(s.timbre[2:13], seed.seed_timbre[2:13]) as pair (a, b)) end as near,\
-    \ lower(substring(f.rel from '[^.]+$')) in "
-      <> losslessFiles
-      <> " as keeps, "
-      <> (if perRecording q then "coalesce(t.mb_recording, t.audio_id)" else "t.audio_id")
-      <> " as one\
-         \ from tracks t join files f on f.path = t.path\
-         \ left join sound s on s.audio_id = t.audio_id and s.state = 'analysed'\
-         \ left join seed on true\
-         \ where f.stage = 'probed'"
-      <> narrowed "genre" "t.genre"
-      <> narrowed "key" "s.camelot"
-      <> maybe "" (\n -> " and s.bpm >= " <> B.pack (show n)) (fst (tempo q))
-      <> maybe "" (\n -> " and s.bpm <= " <> B.pack (show n)) (snd (tempo q))
-      <> (if any ((== "like") . fst) (wants q) then " and seed.seed_id is not null and t.audio_id <> seed.seed_id" else "")
-      <> concatMap' alike (likeBy q)
-      <> narrowed "artist" "coalesce(nullif(t.album_artist, ''), t.artist)"
-      <> narrowed "album" "t.album"
-      <> " and (not exists (select 1 from wanted_of where kind = 'q')\
-         \ or exists (select 1 from wanted_of where kind = 'q' and position(lower(value) in lower(concat_ws(chr(1), t.title, t.artist, t.album_artist, t.album, t.genre, t.date))) > 0))"
-      <> " and (not exists (select 1 from wanted_of where kind = 'who')\
-         \ or lower(t.artist) in (select lower(value) from wanted_of where kind = 'who')\
-         \ or lower(t.album_artist) in (select lower(value) from wanted_of where kind = 'who'))"
-      <> (if lossless q then " and lower(substring(f.rel from '[^.]+$')) in " <> losslessFiles else "")
-      <> (if identified q then " and t.mb_recording is not null" else "")
-      <> maybe "" (\y -> " and left(coalesce(nullif(t.original_date, ''), t.date), 4) >= '" <> fourDigits y <> "'") (fst (years q))
-      <> maybe "" (\y -> " and left(coalesce(nullif(t.original_date, ''), t.date), 4) <= '" <> fourDigits y <> "'") (snd (years q))
-      <> "), best as (\
-         \ select distinct on (one) *, count(*) over (partition by one) as copies from hit\
-         \ order by one, "
-      -- Of the files of one recording the earliest release is kept,
-      -- which is the record it was made for and not a later collection.
-      <> (if perRecording q then "coalesce(nullif(original_date, ''), date) asc nulls last, " else "")
-      <> "keeps desc, bits desc nulls last, sample_rate desc nulls last, (mb_recording is not null) desc, bit_rate desc nulls last, rel)\
-         \ select rel, audio_id, title, artist, album_artist, album, date, original_date, genre, disc, track, duration_ms,\
-         \ codec, sample_rate, bits, channels, bit_rate, size, added,\
-         \ case when mb_recording is null then 0 else 1 end,\
-         \ (select value from tags g where g.path = best.path and g.key = 'composer'),\
-         \ copies, count(*) over ()"
-      <> (if withSound q then ", round(bpm::numeric, 1), camelot" else "")
-      <> " from best order by "
-      <> maybe "rel" id (lookup (sortBy q) sortKeys)
-      <> (if descending q then " desc" else " asc")
-      <> " nulls last, lower(album), disc, track, rel limit "
-      <> B.pack (show (limit q))
-      <> " offset "
-      <> B.pack (show (offset q))
+    <> "with seed as (\
+       \ select t.audio_id as seed_id, lower(t.genre) as seed_genre, h.bpm as seed_bpm, h.wheel as seed_wheel, h.minor as seed_minor, h.timbre as seed_timbre\
+       \ from wanted_of w join files f on f.rel = w.value and f.stage = 'probed' join tracks t on t.path = f.path\
+       \ left join sound h on h.audio_id = t.audio_id and h.state = 'analysed'\
+       \ where w.kind = 'like' order by f.path limit 1),\
+       \ hit as (\
+       \ select t.*, f.rel, f.size, extract(epoch from f.first_seen)::bigint as added,\
+       \ s.bpm, s.camelot, s.wheel, s.minor,\
+       \ case when seed.seed_timbre is null or s.timbre is null then null else\
+       \ (select sqrt(sum((a - b) ^ 2)) from unnest(s.timbre[2:13], seed.seed_timbre[2:13]) as pair (a, b)) end as near,\
+       \ lower(substring(f.rel from '[^.]+$')) in "
+    <> losslessFiles
+    <> " as keeps, "
+    <> (if perFile q then "t.path" else if perRecording q then "coalesce(t.mb_recording, t.audio_id)" else "t.audio_id")
+    <> " as one\
+       \ from tracks t join files f on f.path = t.path\
+       \ left join sound s on s.audio_id = t.audio_id and s.state = 'analysed'\
+       \ left join seed on true\
+       \ where f.stage = 'probed'"
+    <> narrowed "file" "f.rel"
+    <> narrowed "genre" "t.genre"
+    <> narrowed "key" "s.camelot"
+    <> maybe "" (\n -> " and s.bpm >= " <> B.pack (show n)) (fst (tempo q))
+    <> maybe "" (\n -> " and s.bpm <= " <> B.pack (show n)) (snd (tempo q))
+    <> (if has "like" q then " and seed.seed_id is not null and t.audio_id <> seed.seed_id" else "")
+    <> concatMap' alike (likeBy q)
+    <> narrowed "artist" "coalesce(nullif(t.album_artist, ''), t.artist)"
+    <> narrowed "album" "t.album"
+    <> ( if has "q" q
+           then " and exists (select 1 from wanted_of where kind = 'q' and position(lower(value) in lower(concat_ws(chr(1), t.title, t.artist, t.album_artist, t.album, t.genre, t.date))) > 0)"
+           else ""
+       )
+    <> ( if has "who" q
+           then
+             " and (lower(t.artist) in (select lower(value) from wanted_of where kind = 'who')\
+             \ or lower(t.album_artist) in (select lower(value) from wanted_of where kind = 'who'))"
+           else ""
+       )
+    <> (if lossless q then " and lower(substring(f.rel from '[^.]+$')) in " <> losslessFiles else "")
+    <> (if identified q then " and t.mb_recording is not null" else "")
+    <> maybe "" (\y -> " and left(coalesce(nullif(t.original_date, ''), t.date), 4) >= '" <> fourDigits y <> "'") (fst (years q))
+    <> maybe "" (\y -> " and left(coalesce(nullif(t.original_date, ''), t.date), 4) <= '" <> fourDigits y <> "'") (snd (years q))
+    <> "), best as (\
+       \ select distinct on (one) *, count(*) over (partition by one) as copies from hit\
+       \ order by one, "
+    -- Of the files of one recording the earliest release is kept,
+    -- which is the record it was made for and not a later collection.
+    <> (if perRecording q then "coalesce(nullif(original_date, ''), date) asc nulls last, " else "")
+    <> "keeps desc, bits desc nulls last, sample_rate desc nulls last, (mb_recording is not null) desc, bit_rate desc nulls last, rel),\
+       \ keyed as (select path, copies, near, "
+    <> maybe "rel" id (lookup (sortBy q) sortKeys)
+    <> " as k, lower(album) as by_album, disc, track, rel from best)\
+       \ select "
+    <> B.pack (show qid)
+    <> ", row_number() over (order by k"
+    <> (if descending q then " desc" else " asc")
+    <> " nulls last, by_album, disc, track, rel) - 1, path, copies, near from keyed"
   where
     concatMap' f = B.concat . map f
     -- One likeness, as a condition on a file's recording (s) and the
@@ -538,14 +626,126 @@ queried q db = do
       "timbre" -> " and s.timbre is not null and seed.seed_timbre is not null"
       _ -> ""
     fourDigits y = let t = B.pack (show y) in B.replicate (4 - B.length t) '0' <> t
-    narrowed kind column =
-      " and (not exists (select 1 from wanted_of where kind = '"
-        <> kind
-        <> "') or "
-        <> column
-        <> " in (select value from wanted_of where kind = '"
-        <> kind
-        <> "'))"
+    narrowed kind column
+      | has kind q = " and " <> column <> " in (select value from wanted_of where kind = '" <> kind <> "')"
+      | otherwise = ""
+
+-- | The statement that reads one window of a result: its table, number,
+-- how many rows the whole result has, whether each row ends with the
+-- tempo and the key, and the window. What is shown of each file is
+-- read now, from the catalog's own tables, by the path the result
+-- holds; only which files, and in what order, is the result's.
+windowStatement :: ByteString -> Int -> Int -> Bool -> Int -> Int -> ByteString
+windowStatement table qid total sound from count =
+  "select f.rel, t.audio_id, t.title, t.artist, t.album_artist, t.album, t.date, t.original_date, t.genre, t.disc, t.track, t.duration_ms,\
+  \ t.codec, t.sample_rate, t.bits, t.channels, t.bit_rate, f.size, extract(epoch from f.first_seen)::bigint,\
+  \ case when t.mb_recording is null then 0 else 1 end,\
+  \ (select value from tags g where g.path = t.path and g.key = 'composer'),\
+  \ r.copies, "
+    <> B.pack (show total)
+    <> (if sound then ", round(s.bpm::numeric, 1), s.camelot" else "")
+    <> " from "
+    <> table
+    <> " r join tracks t on t.path = r.path join files f on f.path = r.path"
+    <> (if sound then " left join sound s on s.audio_id = t.audio_id and s.state = 'analysed'" else "")
+    <> " where r.qid = "
+    <> B.pack (show qid)
+    <> " and r.ord >= "
+    <> B.pack (show from)
+    <> " and r.ord < "
+    <> B.pack (show (from + count))
+    <> " order by r.ord"
+
+-- | One result the session is holding: what it is the result of, its
+-- number in `result`, how many rows it has, the walk counter it was
+-- worked out at, and when, in seconds on a clock that only goes
+-- forward.
+data Held = Held
+  { hKey :: !ByteString
+  , hId :: !Int
+  , hTotal :: !Int
+  , hWalk :: !ByteString
+  , hAt :: !Double
+  }
+
+-- | The one session: the database, the results it holds, most lately
+-- used first, and the number the next result takes.
+data Session = Session
+  { sDb :: !Db
+  , sHeld :: !(IORef [Held])
+  , sNext :: !(IORef Int)
+  }
+
+-- | Run a query: find its result among the ones held, or work it out,
+-- and read the window asked for out of it. One that names files is
+-- worked out into `scratch` and read from there, and is not held.
+queried :: Query -> Session -> IO [[Maybe ByteString]]
+queried q se
+  | has "file" q = do
+      let db = sDb se
+      exec db "delete from scratch"
+      -- Kept small: a temporary table is never vacuumed by the server.
+      exec db "vacuum scratch"
+      named db q
+      exec db (resultStatement "scratch" 0 q)
+      total <- counted db "scratch" 0
+      rows db (windowStatement "scratch" 0 total (withSound q) (offset q) (limit q))
+  | otherwise = do
+      h <- resultOf q se
+      rows (sDb se) (windowStatement "result" (hId h) (hTotal h) (withSound q) (offset q) (limit q))
+
+-- | Put the names and values a request sent where a statement reads
+-- them.
+named :: Db -> Query -> IO ()
+named db q = do
+  exec db "delete from wanted_of"
+  copyIn db "wanted_of (kind, value)" [ [ Just k, Just v ] | (k, v) <- wants q ]
+
+-- | How many rows a result has.
+counted :: Db -> ByteString -> Int -> IO Int
+counted db table qid =
+  rows db ("select count(*) from " <> table <> " where qid = " <> B.pack (show qid)) >>= \case
+    ((Just n : _) : _) | Just (c, _) <- B.readInt n -> pure c
+    _ -> pure 0
+
+-- | The held result of a query, worked out now unless one is held that
+-- is young enough and was worked out at the walk the catalog is still
+-- on.
+resultOf :: Query -> Session -> IO Held
+resultOf q se = do
+  let db = sDb se
+      key = queryKey q
+  now <- getMonotonicTime
+  walk <-
+    rows db "select value from meta where key = 'walk'" >>= \case
+      ((Just v : _) : _) -> pure v
+      _ -> pure ""
+  held <- readIORef (sHeld se)
+  let good h = hKey h == key && hWalk h == walk && now - hAt h < keepFor q
+  case partition good held of
+    (h : _, rest) -> do
+      writeIORef (sHeld se) (h : rest)
+      pure h
+    ([], _) -> do
+      -- An older result of this same query goes, and so does whatever
+      -- has gone unused longest once there are too many.
+      let (same, others) = partition ((== key) . hKey) held
+          (kept, over) = splitAt (maxHeld - 1) others
+          gone = same <> over
+      writeIORef (sHeld se) kept
+      forM_ gone (\h -> exec db ("delete from result where qid = " <> B.pack (show (hId h))))
+      -- A temporary table is never vacuumed by the server, so the rows
+      -- just deleted would otherwise hold their space for as long as
+      -- the session lives.
+      unless (null gone) (exec db "vacuum result")
+      qid <- readIORef (sNext se)
+      writeIORef (sNext se) (qid + 1)
+      named db q
+      exec db (resultStatement "result" qid q)
+      total <- counted db "result" qid
+      let h = Held key qid total walk now
+      writeIORef (sHeld se) (h : kept)
+      pure h
 
 -- | Run one piece of database work on the one session, which is opened
 -- when first needed and opened again after it has failed. Requests take
@@ -557,26 +757,38 @@ queried q db = do
 -- that was dropped, and the next request would read that as its own.
 -- That includes a request that ran out of `patience`, which arrives
 -- here as an exception like any other.
-asking :: Settings -> MVar (Maybe Db) -> (Db -> IO a) -> (a -> ByteString) -> IO ByteString
+--
+-- The results the session held go with it: they were its temporary
+-- table.
+asking :: Settings -> MVar (Maybe Session) -> (Session -> IO a) -> (a -> ByteString) -> IO ByteString
 asking s held work shape = modifyMVar held $ \current -> do
   r <- try $ do
-    db <- maybe (session s) pure current
-    out <- work db `onException` (try (Psql.close db) :: IO (Either SomeException ()))
-    pure (db, out)
+    se <- maybe (session s) pure current
+    out <- work se `onException` (try (Psql.close (sDb se)) :: IO (Either SomeException ()))
+    pure (se, out)
   case r of
-    Right (db, out) -> pure (Just db, shape out)
+    Right (se, out) -> pure (Just se, shape out)
     Left (e :: SomeException) -> do
       say ("api: the database did not answer: " <> show e)
       pure (Nothing, plain 503 "the catalog's database is not answering\n")
 
--- | A session for reading: read-only by default, with its two temporary
--- tables. The tables are made first, because a read-only transaction
--- may fill a temporary table but not create one.
-session :: Settings -> IO Db
+-- | A session for reading: read-only by default, with its four
+-- temporary tables. The tables are made first, because a read-only
+-- transaction may fill a temporary table but not create one.
+--
+-- Sorts are given memory enough to order a library without writing it
+-- to disk first, and the server's just-in-time compiler is off: it
+-- costs a second or more to start on a statement of this size, on
+-- every request, and saves less than that.
+session :: Settings -> IO Session
 session s = do
   db <- Psql.open (psqlPath s) (database s)
   exec db "create temporary table asked (rel text)"
   exec db "create temporary table wanted_of (kind text, value text)"
+  exec db "create temporary table result (qid integer not null, ord integer not null, path text not null, copies integer not null, near double precision, primary key (qid, ord))"
+  exec db "create temporary table scratch (qid integer not null, ord integer not null, path text not null, copies integer not null, near double precision, primary key (qid, ord))"
   exec db "set default_transaction_read_only to on"
   exec db ("set statement_timeout to " <> B.pack (show ((patience - 5) * 1000)))
-  pure db
+  exec db "set work_mem to '64MB'"
+  exec db "set jit to off"
+  Session db <$> newIORef [] <*> newIORef 1

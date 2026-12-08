@@ -45,7 +45,8 @@ import Foreign.Object as Object
 -- |
 -- |   bpmFrom, bpmTo   the slowest and the fastest tempo, beats a minute
 -- |   keys        places on the Camelot wheel, one or several between
--- |               semicolons: 8A; 9A
+-- |               semicolons: 8A; 9A. Chosen on the wheel in the
+-- |               builder (Wheel, WheelView), in the order pressed
 -- |   like        one file. With it the rule finds what is like that
 -- |               file's recording, in each way that is switched on:
 -- |   byKey       in a key that mixes with its key
@@ -155,6 +156,9 @@ body r want =
            )
         <> [ "sort\t" <> r.order ]
         <> flag "desc" r.desc
+        -- Each row ends with its tempo and its key, which the builder
+        -- shows beside the track and counts on the wheel.
+        <> [ "sound\t1" ]
         <> [ "offset\t0", "limit\t" <> show (min want (wanted r)) ]
     )
   where

@@ -16,7 +16,9 @@ import Browse
   , axisLabel
   , columnOf
   , hasRail
-  , heldTo
+  , awaiting
+  , factAt
+  , trackAt
   , isNarrowed
   , isPicked
   , isShown
@@ -503,7 +505,7 @@ trackRow st t row s =
     _ -> [ HH.text (Props.cell p s fact) ]
   -- What the catalog knows of this row, while the list is the
   -- catalog's (Types.State.facts).
-  fact = if st.fromCatalog then Array.index st.facts (row - t.from) else Nothing
+  fact = if st.fromCatalog then factAt t row else Nothing
   -- A small dot after the title of a file with no MusicBrainz recording
   -- id: Kissaten mode places such a file by its tags.
   unidentified = case fact of
@@ -791,30 +793,35 @@ trackList st =
   t = br.tracks
   total = t.total
   pitch = trackPitch br
-  -- The window of rows to draw, in the whole result's numbering, cut
-  -- down to the run actually held. Anything outside it is spacing, so
-  -- a scrollbar dragged ahead of the fetch shows empty space of the
-  -- right size rather than the wrong rows.
+  -- The window of rows to draw, in the whole result's numbering. A
+  -- row whose page is held is drawn; a run of rows whose pages are not
+  -- is one blank block of exactly their height, so a scrollbar dragged
+  -- ahead of the fetch shows empty space of the right size and never
+  -- the wrong rows, and every drawn row is where its number puts it.
   slice = sliceFor t.vp pitch total
-  from = max t.from slice.first
-  to = min (heldTo t) (slice.first + slice.count)
-  shown = if to <= from then [] else Array.slice (from - t.from) (to - t.from) t.rows
-  drawnFrom = if Array.null shown then 0 else from
   spacer n =
     HH.li [ cls "spacer", HP.style ("height:" <> show (toNumber (max 0 n) * pitch) <> "px") ] []
+  -- The drawn window as runs: tracks, or a count of rows not held.
+  drawnRows = Array.foldl step { done: [], gap: 0 } (Array.range slice.first (slice.first + slice.count - 1))
+  step acc row = case trackAt t row of
+    Just s -> { done: acc.done <> (if acc.gap > 0 then [ spacer acc.gap ] else []) <> [ trackRow st t row s ], gap: 0 }
+    Nothing -> acc { gap = acc.gap + 1 }
+  window =
+    if slice.count <= 0 then []
+    else drawnRows.done <> (if drawnRows.gap > 0 then [ spacer drawnRows.gap ] else [])
 
   body
-    | total == 0 && t.pending =
+    | total == 0 && awaiting t =
         [ HH.li [ cls "val empty" ] [ HH.span [ cls "spin" ] [], HH.text " Loading" ] ]
     | total == 0 =
         [ HH.li [ cls "val empty" ] [ HH.text emptyText ] ]
     | otherwise =
-        [ spacer drawnFrom ]
-          <> Array.mapWithIndex (\i -> trackRow st t (drawnFrom + i)) shown
-          -- The gap below stands in for everything past what has been
-          -- fetched as well as for what is simply not drawn, so the
-          -- scrollbar is the real length of the result from the start.
-          <> [ spacer (total - drawnFrom - length shown) ]
+        [ spacer slice.first ]
+          <> window
+          -- The gap below stands in for everything past the window, so
+          -- the scrollbar is the real length of the result from the
+          -- start.
+          <> [ spacer (total - slice.first - max 0 slice.count) ]
   emptyText =
     if st.status.updating then "Nothing yet. The library is still being scanned."
     else if br.lossless && br.regex then "Nothing matches with Lossless on."

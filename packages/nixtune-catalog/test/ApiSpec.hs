@@ -1,7 +1,7 @@
 module ApiSpec (spec) where
 
 import Data.ByteString.Char8 qualified as B
-import Nixtune.Catalog.Api (Problem (..), Query (..), Request (..), maxBody, maxPage, parseHead, readQuery, respond, sortKeys)
+import Nixtune.Catalog.Api (Problem (..), Query (..), Request (..), keepFor, maxBody, maxPage, parseHead, queryKey, readQuery, respond, resultStatement, sortKeys, windowStatement)
 import Nixtune.Catalog.Settings (Command (..), Settings (..), parse)
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 import Test.QuickCheck (property)
@@ -25,7 +25,7 @@ spec = describe "Api" $ do
     (lossless q, sortBy q, descending q, offset q, limit q) `shouldBe` (True, "year", True, 400, 200)
 
   it "reads an empty query as the whole library in its own order" $
-    readQuery "" `shouldBe` Query [] False False False (Nothing, Nothing) (Nothing, Nothing) [] False "path" False 0 200
+    readQuery "" `shouldBe` Query [] False False False False (Nothing, Nothing) (Nothing, Nothing) [] False "path" False 0 200
 
   it "reads what a smart playlist asks: who, identified, once, and the years" $ do
     let q = readQuery "who\tMetallica\nidentified\t1\nonce\t1\nfrom\t1983\nto\t1991\nsort\tdate\n"
@@ -50,6 +50,63 @@ spec = describe "Api" $ do
     map (sortBy . readQuery . ("sort\t" <>) . fst) sortKeys `shouldBe` map fst sortKeys
     limit (readQuery "limit\t999999\n") `shouldBe` maxPage
     (offset (readQuery "offset\t-5\n"), limit (readQuery "limit\t0\n")) `shouldBe` (0, 1)
+
+  it "calls two windows of one filter and order the same result, and nothing else" $ do
+    let a = readQuery "artist\tMiles Davis\nsort\tyear\noffset\t0\nlimit\t200\n"
+        b = readQuery "artist\tMiles Davis\nsort\tyear\nsound\t1\noffset\t4200\nlimit\t50\n"
+    queryKey a `shouldBe` queryKey b
+    map (\body -> queryKey (readQuery body) == queryKey a)
+      [ "artist\tBill Evans\nsort\tyear\n"
+      , "artist\tMiles Davis\nsort\ttitle\n"
+      , "artist\tMiles Davis\nsort\tyear\ndesc\t1\n"
+      , "artist\tMiles Davis\nsort\tyear\nlossless\t1\n"
+      , "album\tMiles Davis\nsort\tyear\n"
+      , "artist\tMiles Davis\nsort\tyear\nonce\t1\n"
+      , "artist\tMiles Davis\nsort\tyear\nfrom\t1959\n"
+      , "artist\tMiles Davis\nsort\tyear\nbpm_to\t120\n"
+      ]
+      `shouldBe` replicate 8 False
+
+  it "works a result out with a condition only for what the request named" $ do
+    let plain = resultStatement "result" 7 (readQuery "")
+        narrow = resultStatement "result" 7 (readQuery "artist\tMiles Davis\nq\tblue\n")
+    plain `shouldSatisfy` B.isPrefixOf "insert into result (qid, ord, path, copies, near) with seed as"
+    plain `shouldSatisfy` B.isInfixOf "select 7, row_number() over (order by k asc nulls last, by_album, disc, track, rel) - 1, path, copies, near from keyed"
+    -- The seed reads the `like` name; nothing else of an unfiltered
+    -- query reads a name.
+    B.count '\'' plain `shouldBe` B.count '\'' (resultStatement "result" 7 (readQuery "offset\t9\nlimit\t3\nsound\t1\n"))
+    plain `shouldSatisfy` (not . B.isInfixOf "kind = 'artist'")
+    plain `shouldSatisfy` (not . B.isInfixOf "kind = 'q'")
+    narrow `shouldSatisfy` B.isInfixOf "coalesce(nullif(t.album_artist, ''), t.artist) in (select value from wanted_of where kind = 'artist')"
+    narrow `shouldSatisfy` B.isInfixOf "kind = 'q'"
+    narrow `shouldSatisfy` (not . B.isInfixOf "kind = 'album'")
+    resultStatement "result" 7 (readQuery "sort\ttitle\ndesc\t1\n") `shouldSatisfy` B.isInfixOf "order by k desc nulls last"
+
+  it "never writes what a request sent into a statement" $
+    property $ \v ->
+      let needle = "zq" <> filter (`notElem` ("\t\n\r\\" :: String)) v <> "qz"
+          body = B.pack (concatMap (\k -> k <> "\t" <> needle <> "\n") [ "genre", "artist", "album", "who", "q", "like", "file" ])
+       in not (B.pack needle `B.isInfixOf` resultStatement "result" 1 (readQuery body))
+
+  it "reads a window of a held result by its rows, with the tempo and key when asked" $ do
+    let w = windowStatement "result" 3 120000 False 400 200
+    w `shouldSatisfy` B.isInfixOf "r.copies, 120000 from result r"
+    w `shouldSatisfy` B.isSuffixOf "where r.qid = 3 and r.ord >= 400 and r.ord < 600 order by r.ord"
+    w `shouldSatisfy` (not . B.isInfixOf "sound")
+    windowStatement "result" 3 9 True 0 5 `shouldSatisfy` B.isInfixOf "r.copies, 9, round(s.bpm::numeric, 1), s.camelot from result r"
+
+  it "reads the files a page asks about, each one a row of its own" $ do
+    let q = readQuery "file\tMusic/A/b.flac\nfile\tMusic/A/c.flac\nevery\t1\nsound\t1\n"
+    wants q `shouldBe` [ ("file", "Music/A/b.flac"), ("file", "Music/A/c.flac") ]
+    perFile q `shouldBe` True
+    resultStatement "scratch" 0 q `shouldSatisfy` B.isPrefixOf "insert into scratch (qid, ord, path, copies, near) with seed as"
+    resultStatement "scratch" 0 q `shouldSatisfy` B.isInfixOf "f.rel in (select value from wanted_of where kind = 'file')"
+    resultStatement "scratch" 0 q `shouldSatisfy` B.isInfixOf "t.path as one"
+    windowStatement "scratch" 0 2 True 0 200 `shouldSatisfy` B.isInfixOf "from scratch r join tracks t"
+
+  it "keeps a result that asks the analysis for less long than one that does not" $ do
+    keepFor (readQuery "artist\tMiles Davis\n") `shouldBe` 600
+    map (keepFor . readQuery) [ "bpm_from\t100\n", "key\t8A\n", "sort\tbpm\n", "sort\tnear\n", "like\ta.flac\nby\tkey\n" ] `shouldBe` replicate 5 90
 
   it "decodes a value, so a line that would end a COPY is only text" $
     wants (readQuery "album\t\\.\nalbum\ta\\tb\nq\t\\.\n") `shouldBe` [ ("album", "."), ("album", "a\tb"), ("q", ".") ]

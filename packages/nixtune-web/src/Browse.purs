@@ -6,11 +6,19 @@
 -- | The model is the column browser of the classic iTunes library view.
 -- | Each column lists the distinct values of one tag, narrowed by the
 -- | selection in every column to its left and by the search text. Each
--- | column has an All row at the top; an empty selection means All. A
--- | selection change in a column resets every column to its right to All,
--- | so the selections always describe one path through the library. The
+-- | column has an All row at the top; an empty selection means All. The
 -- | track list is what every selection and the search narrow to, and with
 -- | none of them that is the whole library.
+-- |
+-- | A CHOICE IN ONE COLUMN IS THAT COLUMN'S ALONE. Changing or clearing
+-- | one column's selection leaves every other column's selection as it
+-- | is. The columns to its right are listed again, because what they
+-- | hold depends on it, and a value chosen there that the new list no
+-- | longer holds is dropped when that list lands (Tags.arrive); a value
+-- | it still holds stays chosen. So taking a filter off never takes
+-- | another one off with it. Earlier a change in a column put every
+-- | column to its right back to All, which made clearing the genre
+-- | throw away the artist and the album as well.
 -- |
 -- | The artist column is AlbumArtist. MPD falls back to Artist for a file
 -- | without one, in `list` and in filters alike, so a compilation is one
@@ -27,6 +35,7 @@ module Browse where
 
 import Prelude
 
+import Canon (Fact)
 import Data.Array as Array
 import Data.Enum (enumFromTo, fromEnum)
 import Data.Foldable (lookup)
@@ -82,13 +91,32 @@ type Column =
   , vp :: Viewport
   }
 
--- | The track list. Only one contiguous run of rows is held, starting
--- | at `from`: scrolling on extends it, and a jump that lands outside
--- | it starts a new run there.
+-- | One page of the track list: the rows from `page * trackPage`, and
+-- | what the catalog knows of each beyond a Song, one for one with the
+-- | rows, when the list is the catalog's and empty when it is MPD's.
+type Sheet = { page :: Int, rows :: Array Song, facts :: Array Fact }
+
+-- | The track list, held a page at a time.
 -- |
+-- | The result is cut into pages of trackPage rows, and the list holds
+-- | the pages around where it is scrolled to, whichever they are, up to
+-- | keepPages of them. A page is asked for when the viewport comes near
+-- | it and kept when the viewport leaves, so scrolling back shows rows
+-- | at once, and a dragged scrollbar asks only for where it is now.
+-- |
+-- | The list used to hold one unbroken run of rows from one starting
+-- | row. Scrolling on added a page to its end, one request at a time,
+-- | and a jump outside the run threw the whole run away and started a
+-- | new one. On a long library a fast scroll therefore always landed
+-- | outside the run, each landing discarded what had just arrived, and
+-- | the list stayed empty for as long as the scrolling went on.
+-- |
+-- |   held      the pages held, in no order
+-- |   out       the pages asked for and not yet answered
 -- |   total     how many tracks the list is of: `count` for a filter,
--- |             the song count from `stats` for the whole library, and
--- |             corrected by any page that comes back short
+-- |             the song count from `stats` for the whole library, the
+-- |             catalog's own figure when the list is the catalog's,
+-- |             and corrected by a page that comes back short
 -- |   counted   whether total is known rather than awaited
 -- |   picked    what the user has selected in the list, as rows of the
 -- |             whole result (Picks) and not as the tracks the page
@@ -96,9 +124,8 @@ type Column =
 -- |             thousand rows, or a run whose middle was never fetched
 -- |   anchor    the row a shift click extends from
 type Tracks =
-  { rows :: Array Song
-  , from :: Int
-  , pending :: Boolean
+  { held :: Array Sheet
+  , out :: Array Int
   , total :: Int
   , counted :: Boolean
   , gen :: Int
@@ -164,9 +191,8 @@ emptyColumn height =
 
 emptyTracks :: Number -> Tracks
 emptyTracks height =
-  { rows: []
-  , from: 0
-  , pending: false
+  { held: []
+  , out: []
   , total: 0
   , counted: false
   , gen: 0
@@ -683,20 +709,82 @@ letterAt letters col = _.letter <$> Array.find (\s -> s.start <= i && i < s.end)
 -- ---------------------------------------------------------------------
 -- The track list
 
--- | How many tracks one request brings back. Small enough that the
--- | first page is instant on a library of any size, large enough that
--- | an ordinary scroll does not ask twice a second.
+-- | How many tracks one page is. Small enough that a page is instant
+-- | on a library of any size, large enough that an ordinary scroll does
+-- | not ask twice a second.
 trackPage :: Int
 trackPage = 200
 
--- | The row the held run ends at, exclusive.
-heldTo :: Tracks -> Int
-heldTo t = t.from + Array.length t.rows
+-- | How many pages the list holds at once. Beyond this the page
+-- | furthest from the viewport goes.
+keepPages :: Int
+keepPages = 16
 
--- | The track drawn at one row of the whole result, when that row is in
--- | the run being held.
+-- | How many pages may be asked for at once. Two, so the page under the
+-- | viewport and the one ahead of it travel together; no more, so a
+-- | dragged scrollbar does not leave a queue of pages nobody is looking
+-- | at in front of the one it stops on.
+pagesOut :: Int
+pagesOut = 2
+
+-- | The page a row is on, and the row a page starts at.
+pageOf :: Int -> Int
+pageOf row = row / trackPage
+
+pageStart :: Int -> Int
+pageStart page = page * trackPage
+
+heldPage :: Tracks -> Int -> Maybe Sheet
+heldPage t page = Array.find (\h -> h.page == page) t.held
+
+-- | Whether a page has been asked for and not yet answered.
+isOut :: Tracks -> Int -> Boolean
+isOut t page = Array.elem page t.out
+
+-- | Whether the list is waiting on anything.
+awaiting :: Tracks -> Boolean
+awaiting t = not (Array.null t.out)
+
+-- | The track drawn at one row of the whole result, when the page it is
+-- | on is held.
 trackAt :: Tracks -> Int -> Maybe Song
-trackAt t row = Array.index t.rows (row - t.from)
+trackAt t row = heldPage t (pageOf row) >>= \h -> Array.index h.rows (row - pageStart h.page)
+
+-- | What the catalog knows of the track at one row, likewise.
+factAt :: Tracks -> Int -> Maybe Fact
+factAt t row = heldPage t (pageOf row) >>= \h -> Array.index h.facts (row - pageStart h.page)
+
+-- | The pages the viewport wants: every page a drawn row is on, and the
+-- | page half a page beyond each end of what is drawn, so the next rows
+-- | are usually there before they are scrolled to. In the order they are
+-- | wanted in: the page under the top of the viewport first.
+wantedPages :: Tracks -> Number -> Array Int
+wantedPages t pitch
+  | t.total <= 0 = [ 0 ]
+  | otherwise = Array.nub ([ pageOf top ] <> Array.range (pageOf from) (pageOf to))
+      where
+      lastRow = t.total - 1
+      top = clamp 0 lastRow (topRow t.vp pitch)
+      bottom = clamp 0 lastRow (Int.ceil ((t.vp.top + t.vp.height) / pitch))
+      from = clamp 0 lastRow (top - trackPage / 2)
+      to = clamp 0 lastRow (bottom + trackPage / 2)
+
+-- | The wanted pages that are neither held nor asked for, as many as
+-- | may still be asked for.
+pagesToAsk :: Tracks -> Number -> Array Int
+pagesToAsk t pitch =
+  Array.take (max 0 (pagesOut - Array.length t.out))
+    (Array.filter (\p -> isNothing (heldPage t p) && not (isOut t p)) (wantedPages t pitch))
+
+-- | The list with a page that has arrived put in, and the page furthest
+-- | from the viewport dropped when that makes too many.
+withPage :: Number -> Sheet -> Tracks -> Tracks
+withPage pitch h t = t { held = kept, out = Array.filter (_ /= h.page) t.out }
+  where
+  here = pageOf (topRow t.vp pitch)
+  far x = if x.page > here then x.page - here else here - x.page
+  all = Array.cons h (Array.filter (\x -> x.page /= h.page) t.held)
+  kept = Array.take keepPages (Array.sortWith far all)
 
 -- | Whether a row of the result is picked. Asked by row and not by
 -- | track: what is picked is rows of the whole result (Picks), most of
@@ -727,11 +815,11 @@ allPicked :: Tracks -> Boolean
 allPicked t = Picks.isEverything t.total t.picked
 
 -- | The tracks of one run of rows, when the page holds every one of
--- | them.
+-- | them. A run longer than the list can hold is not looked for.
 heldRun :: Tracks -> Picks.Run -> Maybe (Array Song)
 heldRun t r =
-  if r.from >= t.from && r.to <= heldTo t then Just (Array.slice (r.from - t.from) (r.to - t.from) t.rows)
-  else Nothing
+  if r.to - r.from > keepPages * trackPage then Nothing
+  else traverse (trackAt t) (Array.range r.from (r.to - 1))
 
 -- | The picked tracks in the order the list shows them, when the page
 -- | holds every one. Nothing when any picked row has not been fetched,

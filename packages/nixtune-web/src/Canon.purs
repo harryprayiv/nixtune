@@ -36,6 +36,7 @@ module Canon
   , queryRaw
   , queryBody
   , parseQuery
+  , about
   ) where
 
 import Prelude
@@ -52,7 +53,8 @@ import Data.Number as Number
 import Data.String (Pattern(..), Replacement(..), joinWith, replaceAll, split)
 import Data.String as String
 import Data.String.CodeUnits as CU
-import Effect.Aff (Aff)
+import Effect.Aff (Aff, Milliseconds(..), attempt, delay, forkAff, joinFiber, killFiber)
+import Effect.Exception (error)
 import Mpd (Song)
 
 -- | One file, as the catalog has it. `audio` is the same for two files
@@ -78,14 +80,37 @@ data Answer
   -- The rows it has, sorted by file. A file it has not read has none.
   | Known (Array Filed)
 
+-- | How long the page waits for the catalog, in milliseconds. The
+-- | host's nginx gives up on the catalog sooner than this
+-- | (nix/module/ui.nix) and says so, which is the usual way a slow
+-- | answer ends. This is for the request that gets no answer of any
+-- | kind: a phone that changed networks with the request out, a proxy
+-- | that went away. Without it such a request never ended, and the
+-- | track list page that was waiting for it was waited for, for ever.
+patienceMs :: Number
+patienceMs = 12000.0
+
+-- | A POST of text to the catalog, answered as text, that always ends:
+-- | the request runs on a fiber of its own, and a second fiber ends it
+-- | when patienceMs has passed, which also abandons the request in the
+-- | browser. Ending a request that has already answered does nothing.
+post :: String -> String -> Aff (Maybe String)
+post url body = do
+  asking <- forkAff (AX.post ResponseFormat.string url (Just (RequestBody.string body)))
+  _ <- forkAff (delay (Milliseconds patienceMs) *> killFiber (error "the catalog did not answer in time") asking)
+  r <- attempt (joinFiber asking)
+  pure $ case r of
+    Right (Right res) | res.status == StatusCode 200 -> Just res.body
+    _ -> Nothing
+
 -- | Ask about these files. Never fails: no answer is `Silent`.
 ask :: Maybe String -> Array String -> Aff Answer
 ask Nothing _ = pure NoCatalog
 ask (Just path) files = do
-  r <- AX.post ResponseFormat.string (path <> "/v1/tracks") (Just (RequestBody.string (joinWith "\n" files)))
+  r <- post (path <> "/v1/tracks") (joinWith "\n" files)
   pure $ case r of
-    Right res | res.status == StatusCode 200 -> Known (parse res.body)
-    _ -> Silent
+    Just body -> Known (parse body)
+    Nothing -> Silent
 
 -- | The catalog's reply: a line a file, seven fields between tabs, in
 -- | PostgreSQL's COPY text format. A line of any other shape is left
@@ -218,11 +243,6 @@ queryBody w =
     )
   where
   line name v = name <> "\t" <> copied v
-  copied =
-    replaceAll (Pattern "\\") (Replacement "\\\\")
-      >>> replaceAll (Pattern "\t") (Replacement "\\t")
-      >>> replaceAll (Pattern "\n") (Replacement "\\n")
-      >>> replaceAll (Pattern "\r") (Replacement "\\r")
 
 -- | One window of the track list. Nothing when the catalog did not
 -- | answer.
@@ -232,11 +252,24 @@ query path w = queryRaw path (queryBody w)
 -- | The same request with a body written elsewhere: a smart playlist's
 -- | rule asks for things the track list never does (Rule.body).
 queryRaw :: String -> String -> Aff (Maybe Page)
-queryRaw path body = do
-  r <- AX.post ResponseFormat.string (path <> "/v1/query") (Just (RequestBody.string body))
-  pure $ case r of
-    Right res | res.status == StatusCode 200 -> Just (parseQuery res.body)
-    _ -> Nothing
+queryRaw path body = map (map parseQuery) (post (path <> "/v1/query") body)
+
+-- | What the catalog knows of these files, each one a row of its own
+-- | with no choosing between copies (the catalog's `file` and `every`):
+-- | the tracks of a queue. Nothing when the catalog did not answer.
+about :: String -> Array String -> Aff (Maybe (Array { file :: String, fact :: Fact }))
+about path files =
+  map (map \page -> Array.zipWith (\s f -> { file: s.file, fact: f }) page.songs page.facts)
+    (queryRaw path (joinWith "\n" (map (\f -> "file\t" <> copied f) files <> [ "every\t1", "sound\t1", "offset\t0", "limit\t" <> show (Array.length files) ])))
+
+-- | A value as COPY's text format has it, which is what the catalog
+-- | reads a line of a request as.
+copied :: String -> String
+copied =
+  replaceAll (Pattern "\\") (Replacement "\\\\")
+    >>> replaceAll (Pattern "\t") (Replacement "\\t")
+    >>> replaceAll (Pattern "\n") (Replacement "\\n")
+    >>> replaceAll (Pattern "\r") (Replacement "\\r")
 
 -- | The reply: a line a row, twenty three fields between tabs, in the
 -- | catalog's order, which is kept. The twenty third field of every row

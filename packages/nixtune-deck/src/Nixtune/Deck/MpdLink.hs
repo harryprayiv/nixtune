@@ -10,6 +10,8 @@ module Nixtune.Deck.MpdLink
   , Reply (..)
   , readReply
   , spawnWorker
+  , spawnWorkerWith
+  , provenFor
   , spawnWatcher
   , lineMost
   ) where
@@ -20,6 +22,8 @@ import Control.Exception (SomeException, bracketOnError, try)
 import Control.Monad (forever, void)
 import Data.ByteString.Char8 qualified as B
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.Word (Word64)
+import GHC.Clock (getMonotonicTimeNSec)
 import Network.Socket
 import Nixtune.Deck.Engine (CutJob (..), CutResult (..), Event (..), Framing (..), JobId, Work (..))
 import Nixtune.Deck.Lines
@@ -101,39 +105,103 @@ ask c ls = do
     Just (Reply _ _ (Just ack)) -> Left ack
     Just (Reply _ body Nothing) -> Right body
 
--- | The worker: one connection, one job at a time, in order. A job that
--- fails because the connection had gone stale is tried once more on a
--- fresh one; a cut is retried only if it never reached MPD, so a cut
+-- | Send lines and read the reply's lines, or MPD's refusal. Unlike
+-- 'ask', a connection that ends before the reply is thrown, so the
+-- worker sees it as a failed connection and not as an answer.
+asking :: Conn -> [B.ByteString] -> IO (Either B.ByteString [B.ByteString])
+asking c ls = do
+  sendLines c ls
+  r <- readReply c
+  case r of
+    Nothing -> ioError (userError "MPD closed the connection")
+    Just (Reply _ _ (Just ack)) -> pure (Left ack)
+    Just (Reply _ body Nothing) -> pure (Right body)
+
+-- | How long after an answer the worker's connection is taken to be
+-- alive without asking, in milliseconds. MPD's connection_timeout is
+-- sixty seconds unless configured, so one second is far inside it.
+provenFor :: Int
+provenFor = 1000
+
+-- | The worker: one connection, one job at a time, in order.
+--
+-- THE CONNECTION IS PROVEN BEFORE A JOB USES IT. MPD closes a client
+-- that has sent nothing for connection_timeout (sixty seconds unless
+-- configured), and the worker is silent whenever MPD is not playing:
+-- the engine polls only while it plays. A write to a connection MPD
+-- has closed succeeds, because the kernel takes the bytes, and the
+-- failure shows only at the read. So a cut written to such a
+-- connection looked sent, could not be tried again without the risk of
+-- running twice, and was reported to the page as "MPD connection
+-- failed: user error (MPD closed the connection)" although MPD had
+-- never seen it. That was every first press after a minute's pause.
+--
+-- A connection that has not answered within 'provenFor' is therefore
+-- asked for a ping first. No answer means a new connection, and the
+-- job goes out on that one. A ping is not a cut, so nothing is run
+-- twice.
+--
+-- A job that still fails because its connection went is tried once
+-- more on a new one; a cut only if it never reached the wire, so a cut
 -- is never run twice.
 spawnWorker :: Addr -> (Event -> IO ()) -> IO (JobId -> Work -> IO ())
-spawnWorker addr post = do
+spawnWorker = spawnWorkerWith provenFor
+
+-- | 'spawnWorker', with how long an answer proves the connection for,
+-- in milliseconds. The tests give 0, so every job proves it.
+spawnWorkerWith :: Int -> Addr -> (Event -> IO ()) -> IO (JobId -> Work -> IO ())
+spawnWorkerWith proven addr post = do
   jobs <- newTQueueIO
   conn <- newIORef Nothing
-  let fresh = do
+  answered <- newIORef (0 :: Word64)
+  let nowMs = (`div` 1000000) <$> getMonotonicTimeNSec
+      touch = nowMs >>= writeIORef answered
+      drop' = do
         old <- readIORef conn
         mapM_ (\c -> void (try (closeConn c) :: IO (Either SomeException ()))) old
         writeIORef conn Nothing
+      fresh = do
+        drop'
         c <- openMpd addr
         writeIORef conn (Just c)
+        touch
         pure c
-      current = readIORef conn >>= maybe fresh pure
+      -- The connection for the next job: the one held when it has
+      -- answered lately or answers a ping now, a new one otherwise.
+      live = do
+        held <- readIORef conn
+        case held of
+          Nothing -> fresh
+          Just c -> do
+            now <- nowMs
+            at <- readIORef answered
+            if now - at < fromIntegral proven
+              then pure c
+              else do
+                r <- try (asking c ["ping"]) :: IO (Either SomeException (Either B.ByteString [B.ByteString]))
+                case r of
+                  Right (Right _) -> touch >> pure c
+                  _ -> fresh
       failed e = do
-        writeIORef conn Nothing
+        drop'
         pure (Left (B.pack ("MPD connection failed: " <> show (e :: SomeException))))
-      -- Run f, and once more on a fresh connection if it threw and
-      -- again says it may.
+      -- Run f, and once more on a new connection if it threw and
+      -- mayRepeat says it may.
       attempt :: IO Bool -> (Conn -> IO a) -> IO (Either B.ByteString a)
       attempt mayRepeat f = do
-        r1 <- try (current >>= f)
+        r1 <- try (live >>= f)
         case r1 of
-          Right a -> pure (Right a)
+          Right a -> touch >> pure (Right a)
           Left e1 -> do
             again <- mayRepeat
             if not again
               then failed e1
               else do
                 r2 <- try (fresh >>= f)
-                either failed (pure . Right) r2
+                case r2 of
+                  Right a -> touch >> pure (Right a)
+                  Left e2 -> failed e2
+      done = either Left (const (Right (CutResult "OK\n" Nothing Nothing)))
   void $ forkIO $ forever $ do
     (job, work) <- atomically (readTQueue jobs)
     case work of
@@ -142,14 +210,16 @@ spawnWorker addr post = do
         r <- attempt (not <$> readIORef sent) (runCut sent cj)
         post (Finished job r)
       DoPoll -> do
-        r <- attempt (pure True) (\c -> ask c ["status"] >>= either (ioError . userError . B.unpack) pure)
+        r <- attempt (pure True) (\c -> asking c ["status"] >>= either (ioError . userError . B.unpack) pure)
         post (Polled job (parseStatus <$> r))
+      -- MPD's refusal of either is not a failure of the job: a card
+      -- with no mixer refuses setvol, and the level is the deck's.
       DoCrossfade n -> do
-        r <- attempt (pure True) (\c -> ask c ["crossfade " <> B.pack (show n)])
-        post (Finished job (either Left (const (Right (CutResult "OK\n" Nothing Nothing))) r))
+        r <- attempt (pure True) (\c -> asking c ["crossfade " <> B.pack (show n)])
+        post (Finished job (done r))
       DoVolume n -> do
-        r <- attempt (pure True) (\c -> ask c ["setvol " <> B.pack (show n)])
-        post (Finished job (either Left (const (Right (CutResult "OK\n" Nothing Nothing))) r))
+        r <- attempt (pure True) (\c -> asking c ["setvol " <> B.pack (show n)])
+        post (Finished job (done r))
   pure (\j w -> atomically (writeTQueue jobs (j, w)))
 
 -- | A cut on the worker's connection: the lines, then MPD's status, then

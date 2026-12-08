@@ -177,6 +177,7 @@ config {
     hold_patience: Duration = 3.seconds      -- a hold lapses this long after its page's last line
     waiter_patience: Duration = 15.seconds   -- the longest a client's answer waits to settle
     poll_every: Duration = 2.seconds         -- MPD's position read while it streams
+    proven_for: Duration = 1.seconds         -- how long an answer proves the worker's MPD connection
     publish_every: Duration = 1.second       -- the Conductor's view, and the pages' voices, refreshed at least this often
     level_every: Duration = 100.milliseconds -- the least time between two level reports
     settle: Duration = 300.milliseconds      -- leveling: still this long before a reported level is somebody else's
@@ -509,6 +510,44 @@ rule Detach {
     ensures:
         if g0 = 0 or len = 0 or deck.output != opened: Forget(s)
         else: s.envelope = ramp(law, Position(law, g0), 0, deck.clock, len); s.ended = true
+}
+
+-- Added 2026-12-07.
+rule WorkerConnectionProven {
+    -- The worker carries out the engine's MPD work on one connection,
+    -- one job at a time. MPD closes a client that has sent nothing for
+    -- its connection_timeout (60 s unless configured), and the worker is
+    -- silent whenever MPD is not playing, because the engine polls only
+    -- while it plays.
+    when: Run(job, work)
+    let quiet = now - worker.last_answer
+    ensures:
+        if worker.connection = null: worker.connection = Opened()
+        else if quiet >= config.proven_for:
+            if not Answers(worker.connection, "ping"): worker.connection = Opened()
+        Sent(worker.connection, work)
+        -- A job whose connection goes is tried once more on a new one;
+        -- a cut only if none of it reached the wire.
+        if the connection ended before the answer:
+            if work is not a cut or nothing of work was written: Sent(Opened(), work)
+            else: Finished(job, error("MPD connection failed: ..."))
+
+    @guidance
+        -- A WRITE TO A CONNECTION MPD HAS CLOSED SUCCEEDS. The kernel
+        -- takes the bytes and the failure shows only at the read. Before
+        -- this rule a cut written to such a connection counted as sent,
+        -- so it could not be tried again, and the page was told "MPD
+        -- connection failed: user error (MPD closed the connection)" for
+        -- a cut MPD had never seen: the first press after a pause of a
+        -- minute or more, every time. A ping is not a cut, so proving
+        -- the connection with one can run nothing twice.
+        -- MPD's refusal of setvol or crossfade is an answer and not a
+        -- failed connection; only a connection that ended is tried again.
+}
+
+invariant ACutRunsAtMostOnce {
+    -- Whatever happens to the worker's connection, the lines of one cut
+    -- are written to MPD in full at most once.
 }
 
 rule CutAnswered {
@@ -1053,6 +1092,14 @@ default KnownIssue deck_unheard = {
     status: open,
     effect: "everything above is tested in a pretend room and end to end against a pretend MPD that streams through `nixtune-deck feed` into a pretend card, with the page in a headless browser; the real pipe output, aplay on the DAC2 HD at 96 kHz, the control pinned at 0 dB, and the timing on a Pi 5 under a library scan are not yet measured",
     closes_when: "a skip, a pause and resume, a scrub, a new queue, a track's natural end, a Home Assistant skip, a volume sweep in each glide and an AirPlay video taking over mid-track have been heard on the kitchen Pi with Kissaten mode off and on"
+}
+
+default KnownIssue worker_proof_not_yet_on_the_pi = {
+    repo: nixtune,
+    name: "the worker's proof of its MPD connection has not yet run against the real MPD",
+    status: open,
+    effect: "rule WorkerConnectionProven is tested against a pretend MPD that hangs up on its clients (test/MpdLinkSpec.hs): the worker as it was reported \"MPD connection failed: user error (MPD closed the connection)\" for the first cut after the hang-up and the pretend MPD never saw the cut; the worker as it is runs that cut once, and a cut MPD read before it hung up is reported failed and is not sent again. Added 2026-12-07; all 111 of the deck's tests pass with GHC 9.4.7. That MPD's connection_timeout is what was closing the worker's connection on the Pi is read from the code and from the message, and has not been watched happening there",
+    closes_when: "on the kitchen Pi: pause, leave it two minutes, press skip or play on a row. The command runs and no notice appears. `journalctl -u nixtune-deck --since -5min` shows no \"MPD connection failed\""
 }
 
 default KnownIssue deck_fallback_cut = {

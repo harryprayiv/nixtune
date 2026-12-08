@@ -389,7 +389,11 @@ type State =
   -- The value is the voters' nicknames, comma separated, so the count
   -- is distinct browsers rather than taps.
   , vetoes :: Array (Tuple String String)
+  -- The notice at the foot of the page, and a number naming it, so the
+  -- timer that takes a notice away can tell whether a later one has
+  -- replaced it (Main.fault).
   , error :: Maybe String
+  , errorTick :: Int
   , ticks :: Int
   -- Where the bar is being held. Shown immediately and kept until MPD
   -- reports that level back, so the thumb does not snap to a stale value
@@ -470,11 +474,24 @@ type State =
   , members :: Array (Tuple String (Array String))
   -- The smart playlist builder (Smart): the rule being written, the
   -- name to save it under, what it last found, and the last word.
+  --
+  --   smartHits    the start of what the rule finds, with what the
+  --                catalog knows of each track (its tempo and key)
+  --   smartTick    counts the changes to the rule, so an answer to the
+  --                rule as it was can be told from one to the rule as
+  --                it is, and a pause after a change from a pause
+  --                another change has since ended
+  --   smartAsks    how many answers are on their way
+  --   smartAnchor  the key last pressed on the wheel, which the
+  --                patterns of keys are laid around (Wheel.shapes)
   , smart :: Rule
   , smartName :: String
-  , smartHits :: Maybe { total :: Int, songs :: Array Song }
+  , smartHits :: Maybe { total :: Int, songs :: Array Song, facts :: Array Fact }
   , smartBusy :: Boolean
   , smartNote :: Maybe String
+  , smartTick :: Int
+  , smartAsks :: Int
+  , smartAnchor :: Maybe String
   -- The tag browser or the folder tree.
   , mode :: BrowseMode
   -- The tag browser: its columns, their selections and the track list.
@@ -483,11 +500,16 @@ type State =
   --
   --   fromCatalog  whether the rows now held came from the catalog. When
   --                they did not, the list is MPD's, as it was before
-  --                there was a catalog.
-  --   facts        what the catalog knows of each held row beyond a
-  --                Song, one for one with browser.tracks.rows
+  --                there was a catalog. What the catalog knows of each
+  --                row beyond a Song is held with the rows
+  --                (Browse.Sheet).
   --   catalogDown  the catalog did not answer, so it is not asked again
   --                until the Library is opened or reset
+  --   catalogMisses  how many pages running the catalog has not
+  --                answered (Tags.catalogPage)
+  --   tracksDue    the track list is owed: a selection changed, and the
+  --                list waits for the columns to its right to land
+  --                before it is asked for (Tags.narrow, Tags.settle)
   --   trackSort    the order a heading asked for; Nothing is the
   --                library's own
   --   props        which properties the table shows, in order (Props)
@@ -497,14 +519,21 @@ type State =
   --   propMoved    the click that follows such a drag is still to be
   --                ignored, so letting go over a heading does not sort
   , fromCatalog :: Boolean
-  , facts :: Array Fact
   , catalogDown :: Boolean
+  , catalogMisses :: Int
+  , tracksDue :: Boolean
   , trackSort :: Maybe Sort
   , props :: Array String
   , propWidths :: Array Props.Sized
   , propsOpen :: Boolean
   , propDrag :: Maybe PropDrag
   , propMoved :: Boolean
+  -- What the catalog knows of the files in the queue and of the one
+  -- that is playing (Facts), in order of file, and the files it was
+  -- last asked about, as one text, so the same question is not asked
+  -- twice.
+  , known :: Array { file :: String, fact :: Fact }
+  , knownFor :: String
   -- The reads that follow every change, one in flight each (Ask).
   , statusAsk :: Ask
   , currentAsk :: Ask
@@ -573,6 +602,7 @@ initial =
   , addedBy: []
   , vetoes: []
   , error: Nothing
+  , errorTick: 0
   , ticks: 0
   , volDraft: Nothing
   , volSent: Nothing
@@ -611,17 +641,23 @@ initial =
   , smartHits: Nothing
   , smartBusy: false
   , smartNote: Nothing
+  , smartTick: 0
+  , smartAsks: 0
+  , smartAnchor: Nothing
   , mode: Tags
   , browser: emptyBrowser 800.0
   , fromCatalog: false
-  , facts: []
   , catalogDown: false
+  , catalogMisses: 0
+  , tracksDue: false
   , trackSort: Nothing
   , props: Props.defaults
   , propWidths: []
   , propsOpen: false
   , propDrag: Nothing
   , propMoved: false
+  , known: []
+  , knownFor: ""
   , statusAsk: quietAsk
   , currentAsk: quietAsk
   , queueAsk: quietAsk
@@ -775,8 +811,17 @@ data Action
   -- rule run, the name typed, the result saved as a playlist, the
   -- result sent to the queue (true to play it), the builder opened on a
   -- playlist's own rule, and a playlist made again from its rule.
+  --
+  -- Every change to the rule is followed, once the changes pause, by
+  -- what the rule now finds (SmartPaused, by the number of the change
+  -- it waited on). On the wheel: a key pressed, a pattern of keys laid
+  -- around the key last pressed, and every key cleared.
   | SmartSet String String
   | SmartFlip String
+  | SmartPaused Int
+  | SmartKey String
+  | SmartShape String
+  | SmartKeysClear
   | SmartRun
   | SmartName String
   | SmartSave Event
@@ -789,6 +834,10 @@ data Action
   -- offlineNoticeMs.
   | Keepalive
   | LinkCheck Conn
+  -- The notice at the foot of the page: pressed away, and timed out,
+  -- by its number.
+  | DismissError
+  | ErrorExpire Int
   -- Previous (-1) or next (1): pressed, released, and the click that
   -- follows a release.
   | HoldStart Int
@@ -847,6 +896,13 @@ vetoName = "nixtune.vetoes"
 nicknameKey :: String
 nicknameKey = "nixtune.nickname"
 
+-- | How long a smart playlist's rule has to go unchanged before the
+-- | builder asks what it now finds, in milliseconds. Long enough that a
+-- | name being typed is not asked about letter by letter, short enough
+-- | that a key pressed on the wheel is answered before the next press.
+smartPauseMs :: Number
+smartPauseMs = 320.0
+
 -- | How long typing has to pause before the search is applied, and how
 -- | many characters it needs. Enter applies any length at once.
 searchPauseMs :: Number
@@ -888,6 +944,13 @@ holdMostSteps = 300
 -- | once a minute each, for as long as the page was open.
 keepaliveMs :: Int
 keepaliveMs = 25000
+
+-- | How long a notice about one refused or failed request stays at the
+-- | foot of the page before it goes by itself, in milliseconds. The
+-- | notice that the player is not answering is not one of these: it
+-- | stays for as long as that is so.
+faultMs :: Number
+faultMs = 9000.0
 
 -- | How long a connection has to stay down before the page says so. A
 -- | reconnect that succeeds inside this is not worth a word: the dot in

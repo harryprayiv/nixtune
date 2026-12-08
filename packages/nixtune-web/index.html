@@ -1253,6 +1253,106 @@ button.rescan.busy .i { animation: turn 1.4s linear infinite; color: var(--tui-l
   .trackhead .dest { flex: 0 1 7.5rem; }
   .pb-level .wedge { height: 2rem; }
 }
+
+/* ---------------------------------------------------------------------
+   THE NOTICE AT THE FOOT OF THE PAGE is pressed away, and one about a
+   single request goes by itself (Main.fault). */
+.error { display: flex; align-items: center; gap: .75rem; cursor: pointer; }
+.error .error-text { flex: 1; min-width: 0; overflow-wrap: break-word; }
+.error .error-x { flex: none; opacity: .6; display: inline-flex; }
+.error:hover .error-x { opacity: 1; }
+
+/* ---------------------------------------------------------------------
+   A ROW'S WORDS, NARROW AND WIDE (RowView.words).
+   Narrow: two lines, the title over the artist and album, broken between
+   words. `anywhere` let a line break inside a word whenever that made the
+   row narrower, which is what cut titles in the middle. */
+.list .title, .now .title, .now .line, .song .line { overflow-wrap: break-word; }
+.list .words .title, .list .words .line { text-wrap: pretty; }
+.list .words .c-artist, .list .words .c-album { display: none; }
+
+/* A track's tempo and key, where the catalog has them (RowView.sound).
+   The cells are there in every row, so the columns line up. */
+.bpm { flex: none; width: 2.4rem; text-align: right; font: .78rem var(--mono); color: var(--tui-ink-3); }
+.keycell { flex: none; width: 3.5rem; display: inline-flex; align-items: center; justify-content: flex-end; gap: .3rem; }
+.keychip { flex: none; display: inline-block; min-width: 2.15rem; padding: .08rem .3rem; border-radius: 4px; text-align: center; font: 700 .7rem/1.45 var(--mono); letter-spacing: .02em; color: #0b0c0d; background: var(--key, var(--tui-ink-3)); box-shadow: inset 0 1px 0 rgb(255 255 255 / .35), inset 0 -1px 0 rgb(0 0 0 / .25); }
+/* The mark before a key: lit when the key mixes with the key of the row
+   above. Same, relative or one place round is lit; a diagonal or a lift
+   is lit dimmer; a key that does not mix is a hollow ring. */
+.mix { flex: none; width: .42rem; height: .42rem; border-radius: 50%; }
+.mix.on { background: var(--tui-warm); box-shadow: 0 0 6px rgb(var(--tui-warm-ch) / .8); }
+.mix.near, .mix.lift { background: color-mix(in oklab, var(--tui-warm) 45%, transparent); }
+.mix.off { box-shadow: inset 0 0 0 1px var(--tui-ink-3); }
+/* A phone has no room for both: a row whose key is known shows the key
+   in place of the file badge, and no tempo. */
+@media (max-width: 40rem) { .pane .list .bpm { display: none; } .keycell { width: auto; } .keycell:empty { display: none; } .pane .list li.song:has(.keychip) > .fmt { display: none; } }
+
+/* Wide: one line a row, in three cells that are cut short where they do
+   not fit and never wrapped, so every row is the same height and a
+   column can be read down. The breakpoint is the one the record beside
+   the queue appears at. */
+@media (min-width: 64rem) {
+  .pane .list .words { display: grid; grid-template-columns: minmax(0, 2.3fr) minmax(0, 1.5fr) minmax(0, 1.6fr); column-gap: 1rem; align-items: center; }
+  .pane .list .words .line { display: none; }
+  .pane .list .words .title, .pane .list .words .c-artist, .pane .list .words .c-album { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-wrap: nowrap; }
+  .pane .list .words .c-artist, .pane .list .words .c-album { font-size: .84rem; color: var(--tui-ink-2); }
+  .pane .list li.past .words .c-artist, .pane .list li.past .words .c-album { opacity: .7; }
+}
+
+/* ---------------------------------------------------------------------
+   EVERYTHING KNOWN ABOUT WHAT IS PLAYING, under the record beside the
+   queue (NowView). Two columns: what a line is, and its value, which
+   wraps between words; a path wraps anywhere, because a path has none. */
+.nowinfo { display: none; }
+@media (min-width: 64rem) {
+  .deck { max-height: 100%; overflow-y: auto; scrollbar-width: thin; }
+  .nowinfo { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .28rem .8rem; margin: 1rem 0 0; padding-top: .8rem; box-shadow: inset 0 1px 0 var(--tui-seam); font-size: .8rem; line-height: 1.35; }
+  .nowinfo dt { color: var(--tui-ink-3); font: .7rem/1.9 var(--mono); letter-spacing: .06em; text-transform: uppercase; white-space: nowrap; }
+  .nowinfo dd { margin: 0; min-width: 0; color: var(--tui-ink); overflow-wrap: break-word; }
+  .nowinfo dd.path { font: .72rem/1.4 var(--mono); color: var(--tui-ink-2); overflow-wrap: anywhere; }
+  .nowinfo .blend { margin-top: .2rem; font-size: .76rem; color: color-mix(in oklab, var(--tui-warm) 60%, var(--tui-ink)); }
+  .nowinfo .blend.apart { color: var(--tui-ink-3); }
+}
+@media (min-width: 90rem) { .deck { width: 22rem; } }
+
+/* ---------------------------------------------------------------------
+   THE CAMELOT WHEEL (WheelView), where a smart playlist's keys are
+   chosen. An SVG drawn in a square of side two, so its type and strokes
+   are sized in those units and scale with it. A key that is not chosen
+   is its colour at a third; a chosen one is its colour whole, with a
+   star on it, and the chosen ones are joined in the order they were
+   chosen. */
+.smartkeys { display: flex; flex-wrap: wrap; gap: 1rem 1.6rem; align-items: center; }
+.smartside { flex: 1 1 18rem; min-width: 0; display: flex; flex-direction: column; gap: .8rem; }
+.wheel { flex: none; width: min(19rem, 82vw); height: auto; aspect-ratio: 1; display: block; touch-action: manipulation; user-select: none; -webkit-user-select: none; }
+.wheel .wh-key { cursor: pointer; }
+.wheel .wh-key path { opacity: .3; stroke: var(--tui-face); stroke-width: .012; transition: opacity 120ms var(--ease, ease); }
+.wheel .wh-key:hover path { opacity: .6; }
+.wheel .wh-key.on path { opacity: 1; }
+.wheel .wh-key.anchor path { stroke: var(--tui-ink); stroke-width: .03; paint-order: stroke; }
+.wheel text { text-anchor: middle; pointer-events: none; font-family: var(--mono); }
+.wheel .wh-label { font-size: .105px; font-weight: 700; fill: var(--tui-ink); }
+.wheel .wh-label.on { fill: #0b0c0d; paint-order: stroke; stroke: rgb(255 255 255 / .5); stroke-width: .022; stroke-linejoin: round; }
+.wheel .wh-count { font-size: .07px; fill: var(--tui-ink-2); }
+.wheel .wh-count.on { fill: rgb(11 12 13 / .8); }
+.wheel .wh-line { fill: color-mix(in oklab, var(--tui-ink) 8%, transparent); stroke: var(--tui-ink); stroke-width: .011; stroke-linejoin: round; stroke-linecap: round; pointer-events: none; }
+.wheel .wh-star { fill: var(--tui-ink); stroke: var(--tui-face); stroke-width: .014; pointer-events: none; }
+.wheel .wh-hub { cursor: pointer; }
+.wheel .wh-hub circle { fill: var(--tui-well, var(--tui-face)); stroke: var(--tui-seam); stroke-width: .01; }
+.wheel .wh-hub-key { font-size: .17px; font-weight: 700; fill: var(--tui-ink); }
+.wheel .wh-hub-name { font-size: .062px; fill: var(--tui-ink-2); font-family: inherit; }
+/* The patterns: each a small wheel with its keys lit, and its name. */
+.shapes { display: grid; grid-template-columns: repeat(auto-fill, minmax(4.6rem, 1fr)); gap: .5rem; }
+.shape { display: flex; flex-direction: column; align-items: center; gap: .2rem; padding: .4rem .3rem .35rem; font-size: .72rem; }
+.shape.on { box-shadow: inset 0 0 0 1px var(--tui-warm), 0 0 10px rgb(var(--tui-warm-ch) / .35); }
+.shape:disabled { opacity: .45; }
+.wheel.mini { width: 3.1rem; pointer-events: none; }
+.wheel.mini .wh-off { opacity: .16; stroke: none; }
+.wheel.mini .wh-on { opacity: 1; stroke: none; }
+.wheel.mini .wh-line { stroke-width: .05; fill: color-mix(in oklab, var(--tui-ink) 16%, transparent); }
+/* What the rule found, while the answer to the rule as it now stands is
+   on its way: still there, dimmed, and replaced in place. */
+.list.stale { opacity: .55; transition: opacity 160ms var(--ease, ease); }
 </style>
 <script defer src="index.js"></script>
 </head>

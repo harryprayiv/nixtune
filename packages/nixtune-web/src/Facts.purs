@@ -1,0 +1,91 @@
+-- | What the catalog knows of the tracks in the queue and of the one
+-- | that is playing: tempo, key, composer and the rest of a Canon.Fact.
+-- | The queue's rows show a key and a tempo from it, the mark between
+-- | two rows whose keys mix is worked out from it, and the panel beside
+-- | the queue shows all of it for the track that is playing (NowView).
+-- |
+-- | The catalog is asked about the files by name, in one request, when
+-- | the set of files changes (Canon.about). Nothing waits on the answer:
+-- | a row is drawn without a key until it comes, and for good on a host
+-- | with no catalog or a catalog that has not analysed the recording.
+module Facts
+  ( refresh
+  , factOf
+  , forget
+  ) where
+
+import Prelude
+
+import Canon (Fact)
+import Canon as Canon
+import Data.Array as Array
+import Data.Maybe (Maybe(..))
+import Data.String (joinWith)
+import Effect.Aff.Class (class MonadAff)
+import Halogen as H
+import Types (M, State, isStream)
+
+-- | The most files one request asks about: the catalog's largest reply.
+most :: Int
+most = 4000
+
+-- | The files to ask about: every file in the queue and the one that
+-- | is playing, each once, in order of name.
+wanted :: State -> Array String
+wanted st =
+  Array.take most
+    ( Array.nub
+        ( Array.sort
+            ( Array.filter (not <<< isStream)
+                (map _.file st.queue <> Array.fromFoldable (map _.file st.current))
+            )
+        )
+    )
+
+-- | Ask the catalog about the queue's files, if they are not the files
+-- | it was last asked about. Called when the queue or the current track
+-- | has been read. An answer about a set of files that has since
+-- | changed is dropped, because the request for the new set is already
+-- | out.
+refresh :: forall o m. MonadAff m => M o m Unit
+refresh = do
+  st <- H.get
+  let
+    files = wanted st
+    sign = joinWith "\n" files
+  case st.caps >>= _.catalogPath of
+    Just path | sign /= st.knownFor && not (Array.null files) -> do
+      H.modify_ _ { knownFor = sign }
+      void $ H.fork do
+        got <- H.liftAff (Canon.about path files)
+        now <- H.gets _.knownFor
+        when (now == sign) case got of
+          Just rows -> H.modify_ _ { known = Array.sortWith _.file rows }
+          -- Not answered: the same files are asked about again the
+          -- next time the queue is read.
+          Nothing -> H.modify_ _ { knownFor = "" }
+    _ -> pure unit
+
+-- | Forget what was asked, so the next `refresh` asks again: for when
+-- | the catalog may know more than it did (the view was opened again).
+forget :: forall o m. M o m Unit
+forget = H.modify_ _ { knownFor = "" }
+
+-- | What the catalog said of one file. The rows are in order of file,
+-- | so this is a binary search: a queue of some hundreds of rows looks
+-- | every one of them up on every draw.
+factOf :: State -> String -> Maybe Fact
+factOf st file = go 0 (Array.length st.known - 1)
+  where
+  go lo hi
+    | lo > hi = Nothing
+    | otherwise =
+        let
+          mid = (lo + hi) / 2
+        in
+          case Array.index st.known mid of
+            Nothing -> Nothing
+            Just r -> case compare file r.file of
+              EQ -> Just r.fact
+              LT -> go lo (mid - 1)
+              GT -> go (mid + 1) hi

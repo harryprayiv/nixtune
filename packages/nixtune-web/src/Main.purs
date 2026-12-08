@@ -68,6 +68,12 @@
 -- |   SmartView.purs      the smart playlist builder
 -- |   Rooms.purs          multiroom: the coordinators' sockets and requests
 -- |   RoomsView.purs      multiroom: the Rooms view
+-- |   Wheel.purs    the Camelot wheel as arithmetic: keys, how two
+-- |                 keys sit against each other, patterns of keys
+-- |   WheelView.purs      the wheel as drawn, and a key's chip
+-- |   Facts.purs    what the catalog knows of the queue's tracks
+-- |   NowView.purs  everything known about what is playing, beside
+-- |                 the queue
 -- |   Layout.purs   the library's layout, kept between visits
 -- |   Ui.purs       class attributes, glyphs, the format badge
 -- |   Mpd.purs      the protocol's text, parsed
@@ -103,6 +109,7 @@ import Halogen.Subscription as HS
 import Halogen.VDom.Driver (runUI)
 import Mpd (PlayState(..))
 import Mpd as Mpd
+import Facts as Facts
 import Layout as Layout
 import Lock as Lock
 import Marks as Marks
@@ -132,6 +139,7 @@ import Types
   , browserRef
   , clearConfirmMs
   , colSwapPx
+  , faultMs
   , kissFades
   , morphDefaultMs
   , columnsRef
@@ -153,6 +161,7 @@ import Types
   , maxVolumeOf
   , searchMinChars
   , searchPauseMs
+  , smartPauseMs
   , shownVolume
   , stickerFind
   , stickerName
@@ -206,7 +215,7 @@ perform = case _ of
   Init -> do
     r <- H.liftAff Caps.fetch
     case r of
-      Left e -> H.modify_ _ { error = Just ("capabilities.json could not be read: " <> e) }
+      Left e -> standing ("capabilities.json could not be read: " <> e)
       Right caps -> do
         role <- liftEffect (roleFromPath caps.hostPath)
         nick <- liftEffect nicknameFor
@@ -261,7 +270,13 @@ perform = case _ of
   LinkCheck conn -> do
     st <- H.get
     unless (maybe false _.ready (linkOf conn st)) $
-      H.modify_ _ { error = Just "The player is not answering. Still trying." }
+      standing "The player is not answering. Still trying."
+  -- The notice pressed away, or its time up. A timer for a notice that
+  -- a later one has replaced does nothing.
+  DismissError -> H.modify_ _ { error = Nothing }
+  ErrorExpire tick -> do
+    now <- H.gets _.errorTick
+    when (tick == now) (H.modify_ _ { error = Nothing })
   -- A ping on each connection that has nothing outstanding, so MPD's
   -- connection_timeout never finds one silent (Types.keepaliveMs). The
   -- idle connection is exempt on MPD's side and is left alone.
@@ -331,6 +346,9 @@ perform = case _ of
     -- page asks for, and every other view needs only its length, which
     -- `status` already carries.
     when (v == Queue) do
+      -- The catalog may have analysed more since the view was last
+      -- open, so it is asked about the queue's files again.
+      Facts.forget
       askQueue
       send Cmd RStickers stickerFind
       send Cmd RVetoes vetoFind
@@ -826,8 +844,19 @@ perform = case _ of
   ToggleLock -> do
     st <- H.modify \s -> s { locked = not s.locked }
     liftEffect (Lock.save st.locked)
-  SmartSet field v -> Smart.set field v
-  SmartFlip field -> Smart.flip field
+  -- A change to the rule, and then what it finds once the changes
+  -- pause. The file a rule is like is set from a row and runs at once
+  -- (Smart.set), so it is not waited on.
+  SmartSet field v -> do
+    Smart.set field v
+    unless (field == "like" && v /= "") smartSoon
+  SmartFlip field -> Smart.flip field *> smartSoon
+  SmartKey k -> Smart.key k *> smartSoon
+  SmartShape id -> Smart.shape id *> smartSoon
+  SmartKeysClear -> Smart.clearKeys *> smartSoon
+  SmartPaused tick -> do
+    now <- H.gets _.smartTick
+    when (tick == now) Smart.run
   SmartRun -> Smart.run
   SmartName v -> H.modify_ _ { smartName = v, plArmed = Nothing }
   SmartSave ev -> Smart.save ev
@@ -882,6 +911,38 @@ perform = case _ of
   RoomBring origin -> Rooms.bring origin
   RoomSilence name -> Rooms.silence name
   RoomEverywhere -> Rooms.everywhere
+-- | Say that one request was refused or failed, at the foot of the
+-- | page, for faultMs.
+-- |
+-- | The notice used to stay until the page was loaded again. Nothing
+-- | took it away but a new connection's greeting, so one refused command
+-- | left its complaint over a player that had gone on working, and the
+-- | only way to be rid of it was to reload. It now goes by itself, and a
+-- | press on it takes it away at once (DismissError).
+fault :: forall o m. MonadAff m => String -> M o m Unit
+fault why = do
+  st <- H.modify \s -> s { error = Just why, errorTick = s.errorTick + 1 }
+  let
+    tick = st.errorTick
+  void $ H.fork do
+    H.liftAff (delay (Milliseconds faultMs))
+    handle (ErrorExpire tick)
+
+-- | Say something that is so until it stops being so: the player is not
+-- | answering. It is taken away by the greeting of the connection that
+-- | comes back (finished), not by a timer.
+standing :: forall o m. String -> M o m Unit
+standing why = H.modify_ \s -> s { error = Just why, errorTick = s.errorTick + 1 }
+
+-- | Ask what the smart playlist's rule finds, once it has gone
+-- | smartPauseMs without another change.
+smartSoon :: forall o m. MonadAff m => M o m Unit
+smartSoon = do
+  tick <- H.gets _.smartTick
+  void $ H.fork do
+    H.liftAff (delay (Milliseconds smartPauseMs))
+    handle (SmartPaused tick)
+
 -- | A queue with every row's position set to where it now sits, after
 -- | the page has moved or removed one itself.
 renumbered :: Array Mpd.Song -> Array Mpd.Song
@@ -916,7 +977,7 @@ heard = case _ of
   -- A cut MPD refused, or one the deck could not run. MPD's own refusal
   -- reads as it would have on the command connection.
   words | Array.head words == Just "err" ->
-    H.modify_ _ { error = Just (joinWith " " (Array.drop 1 words)) }
+    fault (joinWith " " (Array.drop 1 words))
   _ -> pure unit
 
 -- | The deck's voices line, after its first word: six words to a sound
@@ -1098,7 +1159,7 @@ finished conn l
             modifyLink conn _ { asked = tail }
             -- A missing sticker is reported by MPD as an error; it is
             -- the normal state of a track nobody attributed.
-            when (Mpd.isError l && not (isQuiet req)) (H.modify_ _ { error = Just l })
+            when (Mpd.isError l && not (isQuiet req)) (fault l)
             if Mpd.isError l then failed req else reply req block
 
 -- | A request MPD refused. Whatever was waiting on its reply stops
@@ -1202,6 +1263,8 @@ reply req block = case req of
           handle (MorphDone key)
       _, _ -> pure unit
     when again askCurrent
+    queueOpen <- H.gets \st -> st.view == Queue
+    when queueOpen Facts.refresh
   -- A reply that something has overtaken is not shown: the read that
   -- follows it is already owed, and showing this one would put back a
   -- row the page has just removed until that read took it out again.
@@ -1218,6 +1281,8 @@ reply req block = case req of
           , queueAsk = quietAsk
           }
     when again askQueue
+    -- The tempo and key of whatever is queued now (Facts).
+    unless again Facts.refresh
   RStats -> do
     before <- H.gets _.dbStamp
     let

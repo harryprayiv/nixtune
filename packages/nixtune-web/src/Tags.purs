@@ -19,7 +19,6 @@ import Browse
   , columnOf
   , columnValues
   , firstUnder
-  , heldTo
   , isPlain
   , isShown
   , axisOrder
@@ -48,6 +47,10 @@ import Browse
   , trackPitch
   , tableWidth
   , trackPage
+  , pageOf
+  , pageStart
+  , pagesToAsk
+  , withPage
   , yearOrdered
   )
 import Cache as Cache
@@ -55,7 +58,6 @@ import Data.Array as Array
 import Data.Foldable (for_)
 import Data.Traversable (sequence, traverse)
 import Data.Int (toNumber)
-import Data.Int as Int
 import Data.Maybe (Maybe(..), fromMaybe, isJust, isNothing, maybe)
 import Effect.Aff.Class (class MonadAff)
 import Effect.Class (liftEffect)
@@ -108,8 +110,9 @@ modifyTracks f = modifyBrowser \br -> br { tracks = f br.tracks }
 -- | sorted as one list.
 -- |
 -- | The column that was clicked is not reloaded and not scrolled, so
--- | the row that was clicked stays exactly where it is. Everything to
--- | its right goes back to All and is asked for again.
+-- | the row that was clicked stays exactly where it is. Every column to
+-- | its right is listed again and keeps what was chosen in it, where
+-- | the new list still holds that (narrow).
 choose :: forall o m. MonadAff m => Axis -> String -> MouseEvent -> M o m Unit
 choose axis v ev = do
   br <- getBrowser
@@ -125,8 +128,8 @@ choose axis v ev = do
   modifyCol axis _ { selected = selected, anchor = anchor }
   unless (selected == col.selected) (narrow axis)
 
--- | The All row, or a chip on a phone: one column back to All, and so
--- | everything to its right as well.
+-- | The All row, or a chip on a phone: one column back to All. Nothing
+-- | else is cleared: what is chosen in the other columns stays chosen.
 clearColumn :: forall o m. MonadAff m => Axis -> M o m Unit
 clearColumn axis = do
   col <- getColumn axis
@@ -159,10 +162,22 @@ cancelLibrary = do
     reopen Lib
 
 -- | Reload everything one column's selection narrows: the columns to its
--- | right, which go back to All first, and the track list. Every column
--- | to the right is cleared before any of them is asked for, because
--- | what a column is asked for depends on the selection in every column
--- | to its left.
+-- | right and the track list. What is chosen in those columns is kept.
+-- |
+-- | Each column to the right is listed again under the new selection and
+-- | goes on showing what it has, selection included, until its new list
+-- | lands. A chosen value the new list still holds stays chosen; one it
+-- | no longer holds is dropped then, and what that column narrows is
+-- | reloaded in turn (arrive). So clearing a column clears that column.
+-- |
+-- | The track list is of every selection at once, so while a column to
+-- | the right holds a selection that may be about to be dropped, the
+-- | list is not asked for yet: it is asked for once those columns have
+-- | landed (settle), with the selections that survived. Asking at once
+-- | would show the list for a combination that may not exist, empty,
+-- | and then the real one. With nothing chosen to the right there is
+-- | nothing to wait for, and the list goes first: it is what the click
+-- | was about.
 -- |
 -- | Whatever the library connection was doing is thrown away first. It
 -- | was answering a question about the selection that has just been
@@ -172,18 +187,32 @@ narrow axis = do
   br <- getBrowser
   let
     right = rightOf axis br
-  for_ right \a -> do
-    modifyCol a cleared
-    scrollColumn a 0.0
+    chosen = Array.any (\a -> not (Array.null (columnOf a br).selected)) right
   cancelLibrary
-  -- The list under the columns first: it is what the click was about,
-  -- and the columns to the right are a smaller question that can wait
-  -- the few milliseconds behind it.
-  loadTracks
-  for_ right loadColumn
+  if chosen then do
+    -- Every column to the right is marked as waited for before any is
+    -- asked, so one that is answered at once from the browser's store
+    -- does not find the others quiet and let the list go early.
+    for_ right \a -> modifyCol a _ { pending = true }
+    H.modify_ _ { tracksDue = true }
+    for_ right loadColumn
+    settle
+  else do
+    loadTracks
+    for_ right loadColumn
   -- On a phone the column on screen may just have changed, and a column
   -- that was hidden has no measured height.
   measure
+
+-- | Ask for the track list if it is owed and no column on screen is
+-- | still waiting for its list.
+settle :: forall o m. MonadAff m => M o m Unit
+settle = do
+  st <- H.get
+  let
+    br = st.browser
+    waiting = Array.any (\a -> (columnOf a br).pending) (shownAxes br)
+  when (st.tracksDue && not waiting) loadTracks
 
 -- | The rail scrolls the column to where that letter starts. Nothing is
 -- | filtered and nothing is hidden: the scroll position moves, the
@@ -327,7 +356,8 @@ tagValues axis gen block = do
 -- | When the list did change and the column holds a selection, the
 -- | first selected row goes to the top, which is where the row worth
 -- | looking at should be; everything earlier is one scroll back. With no
--- | selection the value that was at the top stays at the top.
+-- | selection the value that was at the top stays at the top, and a
+-- | column that has just lost its selection goes to its top.
 -- |
 -- | A selection the new contents no longer hold has gone, and what it
 -- | was narrowing is asked for again. That happens after a rescan that
@@ -351,8 +381,13 @@ arrive axis fetched store = do
   when changed do
     let
       row = selectionRow next `orElse` (topValue col >>= \v -> rowOfValue v next)
-    for_ row \r -> scrollColumn axis (toNumber r * rowHeight)
-  when (kept /= col.selected) (narrow axis)
+    case row of
+      Just r -> scrollColumn axis (toNumber r * rowHeight)
+      -- A column whose selection has just been dropped was scrolled to
+      -- that selection, in a list that may have been far longer. It
+      -- goes back to its top, where its All row says nothing is chosen.
+      Nothing -> when (kept /= col.selected) (scrollColumn axis 0.0)
+  if kept /= col.selected then narrow axis else settle
   -- Only the whole-library lists are what the browser's store is keyed
   -- on; a narrowed or searched one is not that list.
   when (store && isPlain axis br) $
@@ -366,7 +401,7 @@ dropPending = modifyBrowser \br -> br
   { genre = br.genre { pending = false }
   , artist = br.artist { pending = false }
   , album = br.album { pending = false }
-  , tracks = br.tracks { pending = false }
+  , tracks = br.tracks { out = [] }
   }
 
 -- ---------------------------------------------------------------------
@@ -453,6 +488,8 @@ sync = do
   el <- H.getRef tracksRef
   for_ el \e -> liftEffect (Element.setScrollTop br.tracks.vp.top e)
   measure
+  -- A list that was owed when its connection went is asked for now.
+  settle
 -- ---------------------------------------------------------------------
 -- The track list
 
@@ -475,9 +512,8 @@ loadTracks = do
     -- carries its own count, so nothing is counted beforehand.
     catalog = useCatalog st
   modifyTracks \t -> t
-    { rows = []
-    , from = 0
-    , pending = false
+    { held = []
+    , out = []
     , gen = gen
     , total = if isNothing f && not catalog then st.songs else 0
     , counted = isNothing f && not catalog
@@ -486,11 +522,11 @@ loadTracks = do
     , picked = Picks.none
     , anchor = Nothing
     }
-  H.modify_ _ { facts = [], fromCatalog = catalog }
+  H.modify_ _ { fromCatalog = catalog, tracksDue = false }
   el <- H.getRef tracksRef
   for_ el \e -> liftEffect (Element.setScrollTop 0.0 e)
   unless catalog (for_ f \e -> send Lib (RTrackCount gen) ("count " <> Mpd.quote e))
-  trackPageFrom 0
+  fetchAround
 
 -- | Whether the track list is asked of the catalog: this host names one
 -- | and it has not just failed to answer.
@@ -535,44 +571,36 @@ setLibraryCount n = do
   when (isNothing (trackFilter st.browser) && not st.fromCatalog) $
     modifyTracks _ { total = n, counted = true }
 
--- | Ask for whatever rows the viewport needs that are not held. Asking
--- | when the drawn slice comes within one screen of the end means the
--- | next page is usually there before the rows that need it are.
+-- | Ask for the pages the viewport wants that are neither held nor
+-- | already asked for (Browse.pagesToAsk). Called whenever the viewport
+-- | moves and whenever a page lands, so what is asked for next is
+-- | always worked out from where the list is now, not from where it was
+-- | when the last request went out.
 fetchAround :: forall o m. MonadAff m => M o m Unit
 fetchAround = do
-  t <- getTracks
-  pitch <- map trackPitch getBrowser
-  let
-    want = clamp 0 (max 0 (t.total - 1)) (topRow t.vp pitch)
-    reach = Int.ceil ((t.vp.top + t.vp.height * 2.0) / pitch)
-    held = heldTo t
-  unless (t.pending || t.total == 0) do
-    if want < t.from || want >= held then do
-      -- Landed outside the run that is held, which a dragged scrollbar
-      -- does. Start a new run on a page boundary at the row under the
-      -- viewport rather than walking there.
-      let
-        base = (want / trackPage) * trackPage
-      modifyTracks _ { rows = [], from = base }
-      H.modify_ _ { facts = [] }
-      trackPageFrom base
-    else when (reach >= held && held < t.total) (trackPageFrom held)
+  br <- getBrowser
+  for_ (pagesToAsk br.tracks (trackPitch br)) askPage
 
--- | One window of tracks. MPD evaluates the filter and hands back the
--- | slice, so a scroll into the middle of seventy thousand songs costs
--- | one request of two hundred rather than the lot.
-trackPageFrom :: forall o m. MonadAff m => Int -> M o m Unit
-trackPageFrom from = do
+-- | One page of tracks. MPD evaluates the filter and hands back the
+-- | slice, and the catalog reads the rows out of the result it holds
+-- | (packages/nixtune-catalog, Api), so a scroll into the middle of
+-- | seventy thousand songs costs one request of two hundred rather than
+-- | the lot.
+askPage :: forall o m. MonadAff m => Int -> M o m Unit
+askPage page = do
   st <- H.get
   let
     br = st.browser
     t = br.tracks
+    from = pageStart page
     want = if t.counted then min trackPage (t.total - from) else trackPage
-  unless (t.pending || want <= 0) do
-    modifyTracks _ { pending = true }
+  when (want > 0 || page == 0) do
+    modifyTracks \u -> u { out = Array.snoc u.out page }
+    let
+      w = { gen: t.gen, from, want: max 1 want }
     case st.caps >>= _.catalogPath of
-      Just path | st.fromCatalog -> void (H.fork (catalogPage path { gen: t.gen, from, want }))
-      _ -> send Lib (RTracks { gen: t.gen, from, want }) (listing (trackFilter br) from (from + want))
+      Just path | st.fromCatalog -> void (H.fork (catalogPage path w))
+      _ -> send Lib (RTracks w) (listing (trackFilter br) from (from + w.want))
   where
   -- An empty needle matches every song, which is the only way MPD will
   -- list the whole library through a search.
@@ -586,23 +614,39 @@ trackPageFrom from = do
       <> ":"
       <> show b
 
+-- | How many times running the catalog may fail to answer a page before
+-- | the list goes back to being MPD's own.
+catalogTries :: Int
+catalogTries = 2
+
 -- | One window of the list from the catalog. It runs beside whatever
 -- | else the click started, so the columns are not kept waiting on it.
 -- |
--- | A catalog that does not answer is not asked again until the Library
--- | is opened or reset, and the list starts over as MPD's own, which is
--- | the list as it was before there was a catalog. A reply for a list
--- | that has since been replaced is dropped, like MPD's.
+-- | One page that does not come back is asked for again. A catalog that
+-- | fails catalogTries times running is not asked again until the
+-- | Library is opened or reset, and the list starts over as MPD's own,
+-- | which is the list as it was before there was a catalog. Going back
+-- | to MPD's list puts the list at its top, so it is not done for one
+-- | slow answer. A reply for a list that has since been replaced is
+-- | dropped, like MPD's.
 catalogPage :: forall o m. MonadAff m => String -> { gen :: Int, from :: Int, want :: Int } -> M o m Unit
 catalogPage path w = do
   st <- H.get
   got <- H.liftAff (Canon.query path (wantedOf st w.from w.want))
   t <- getTracks
   when (w.gen == t.gen) case got of
-    Just page -> landed w page.songs (Just page)
+    Just page -> do
+      H.modify_ _ { catalogMisses = 0 }
+      landed w page.songs (Just page)
     Nothing -> do
-      H.modify_ _ { catalogDown = true }
-      loadTracks
+      misses <- H.gets _.catalogMisses
+      if misses + 1 >= catalogTries then do
+        H.modify_ _ { catalogDown = true, catalogMisses = 0 }
+        loadTracks
+      else do
+        H.modify_ _ { catalogMisses = misses + 1 }
+        modifyTracks \u -> u { out = Array.filter (_ /= pageOf w.from) u.out }
+        fetchAround
 
 -- | How many tracks the filter matches.
 trackCount :: forall o m. MonadAff m => Int -> Array String -> M o m Unit
@@ -613,41 +657,46 @@ trackCount gen block = do
     modifyTracks _ { total = Mpd.parseCount block, counted = true }
     fetchAround
 
--- | One page of tracks. Appended when it is the next page of the held
--- | run; a page for a selection that has since changed, or for a run
--- | that has since been abandoned, answers a request nobody is asking
--- | any more.
--- |
--- | A page shorter than it was asked for says where the result really
--- | ends, and the total is corrected to match. `find` is the truth and
--- | `count` was the estimate; without this a count that overstates by a
--- | row would have the list asking for that row for ever.
+-- | One page of tracks from MPD. A page for a selection that has since
+-- | changed answers a request nobody is asking any more.
 tracks :: forall o m. MonadAff m => { gen :: Int, from :: Int, want :: Int } -> Array String -> M o m Unit
 tracks w block = landed w (Mpd.parseSongs block) Nothing
 
--- | A page of tracks has arrived, from MPD or from the catalog. The
--- | catalog's comes with what it knows of each row beyond a Song, which
--- | is kept one for one with the rows, and with the size of the whole
--- | result, which MPD's needed a `count` for.
+-- | A page of tracks has arrived, from MPD or from the catalog, and is
+-- | held (Browse.withPage). The catalog's comes with what it knows of
+-- | each row beyond a Song, kept one for one with the rows, and with
+-- | the size of the whole result, which MPD's needed a `count` for.
+-- |
+-- | A page from MPD shorter than it was asked for says where the result
+-- | really ends, and the total is corrected to match. `find` is the
+-- | truth and `count` was the estimate; without this a count that
+-- | overstates by a row would have the list asking for that row for
+-- | ever. The catalog's total is the size of the result it is holding,
+-- | which does not change between its pages, so it is taken as it is.
 landed :: forall o m. MonadAff m => { gen :: Int, from :: Int, want :: Int } -> Array Mpd.Song -> Maybe Canon.Page -> M o m Unit
 landed w page catalog = do
-  t <- getTracks
+  br <- getBrowser
+  let
+    t = br.tracks
   when (w.gen == t.gen) do
     let
       got = Array.length page
       reached = w.from + got
       short = got < w.want
-      next = w.from == heldTo t
-    modifyTracks \u -> u
-      { pending = false
-      , rows = if next then u.rows <> page else u.rows
-      , total = if short then reached else max reached (maybe u.total _.total catalog)
-      , counted = u.counted || short || isJust catalog
-      -- A result that ends sooner than it was counted has no rows past
-      -- its end to be picked.
-      , picked = if short then Picks.within reached u.picked else u.picked
-      }
-    for_ catalog \c -> when next (H.modify_ \st -> st { facts = st.facts <> c.facts })
+      sheet = { page: pageOf w.from, rows: page, facts: maybe [] _.facts catalog }
+    modifyTracks \u ->
+      let
+        total = case catalog of
+          Just c -> c.total
+          Nothing -> if short then reached else max reached u.total
+      in
+        (withPage (trackPitch br) sheet u)
+          { total = total
+          , counted = u.counted || short || isJust catalog
+          -- A result that ends sooner than it was counted has no rows
+          -- past its end to be picked.
+          , picked = if total < u.total then Picks.within total u.picked else u.picked
+          }
     fetchAround
 
 -- | A click on a track row. Plain picks that row, the platform's

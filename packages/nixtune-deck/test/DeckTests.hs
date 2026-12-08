@@ -7,6 +7,7 @@ import EngineSpec qualified
 import FadesSpec qualified
 import LevelSpec qualified
 import MixerSpec qualified
+import MpdLinkSpec qualified
 import RequestsSpec qualified
 import Test.Hspec
 import TranslateSpec qualified
@@ -21,3 +22,4 @@ main = hspec $ do
   describe "Mixer" MixerSpec.spec
   describe "Engine" EngineSpec.spec
   describe "Conductor" ConductorSpec.spec
+  describe "MpdLink" MpdLinkSpec.spec

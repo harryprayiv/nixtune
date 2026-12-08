@@ -150,8 +150,9 @@
 --       genre column is off by default and is a toggle, as in the code
 --       today. The selection model is the code's: plain click replaces,
 --       shift extends from the anchor, ctrl/meta toggles one row; every
---       column has an All row; a change resets every column to its right
---       to All. The three selections always describe one path.
+--       column has an All row. What a change in one column does to the
+--       columns to its right is P73, which replaces the earlier rule
+--       here that it put every one of them back to All.
 --
 --   P7. OR IS A REGULAR EXPRESSION, NOT A PRODUCT OF QUERIES. MPD
 --       filters have AND and NOT and no OR, so today a selection of
@@ -1247,6 +1248,121 @@
 --            is worked out from the name: the same on every page, not
 --            random, and changed by a rename. Rules (P70 c) are then
 --            not kept.
+--
+--   P73. A CHOICE IN ONE COLUMN IS THAT COLUMN'S ALONE. Replaces the
+--       last clause of P6. Changing or clearing one column's selection
+--       changes no other column's selection.
+--         a. Every column to the right of the change is listed again,
+--            because what it holds depends on the change, and goes on
+--            showing what it has, selection included, until its new
+--            list lands.
+--         b. A value chosen there that the new list still holds stays
+--            chosen. One the new list no longer holds is dropped when
+--            the list lands, the column goes to its top, and what that
+--            column narrows is listed again in turn.
+--         c. The track list is of every selection at once. While a
+--            column to the right holds a selection, the list is not
+--            asked for until those columns have landed, so it is asked
+--            for once, with the selections that survived, and is never
+--            shown for a combination that is about to be dropped. With
+--            nothing chosen to the right it is asked for at once.
+--       So putting Genre back to All leaves the artist and the album
+--       chosen, and choosing another artist keeps an album that artist
+--       also has. Reset (P37) is still the one press that clears
+--       everything.
+--
+--   P74. THE TRACK LIST IS HELD A PAGE AT A TIME. Replaces the held run
+--       of P10 for the track table. The result is cut into pages of
+--       config.track_page rows. The list holds whichever pages are
+--       around where it is scrolled to, at most config.keep_pages of
+--       them, the one furthest from the viewport going first.
+--         a. The pages wanted are every page a drawn row is on and the
+--            page half a page beyond each end of what is drawn, the
+--            page under the top of the viewport first.
+--         b. At most config.pages_out are asked for at once. What is
+--            asked for next is worked out when the viewport moves and
+--            when a page lands, from where the list is then.
+--         c. A page that has been held is shown at once when the list
+--            comes back to it.
+--         d. A drawn row whose page is not held is blank space of its
+--            own height. No row is ever drawn in another row's place.
+--       The earlier rule held one unbroken run from one starting row,
+--       one request at a time, and threw the whole run away when the
+--       viewport left it. A fast scroll through a long library left the
+--       run on every landing, so each page that arrived was discarded
+--       and the list stayed empty for as long as the scrolling went on.
+--
+--   P75. THE CATALOG'S LIST IS ONE RESULT READ BY ROW. When the host
+--       names a catalog the track list is the catalog's (Canon), and
+--       the catalog works a filter and an order out once and reads each
+--       page out of that result by row number (nixtune-catalog.allium
+--       rule ApiQuery, decision C-held). The total the catalog gives is
+--       the size of the result it is holding and is taken as it is; a
+--       short page does not correct it.
+--         a. A page the catalog does not answer is asked for again.
+--            config.catalog_tries failures running and the list starts
+--            over as MPD's own, at its top, and the catalog is not
+--            asked again until the Library is opened or reset.
+--         b. Every request to the catalog ends: one with no answer of
+--            any kind is given up after config.catalog_patience.
+--
+--   P76. A NOTICE GOES AWAY. Replaces the standing error of P33 for
+--       everything but the offline notice. A request MPD refused, or a
+--       cut the deck could not run, is said at the foot of the page for
+--       config.fault_shown and then goes. A press on a notice takes it
+--       away at once. "The player is not answering. Still trying." is
+--       the one notice that stays, until the connection's greeting.
+--       The earlier notice stayed until the page was loaded again.
+--
+--   P77. THE BUILDER FOLLOWS THE RULE, AND KEYS ARE CHOSEN ON THE
+--       WHEEL. Amends P70.
+--         a. Replaces P70 a. There is no Find. Every change to the rule
+--            is followed, config.smart_pause after the last one, by
+--            what the rule now finds: the count and the first 200. What
+--            it found before stays on the page, dimmed, until the new
+--            answer replaces it. An answer to a rule that has since
+--            changed is dropped.
+--         b. A rule's keys are places on the Camelot wheel, chosen by
+--            pressing them on a drawn wheel: twelve places, the minor
+--            key of each (A) in the inner ring and its relative major
+--            (B) in the outer, each place in its own colour. A press
+--            puts a key in the rule or takes it out. The keys are not
+--            typed. The chosen keys are lit, each with a star, and
+--            joined in the order they were chosen.
+--         c. The key last pressed is the anchor. Beside the wheel are
+--            patterns of keys laid around the anchor, each drawn on a
+--            small wheel: Blend (the key, one place either way, its
+--            relative), Relative, Fifths (one place either way), the
+--            Diagonal (the key of the other mode one place round that
+--            shares a chord), Lift (two places on, and a semitone up),
+--            Mood (the same tonic in the other mode). A press makes the
+--            rule's keys that pattern. With no anchor the patterns are
+--            not offered.
+--         d. Each wedge carries how many of the tracks found are in
+--            that key. Each track found shows its tempo and its key.
+--
+--   P78. THE QUEUE KNOWS TEMPO AND KEY. On a host that names a catalog
+--       the page asks it about the files in the queue and the one
+--       playing, in one request, whenever that set of files changes.
+--         a. A queue row shows the track's tempo and its key as a chip
+--            in the key's colour. Before the chip is a mark, lit when
+--            the key mixes with the key of the row above: the same
+--            key, its relative, or one place round the wheel; dimmer
+--            for a diagonal or a lift; a ring when it does not mix.
+--         b. WIDE, A ROW IS ONE LINE. From 64rem a row of the queue or
+--            of an open playlist is three cells, title, artist, album
+--            with its year, each cut short with an ellipsis and never
+--            wrapped. Narrower, it is two lines that wrap between
+--            words. On a phone a row whose key is known shows the key
+--            in place of the file badge, and no tempo.
+--         c. Beside the queue, under the record, is everything known
+--            about what is playing: album, album artist, year, genre,
+--            track and disc, composer, length, tempo, key, the track
+--            that plays next with its key and how the two keys sit
+--            against each other, the file's format, what the decoder
+--            is producing, size, when it came into the library,
+--            whether it carries a recording id, who added it, and its
+--            path. A line with nothing known is left out.
 
 ------------------------------------------------------------
 -- Given
@@ -1374,10 +1490,19 @@ value Slice {
     count: Integer
 }
 
--- A contiguous run of rows held for a windowed or versioned list.
+-- A contiguous run of rows held for a versioned list (the queue).
 value HeldRun {
     from: Integer
     rows: List<Song>
+}
+
+-- One page of the track table (P74): the rows from page * track_page,
+-- and what the catalog knows of each, one for one, when the list is
+-- the catalog's.
+value HeldPage {
+    page: Integer
+    rows: List<Song>
+    facts: List<Fact>
 }
 
 -- One term of a filter expression, already escaped for the filter
@@ -1668,6 +1793,11 @@ entity Page {
     query: String?
     query_gen: Integer
     error: String?
+    error_gen: Integer = 0      -- P76: names the notice shown
+    catalog_down: Boolean = false   -- P75 a
+    catalog_misses: Integer = 0     -- P75 a
+    -- FromCatalog() is: caps.catalog_path != null and not catalog_down,
+    -- as it was when the list in hand was started.
 
     library: TagBrowser with page = this
     queue: QueueList with page = this
@@ -1855,8 +1985,9 @@ entity TagBrowser {
 entity TrackTable {
     browser: TagBrowser
     total: Integer
-    held: HeldRun
-    pending: Boolean
+    held: Set<HeldPage>        -- P74: at most config.keep_pages
+    out: Set<Integer>          -- pages asked for and not yet answered
+    due: Boolean = false       -- P73 c: owed once the columns land
     gen: Integer
     sort: TrackSort?
     vp: Viewport
@@ -1942,12 +2073,17 @@ config {
     queue_row_height: Number = 58.0     -- two lines: title, then line
     overscan: Integer = 8
     track_page: Integer = 200
+    keep_pages: Integer = 16                 -- P74
+    pages_out: Integer = 2                   -- P74 b
+    catalog_tries: Integer = 2               -- P75 a
+    catalog_patience: Duration = 12.seconds  -- P75 b
+    fault_shown: Duration = 9.seconds        -- P76
+    smart_pause: Duration = 320.milliseconds -- P77 a
     queue_window: Integer = 100
     sticker_window: Integer = 2000
     letter_rail_threshold: Integer = 40
     search_min_chars: Integer = 2
     search_debounce: Duration = 250.milliseconds
-    fetch_ahead_screens: Number = 1.0
     reconnect_after: Duration = 1500.milliseconds
     offline_notice: Duration = 8.seconds     -- P33
     keepalive: Duration = 25.seconds         -- P33; under MPD's 60 s
@@ -2066,7 +2202,9 @@ rule LinkLost {
 rule OfflineNoticed {
     when: LinkStillDown(conn)
     requires: not page.links.any(l => l.conn = conn and l.ready)
-    ensures: page.error = "The player is not answering. Still trying."
+    ensures:
+        page.error = "The player is not answering. Still trying."
+        page.error_gen = page.error_gen + 1
 
     @guidance
         -- P33. The greeting on the reopened link clears page.error, as
@@ -2108,7 +2246,7 @@ rule ReplyRead {
     ensures:
         link.asked = link.asked.rest
         if IsError(line) and r.kind not in {stickers_added, stickers_vetoes, regex_probe}:
-            page.error = line
+            Faulted(why: line)
         if not IsError(line):
             ReplyArrived(request: r, ok: true, lines: link.lines)
         link.lines = []
@@ -2211,6 +2349,8 @@ rule ColumnValuesArrive {
             ScrollKept(column)
         if column.selected != previous(column.selected):
             ColumnsNarrowed(from: column)
+        else:
+            TracksSettled()
         if ColumnFilter(column) = none and page.query = null:
             CacheWritten(column.axis, mpd.db_update, values)
 
@@ -2225,7 +2365,9 @@ rule ColumnValuesArrive {
         -- when they are digits, else none.
         -- ScrollKept: when the list changed, the first selected row goes
         -- to the top; with no selection the value that was at the top
-        -- stays at the top; when the list did not change nothing moves.
+        -- stays at the top; a column whose selection has just been
+        -- dropped goes to its top (P73 b); when the list did not change
+        -- nothing moves.
         -- A reply whose gen is not the column's current gen is
         -- discarded.
         -- P29: in the album_artist column, the value equal to
@@ -2260,22 +2402,46 @@ rule ColumnCleared {
         ColumnsNarrowed(from: column)
 }
 
+-- P73. Replaces the rule that cleared every column to the right.
 rule ColumnsNarrowed {
     when: ColumnsNarrowed(from)
+    let right = RightOf(from)
+    let chosen = right.any(c => c.selected.count > 0)
     ensures:
-        for c in RightOf(from):
-            c.selected = {}
-            c.anchor = null
-            c.values = []
-            c.vp.top = 0
-        TrackTableReset()
-        for c in RightOf(from):
-            ColumnLoad(column: c)
+        LibraryCancelled()
+        if chosen:
+            for c in right:
+                c.pending = true
+            library.tracks.due = true
+            for c in right:
+                ColumnLoad(column: c)
+            TracksSettled()
+        else:
+            TrackTableReset()
+            for c in right:
+                ColumnLoad(column: c)
 
     @guidance
-        -- Every column to the right is cleared before any of them is
-        -- asked for, because each one's filter depends on every column
-        -- to its left. The track table goes first (P23).
+        -- No column's selection is touched here. Each column to the
+        -- right keeps showing what it has until its list lands, and
+        -- ColumnValuesArrive drops what the new list does not hold.
+        -- Every column to the right is marked pending before any is
+        -- asked for, so one answered at once from the browser's store
+        -- does not find the others quiet and let the track list go
+        -- early. With nothing chosen to the right the track table goes
+        -- first (P23).
+}
+
+-- P73 c.
+rule TracksSettled {
+    when: TracksSettled()
+    requires: library.tracks.due
+    requires: not ShownColumns().any(c => c.pending)
+    ensures: TrackTableReset()
+
+    @guidance
+        -- Also raised when the Library view is drawn again, so a list
+        -- that was owed when its connection went is asked for then.
 }
 
 -- P35. Replaces GenreToggled.
@@ -2418,28 +2584,37 @@ rule TrackTableReset {
         t.gen = t.gen + 1
         t.picked = {}
         t.anchor = null
-        t.held = { from: 0, rows: [] }
+        t.held = {}
+        t.out = {}
+        t.due = false
         t.vp.top = 0
-        t.total = if f = none: mpd.song_count else: 0
-        if f != none:
+        t.total = if f = none and not FromCatalog(): mpd.song_count else: 0
+        if f != none and not FromCatalog():
             Sent(lib, Request{kind: track_count, gen: t.gen}, "count " + f)
-        TrackPageRequested(from: 0)
+        TrackFetchChecked()
 
     @guidance
         -- TrackFilter conjoins term_any_of over every shown column with a
         -- selection, plus the search term. The first page goes out
         -- beside the count, not behind it: row zero exists whatever the
-        -- count turns out to be.
+        -- count turns out to be. The catalog's first page carries its
+        -- own count (P75).
 }
 
+-- P74.
 rule TrackPageRequested {
-    when: TrackPageRequested(from)
+    when: TrackPageRequested(page)
     let t = library.tracks
-    requires: not t.pending
+    let from = page * config.track_page
+    requires: page not in t.out
+    requires: not t.held.any(h => h.page = page)
     ensures:
-        t.pending = true
-        Sent(lib, Request{kind: track_page, gen: t.gen, from: from},
-             TrackCommand(TrackFilter(), t.sort, from, from + config.track_page))
+        t.out = t.out + {page}
+        if FromCatalog():
+            CatalogAsked(gen: t.gen, from: from, want: config.track_page)
+        else:
+            Sent(lib, Request{kind: track_page, gen: t.gen, from: from},
+                 TrackCommand(TrackFilter(), t.sort, from, from + config.track_page))
 
     @guidance
         -- TrackCommand:
@@ -2447,56 +2622,88 @@ rule TrackPageRequested {
         --   otherwise            find <F> [sort [-]<key>] window A:B
         -- `search any ""` is the one filter MPD accepts for "every
         -- song", and with no sort it is database order.
+        -- A page past a counted total is not asked for, and the last
+        -- page is asked for only as far as the total.
 }
 
 rule TrackPageArrives {
-    when: ReplyArrived(request, lines)
+    when: ReplyArrived(request, lines) or CatalogAnswered(request, rows, facts, total)
     requires: request.kind = track_page
     let t = library.tracks
     requires: request.gen = t.gen
-    let rows = ParseSongs(lines)
+    let got = if FromCatalog(): rows else: ParseSongs(lines)
+    let page = Floor(request.from / config.track_page)
     ensures:
-        t.pending = false
-        if request.from = t.held.from + t.held.rows.count:
-            t.held.rows = t.held.rows + rows
-        if rows.count < config.track_page:
-            t.total = request.from + rows.count
-        else if t.total < request.from + rows.count:
-            t.total = request.from + rows.count
+        t.out = t.out - {page}
+        t.held = Nearest(config.keep_pages, t.vp,
+                         t.held where h.page != page + {HeldPage{page: page, rows: got, facts: facts}})
+        if FromCatalog():
+            t.total = total
+        else if got.count < request.want:
+            t.total = request.from + got.count
+        else if t.total < request.from + got.count:
+            t.total = request.from + got.count
         TrackFetchChecked()
 
     @guidance
-        -- A short page says where the result really ends; `find` is the
-        -- truth and `count` was the estimate.
+        -- Nearest keeps the pages nearest the page under the top of the
+        -- viewport and drops the furthest when there are too many.
+        -- From MPD a short page says where the result really ends;
+        -- `find` is the truth and `count` was the estimate. The
+        -- catalog's total is the size of the result it holds and does
+        -- not change between its pages (P75).
+        -- Picks past a total that has shrunk are dropped.
+}
+
+-- P75 a.
+rule CatalogPageMissed {
+    when: CatalogSilent(request)
+    let t = library.tracks
+    requires: request.gen = t.gen
+    ensures:
+        if page.catalog_misses + 1 >= config.catalog_tries:
+            page.catalog_down = true
+            page.catalog_misses = 0
+            TrackTableReset()
+        else:
+            page.catalog_misses = page.catalog_misses + 1
+            t.out = t.out - {Floor(request.from / config.track_page)}
+            TrackFetchChecked()
+
+    @guidance
+        -- An answered page puts catalog_misses back to 0. With
+        -- catalog_down the list is MPD's own until the Library is
+        -- opened or reset.
 }
 
 rule TrackCountArrives {
     when: ReplyArrived(request, lines)
     requires: request.kind = track_count
     requires: request.gen = library.tracks.gen
+    requires: not FromCatalog()
     ensures:
         library.tracks.total = CountOf(lines)
         TrackFetchChecked()
 }
 
+-- P74 a, b.
 rule TrackFetchChecked {
     when: TrackFetchChecked() or TrackScrolled()
     let t = library.tracks
-    let want = TopRow(t.vp, config.track_row_height)
-    let held_to = t.held.from + t.held.rows.count
-    let reach = Ceil((t.vp.top + t.vp.height * (1 + config.fetch_ahead_screens)) / config.track_row_height)
-    requires: not t.pending and t.total > 0
+    let top = TopRow(t.vp, config.track_row_height)
+    let bottom = Ceil((t.vp.top + t.vp.height) / config.track_row_height)
+    let wanted = [PageOf(top)] + PagesBetween(top - config.track_page / 2, bottom + config.track_page / 2)
+    let missing = wanted where p not in t.out and not t.held.any(h => h.page = p)
     ensures:
-        if want < t.held.from or want >= held_to:
-            t.held = { from: Floor(want / config.track_page) * config.track_page, rows: [] }
-            TrackPageRequested(from: t.held.from)
-        else if reach >= held_to and held_to < t.total:
-            TrackPageRequested(from: held_to)
+        for p in missing.take(config.pages_out - t.out.count):
+            TrackPageRequested(page: p)
 
     @guidance
-        -- A dragged scrollbar lands outside the held run; the run starts
-        -- over on a page boundary under the viewport rather than walking
-        -- there one page at a time.
+        -- Worked out afresh every time from where the list is now, so a
+        -- dragged scrollbar asks only for where it has got to, and a
+        -- page that lands for somewhere it has left is kept, not
+        -- thrown away, in case it comes back. With a total of 0 the one
+        -- page wanted is page 0.
 }
 
 rule TrackSorted {
@@ -3193,7 +3400,32 @@ rule DeckSaid {
             if Draft{kind: volume} is within 1 of target and the sender is idle:
                 Draft{kind: volume} = null
         if words.first = "err":
-            page.error = words.rest
+            Faulted(why: words.rest)
+}
+
+-- P76.
+rule Faulted {
+    when: Faulted(why)
+    ensures:
+        page.error = why
+        page.error_gen = page.error_gen + 1
+        after config.fault_shown: FaultExpired(gen: page.error_gen)
+}
+
+rule FaultExpired {
+    when: FaultExpired(gen)
+    requires: gen = page.error_gen
+    ensures: page.error = null
+
+    @guidance
+        -- A timer for a notice that a later one has replaced does
+        -- nothing. The offline notice (OfflineNoticed) takes a new
+        -- error_gen and starts no timer, so it stays.
+}
+
+rule NoticeDismissed {
+    when: DismissError()
+    ensures: page.error = null
 }
 
 -- P66 b. Replaces VolumeSet.
@@ -3502,6 +3734,49 @@ deferred Mpd.tagFallback            -- see: src/tag/Fallback.hxx
 deferred Mpd.uniqueTagOrder         -- see: src/db/UniqueTags.cxx, src/util/RecursiveMap.hxx
 deferred Browser.localeCompare      -- see: Data.String.localeCompare, ECMA-402
 deferred Nixtune.system             -- see: nixtune.allium
+
+------------------------------------------------------------
+-- Verified, 2026-12-07 (P73 to P78)
+------------------------------------------------------------
+--
+-- Compiled with purs 0.15.16 from spago.lock's packages with no
+-- warnings, bundled with esbuild, and driven in headless Chromium
+-- against a pretend MPD on a websocket and the real nixtune-catalog api
+-- over 150,000 synthetic files. Not run against a real MPD, the deck,
+-- or the Pi; the Nix build was not run. No Allium checker was run on
+-- this file: none was available where it was written.
+--
+--   P73  genre, artist and album chosen; genre put back to All:
+--        before, all three were All; after, artist and album stay
+--        chosen. Artist put back to All: album stays. Genre changed to
+--        one the album is not in: the album is dropped, its column
+--        goes to its top, the list is the genre's.
+--   P74, P75  the list scrolled through 60% of 120,000 rows in three
+--        seconds: before, 83 of 84 looks showed an empty list and rows
+--        were back 2.4 s after the scroll stopped, 1.9 s after a jump
+--        back to rows already seen; after, 22 of 51 looks were empty
+--        and rows were back within 0.07 s in each case. With no
+--        catalog named (MPD's own list) the paging behaves the same;
+--        the pretend MPD answers faster than a real one, so those
+--        times say nothing about a Pi.
+--   P76  a refused command's notice: before, still shown eleven
+--        seconds later and after a press; after, gone by itself, and
+--        at once on a press.
+--   P77  a switch, a key pressed, a pattern laid and a tempo typed
+--        were each followed by a new count with nothing else pressed.
+--   P78  looked at, at 1500, 900 and 390 pixels wide, dark and light.
+--
+-- KnownIssue columns_are_still_mpds
+--   The three columns are still MPD's `list`, each a walk of MPD's
+--   whole database on the player. P75 made the track list quick; a
+--   column on a library of this size is as slow as it was. The catalog
+--   could answer the columns too (nixtune-catalog.allium, NOT BUILT 1).
+--
+-- KnownIssue queue_facts_need_the_queue_view
+--   The catalog is asked about the queue's files only while the Queue
+--   view is open or when the queue is read (P78), and only for the
+--   first 4000 distinct files. A saved playlist's rows show no tempo
+--   or key.
 
 ------------------------------------------------------------
 -- Open Questions

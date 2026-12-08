@@ -1,6 +1,18 @@
--- | The smart playlist builder, as drawn: the rule's fields, what the
--- | rule finds, and what to do with it. Smart performs what the buttons
--- | name.
+-- | The smart playlist builder, as drawn: the rule's fields, the wheel
+-- | its keys are chosen on, what the rule finds, and what to do with
+-- | it. Smart performs what the buttons name.
+-- |
+-- | KEYS ARE CHOSEN ON THE WHEEL, not typed. A press on a key puts it in
+-- | the rule or takes it out. Beside the wheel are the patterns of keys
+-- | that go together (Wheel.shapes), each drawn on a small wheel of its
+-- | own around the key last pressed; a press on one makes the rule's
+-- | keys that pattern. The keys the rule holds are lit on the wheel and
+-- | joined, in the order they were chosen. Each wedge also carries how
+-- | many of the tracks found are in that key, so the wheel shows where
+-- | a result sits before a key is chosen at all.
+-- |
+-- | There is no button to run the rule: what it finds follows every
+-- | change (Smart).
 module SmartView
   ( smartView
   ) where
@@ -9,6 +21,7 @@ import Prelude
 
 import Data.Array (length, null)
 import Data.Array as Array
+import Data.Int as Int
 import Data.Maybe (Maybe(..), fromMaybe, isNothing, maybe)
 import Data.String (Pattern(..), split)
 import Halogen as H
@@ -20,11 +33,13 @@ import PlaylistView (paneHead)
 import Rule as Rule
 import Types (Action(..), PlArm(..), QueuePane(..), State)
 import Ui (classes, cls, gradeBadge, iconSized)
+import Wheel as Wheel
+import WheelView as WheelView
 
 smartView :: forall m. State -> Array (H.ComponentHTML Action () m)
 smartView st =
   [ paneHead "saved" "Smart playlist"
-      "A rule the catalog answers. Saving writes what it finds as an ordinary playlist on the player, which keeps the rule so it can be made again."
+      "A rule the catalog answers. What it finds follows the rule as you change it. Saving writes that as an ordinary playlist on the player, which keeps the rule so it can be made again."
   , HH.div [ cls "crumbs" ]
       [ HH.button [ cls "crumb", HE.onClick \_ -> SetPane PaneSaved ] [ HH.text "Playlists" ]
       , HH.span [ cls "crumb crumb-static" ] [ HH.text "Smart playlist" ]
@@ -66,11 +81,37 @@ smartView st =
             ]
         , field "At most" "limit" r.limit (show Rule.most) "5rem"
         ]
-    -- What the catalog's analysis of each recording can be asked.
-    , HH.div [ HP.style "display:flex;flex-wrap:wrap;gap:.7rem 1rem;align-items:flex-end" ]
-        [ field "Slowest, bpm" "bpmFrom" r.bpmFrom "118" "5rem"
-        , field "Fastest, bpm" "bpmTo" r.bpmTo "126" "5rem"
-        , field "Key, on the wheel" "keys" r.keys "8A; 9A" "8rem"
+    -- What the catalog's analysis of each recording can be asked: the
+    -- key, on the wheel, and the tempo.
+    , HH.div [ cls "smartkeys" ]
+        [ WheelView.wheel
+            { chosen
+            , anchor
+            , counts: \k -> Array.length (Array.filter (_ == k) found')
+            , press: \k _ -> SmartKey (Wheel.label k)
+            , centre: \_ -> SmartKeysClear
+            }
+        , HH.div [ cls "smartside" ]
+            [ HH.div [ cls "shapes" ] (map shapeButton Wheel.shapes)
+            , HH.p [ cls "note", HP.style "margin:0" ]
+                [ HH.text
+                    ( case anchor of
+                        Nothing -> "Press a key on the wheel. The patterns are laid around the key last pressed."
+                        Just k -> "Around " <> Wheel.label k <> ", " <> Wheel.name k <> ". " <> (if Array.null chosen then "" else show (Array.length chosen) <> (if Array.length chosen == 1 then " key" else " keys") <> " chosen: " <> Wheel.written chosen <> ".")
+                    )
+                ]
+            , HH.div [ HP.style "display:flex;flex-wrap:wrap;gap:.7rem 1rem;align-items:flex-end" ]
+                [ field "Slowest, bpm" "bpmFrom" r.bpmFrom "118" "5rem"
+                , field "Fastest, bpm" "bpmTo" r.bpmTo "126" "5rem"
+                , HH.button
+                    [ cls "ghost"
+                    , HP.disabled (Array.null chosen)
+                    , HP.title "Take every key out of the rule"
+                    , HE.onClick \_ -> SmartKeysClear
+                    ]
+                    [ HH.text "Any key" ]
+                ]
+            ]
         ]
     ]
       <> likeness
@@ -81,7 +122,15 @@ smartView st =
             , switch "Lossless only" "lossless" r.lossless "Only files that keep every sample"
             , switch "Last first" "desc" r.desc "Turn the order round"
             , HH.div [ cls "grow-space" ] []
-            , HH.button [ cls "primary", HP.disabled st.smartBusy, HE.onClick \_ -> SmartRun ] [ HH.text (if st.smartBusy then "Asking…" else "Find") ]
+            -- The answer follows the rule by itself. This says when one
+            -- is on its way, and asks again when pressed.
+            , HH.button
+                [ cls "ghost"
+                , HP.disabled st.smartBusy
+                , HP.title "What this rule finds follows every change. Press to ask again now."
+                , HE.onClick \_ -> SmartRun
+                ]
+                [ if st.smartBusy then HH.span [ cls "spin" ] [] else iconSized "sm" "check" ]
             ]
         , HH.p [ cls "note" ] [ HH.text (Rule.said r <> ".") ]
         ]
@@ -101,6 +150,25 @@ smartView st =
           ]
       ]
   leaf path = fromMaybe path (Array.last (split (Pattern "/") path))
+  -- The keys the rule holds, the key the patterns are laid around, and
+  -- the keys of the tracks the rule has found.
+  chosen = Wheel.read r.keys
+  anchor = st.smartAnchor >>= Wheel.parse
+  found' = maybe [] (\h -> Array.mapMaybe (\f -> f.key >>= Wheel.parse) h.facts) st.smartHits
+  -- A pattern, drawn around the key it would be laid around: the key
+  -- last pressed, or 8A before any has been.
+  shapeButton sh =
+    let
+      keys = Array.nub (sh.keys (fromMaybe { n: 8, minor: true } anchor))
+    in
+      HH.button
+        [ classes ([ "shape" ] <> (if isNothing anchor then [] else if sameKeys keys chosen then [ "on" ] else []))
+        , HP.disabled (isNothing anchor)
+        , HP.title (sh.hint <> (if isNothing anchor then ". Press a key on the wheel first." else ": " <> Wheel.written keys))
+        , HE.onClick \_ -> SmartShape sh.id
+        ]
+        [ WheelView.mini keys, HH.span_ [ HH.text sh.label ] ]
+  sameKeys a b = Array.length a == Array.length b && Array.all (\k -> Array.elem k b) a
   replacing = case st.plArmed of
     Just { arm: ArmReplace n } -> n == st.smartName
     _ -> false
@@ -134,15 +202,17 @@ smartView st =
                   [ HH.text (if replacing then "Replace" else "Save as playlist") ]
               ]
           ]
-      , HH.ul [ cls "list" ] (map row hits.songs)
+      , HH.ul [ classes ([ "list" ] <> (if st.smartBusy then [ "stale" ] else [])) ] (Array.zipWith row hits.songs (map Just hits.facts <> map (const Nothing) hits.songs))
       ]
-  row s =
+  row s fact =
     HH.li [ cls "song" ]
       [ HH.span [ cls "time", HP.style "flex:none;width:3rem;text-align:right" ] [ HH.text (maybe "" identity (Mpd.songYear s)) ]
       , HH.div [ cls "grow", HP.style "min-width:0" ]
           [ HH.div [ cls "title" ] [ HH.text (Mpd.songTitle s) ]
           , HH.div [ cls "line" ] [ HH.text (Mpd.songLine s) ]
           ]
+      , HH.span [ cls "bpm", HP.title "Tempo, in beats a minute" ] [ HH.text (maybe "" (\b -> show (Int.round b)) (fact >>= _.bpm)) ]
+      , WheelView.chip (fact >>= _.key)
       , gradeBadge s
       , HH.span [ cls "time" ] [ HH.text (if s.duration > 0.0 then Mpd.clock s.duration else "") ]
       ]

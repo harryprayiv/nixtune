@@ -2,7 +2,16 @@
 -- | builder on the Playlists side of the Queue view, and saved as an
 -- | ordinary playlist on the player.
 -- |
--- | A smart playlist is not a live view. Saving runs the rule once and
+-- | THE BUILDER FOLLOWS THE RULE AS IT IS WRITTEN. Every change to the
+-- | rule, a letter typed, a switch, a key pressed on the wheel, is
+-- | followed after a short pause by what the rule now finds, with no
+-- | button to press (Main asks for `run` when the changes pause). What
+-- | it found before stays on the page until the new answer replaces it,
+-- | so the list changes in place and is never emptied between two
+-- | answers. An answer to a rule that has since been changed again is
+-- | dropped.
+-- |
+-- | A saved smart playlist is not a live view. Saving runs the rule once and
 -- | writes what it found as a stored playlist, which then plays, edits
 -- | and outlives the catalog like any other. The rule is kept on the
 -- | playlist as a sticker (Marks.keepRule), so the playlist can be made
@@ -15,6 +24,9 @@
 module Smart
   ( set
   , flip
+  , key
+  , shape
+  , clearKeys
   , run
   , save
   , toQueue
@@ -26,7 +38,7 @@ import Prelude hiding (flip)
 
 import Canon as Canon
 import Data.Array as Array
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), isNothing)
 import Data.String (trim)
 import Effect.Aff.Class (class MonadAff)
 import Effect.Class (liftEffect)
@@ -39,9 +51,11 @@ import Rule (Rule)
 import Rule as Rule
 import Types (Conn(..), M, PlArm(..), QueuePane(..))
 import Web.Event.Event (Event, preventDefault)
+import Wheel as Wheel
 
--- | A field of the rule, typed in. What the rule last found is no
--- | longer what it finds.
+-- | A field of the rule, typed in. The rule has changed, which
+-- | `smartTick` records: an answer still on its way was to the rule as
+-- | it was, and is dropped when it lands (run).
 -- |
 -- | The field `like` is a file, and is not typed: it is set from a row
 -- | of the queue or of a playlist ("Similar", RowView.bulk). Setting it
@@ -52,41 +66,68 @@ set :: forall o m. MonadAff m => String -> String -> M o m Unit
 set "like" file
   | file /= "" = do
       Playlists.setPane PaneSmart
-      H.modify_ _ { smart = Rule.alike file, smartName = "", smartHits = Nothing, smartNote = Nothing }
+      H.modify_ \st -> st { smart = Rule.alike file, smartName = "", smartHits = Nothing, smartNote = Nothing, smartAnchor = Nothing, smartTick = st.smartTick + 1 }
       run
-set field v = H.modify_ \st -> st
-  { smart = case field of
-      "who" -> st.smart { who = v }
-      "q" -> st.smart { q = v }
-      "from" -> st.smart { from = v }
-      "to" -> st.smart { to = v }
-      "limit" -> st.smart { limit = v }
-      "order" -> st.smart { order = v }
-      "bpmFrom" -> st.smart { bpmFrom = v }
-      "bpmTo" -> st.smart { bpmTo = v }
-      "keys" -> st.smart { keys = v }
-      "like" -> st.smart { like = v }
-      _ -> st.smart
-  , smartHits = Nothing
-  , smartNote = Nothing
-  }
+set field v = changed \r -> case field of
+  "who" -> r { who = v }
+  "q" -> r { q = v }
+  "from" -> r { from = v }
+  "to" -> r { to = v }
+  "limit" -> r { limit = v }
+  "order" -> r { order = v }
+  "bpmFrom" -> r { bpmFrom = v }
+  "bpmTo" -> r { bpmTo = v }
+  "keys" -> r { keys = v }
+  "like" -> r { like = v }
+  _ -> r
 
 -- | A switch of the rule, flipped.
 flip :: forall o m. String -> M o m Unit
-flip field = H.modify_ \st -> st
-  { smart = case field of
-      "lossless" -> st.smart { lossless = not st.smart.lossless }
-      "identified" -> st.smart { identified = not st.smart.identified }
-      "once" -> st.smart { once = not st.smart.once }
-      "desc" -> st.smart { desc = not st.smart.desc }
-      "byKey" -> st.smart { byKey = not st.smart.byKey }
-      "byTempo" -> st.smart { byTempo = not st.smart.byTempo }
-      "byGenre" -> st.smart { byGenre = not st.smart.byGenre }
-      "byTimbre" -> st.smart { byTimbre = not st.smart.byTimbre }
-      _ -> st.smart
-  , smartHits = Nothing
-  , smartNote = Nothing
-  }
+flip field = changed \r -> case field of
+  "lossless" -> r { lossless = not r.lossless }
+  "identified" -> r { identified = not r.identified }
+  "once" -> r { once = not r.once }
+  "desc" -> r { desc = not r.desc }
+  "byKey" -> r { byKey = not r.byKey }
+  "byTempo" -> r { byTempo = not r.byTempo }
+  "byGenre" -> r { byGenre = not r.byGenre }
+  "byTimbre" -> r { byTimbre = not r.byTimbre }
+  _ -> r
+
+-- | The rule, changed. What it last found stays shown until what it
+-- | now finds arrives.
+changed :: forall o m. (Rule -> Rule) -> M o m Unit
+changed f = H.modify_ \st -> st { smart = f st.smart, smartNote = Nothing, smartTick = st.smartTick + 1 }
+
+-- | A key pressed on the wheel: into the rule's keys, or out of them.
+-- | It becomes the key the patterns are laid around (shape); taken out,
+-- | the last key still chosen is that key instead.
+key :: forall o m. String -> M o m Unit
+key raw = case Wheel.parse raw of
+  Nothing -> pure unit
+  Just k -> do
+    changed \r -> r { keys = Wheel.written (Wheel.toggled k (Wheel.read r.keys)) }
+    H.modify_ \st ->
+      let
+        keys = Wheel.read st.smart.keys
+      in
+        st { smartAnchor = map Wheel.label (if Array.elem k keys then Just k else Array.last keys) }
+
+-- | A pattern of keys, laid around the key last pressed: the rule's
+-- | keys become that pattern. With no key pressed there is nothing to
+-- | lay it around, and nothing happens.
+shape :: forall o m. String -> M o m Unit
+shape id = do
+  anchor <- H.gets \st -> st.smartAnchor >>= Wheel.parse
+  case anchor, Wheel.shapeOf id of
+    Just k, Just s -> changed \r -> r { keys = Wheel.written (Array.nub (s.keys k)) }
+    _, _ -> pure unit
+
+-- | No key: the rule takes every key again.
+clearKeys :: forall o m. M o m Unit
+clearKeys = do
+  changed _ { keys = "" }
+  H.modify_ _ { smartAnchor = Nothing }
 
 note :: forall o m. String -> M o m Unit
 note n = H.modify_ _ { smartNote = Just n, smartBusy = false }
@@ -100,27 +141,34 @@ asked rule want = do
       note "This player names no catalog, and a smart playlist is made from one."
       pure Nothing
     Just p -> do
-      H.modify_ _ { smartBusy = true }
+      -- Counted, not switched: a rule changed while one answer is on
+      -- its way asks again, and the builder is busy until the last of
+      -- them has landed.
+      H.modify_ \st -> st { smartAsks = st.smartAsks + 1, smartBusy = true }
       got <- H.liftAff (Canon.queryRaw p (Rule.body rule want))
-      H.modify_ _ { smartBusy = false }
-      when (got == Nothing) (note "The catalog did not answer.")
+      H.modify_ \st -> st { smartAsks = max 0 (st.smartAsks - 1), smartBusy = st.smartAsks > 1 }
+      when (isNothing got) (H.modify_ _ { smartNote = Just "The catalog did not answer." })
       pure got
 
 -- | How many rows of a result the builder shows.
 previewRows :: Int
 previewRows = 200
 
--- | Run the rule and show the start of what it finds.
+-- | Run the rule and show the start of what it finds. An answer to a
+-- | rule that was changed while the catalog was working it out is
+-- | dropped: the answer to the rule as it now stands is already asked
+-- | for or about to be.
 run :: forall o m. MonadAff m => M o m Unit
 run = do
-  rule <- H.gets _.smart
-  got <- asked rule previewRows
-  case got of
+  before <- H.get
+  got <- asked before.smart previewRows
+  now <- H.gets _.smartTick
+  when (now == before.smartTick) case got of
     Nothing -> pure unit
     Just page -> H.modify_ _
-      { smartHits = Just { total: page.total, songs: page.songs }
+      { smartHits = Just { total: page.total, songs: page.songs, facts: page.facts }
       , smartNote =
-          if page.total == 0 then Just (if needsSound rule then "Nothing matches this rule. Tempo, key and likeness only find recordings the catalog has analysed, and a file is like nothing until its own recording has been." else "Nothing matches this rule.")
+          if page.total == 0 then Just (if needsSound before.smart then "Nothing matches this rule. Tempo, key and likeness only find recordings the catalog has analysed, and a file is like nothing until its own recording has been." else "Nothing matches this rule.")
           else if page.total > Rule.most then Just ("This matches " <> show page.total <> " tracks. A playlist takes the first " <> show Rule.most <> ".")
           else Nothing
       }
@@ -194,7 +242,7 @@ open name = do
   case Marks.ruleOf st name >>= Rule.decode of
     Just rule -> do
       Playlists.setPane PaneSmart
-      H.modify_ _ { smart = rule, smartName = name, smartHits = Nothing, smartNote = Nothing }
+      H.modify_ \s -> s { smart = rule, smartName = name, smartHits = Nothing, smartNote = Nothing, smartAnchor = map Wheel.label (Array.last (Wheel.read rule.keys)), smartTick = s.smartTick + 1 }
       -- And shown at work, so the builder opens on what the rule finds
       -- now with the save field under it.
       run

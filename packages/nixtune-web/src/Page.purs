@@ -22,6 +22,7 @@ import Library (libraryView)
 import Marks as Marks
 import Mpd (PlayState(..))
 import Mpd as Mpd
+import NowView (nowInfo)
 import Player (display, playerBar, qualityBadges, record, seekRow)
 import PlaylistView as PlaylistView
 import Reorder (drawn, lifted, rowRef, rowStyle)
@@ -165,14 +166,19 @@ nowPlaying st =
 -- | The record that is playing, large, beside the queue on a screen
 -- | wide enough to have room beside it: the sleeve with its disc out and
 -- | turning, as in the bar, the half of the disc out of the sleeve
--- | blurring as the track plays (Player.record), and the title and the
--- | artist and album as the player's display shows them.
+-- | blurring as the track plays (Player.record), the title and the
+-- | artist and album as the player's display shows them, and under
+-- | those everything else known about the track: its tags, what the
+-- | decoder is producing, and its tempo and key with the key of what
+-- | plays next (NowView).
 deck :: forall m. State -> H.ComponentHTML Action () m
 deck st =
   HH.div [ cls "deck" ]
     [ record "big" st
     , HH.div [ cls "deck-title" ] [ display st _.title (maybe "" Mpd.songTitle st.current) ]
     , HH.div [ cls "deck-line" ] [ display st _.line (maybe "" Mpd.songLine st.current) ]
+    -- And everything else that is known about it (NowView).
+    , nowInfo st
     ]
 
 -- | Clear the queue, in two presses. MPD has no undo for `clear`, and a
@@ -285,7 +291,9 @@ queueView st = case st.role, st.pane of
             ]
           else []
         )
-          <> [ rowBody, gradeBadge s, HH.span [ cls "time" ] [ HH.text (if s.duration > 0.0 then Mpd.clock s.duration else "") ] ]
+          <> [ rowBody ]
+          <> RowView.sound st (if i > 0 then Array.index st.queue (i - 1) else Nothing) s
+          <> [ gradeBadge s, HH.span [ cls "time" ] [ HH.text (if s.duration > 0.0 then Mpd.clock s.duration else "") ] ]
           <> (if partyOn st then [ vetoButton st s ] else [])
           <>
             ( if st.role == Host then
@@ -342,16 +350,8 @@ queueView st = case st.role, st.pane of
     -- them ticks the row (RowView).
     rowBody =
       if st.role == Host then RowView.body i rowInner
-      else HH.div [ cls "grow" ] rowInner
-    rowInner =
-      [ HH.div [ cls "title" ] [ HH.text (Mpd.songTitle s) ]
-      , HH.div [ cls "line" ]
-          [ HH.text
-              ( joinWith " · "
-                  (Array.filter (_ /= "") [ Mpd.songLine s, maybe "" (\w -> "added by " <> w) (whoAdded st s.file) ])
-              )
-          ]
-      ]
+      else HH.div [ cls "grow words" ] rowInner
+    rowInner = RowView.words s (maybe "" (\w -> "added by " <> w) (whoAdded st s.file))
 
 -- | A sound's loudness, 0 to 1, as its fade has brought it: equal power,
 -- | as the deck crossfades.
@@ -436,7 +436,12 @@ qrView st =
       ]
   ]
 
-errorView :: forall w i. Maybe String -> HH.HTML w i
+-- | The notice at the foot of the page. A press takes it away; one
+-- | about a single request goes by itself after a few seconds
+-- | (Main.fault).
+errorView :: forall w. Maybe String -> HH.HTML w Action
 errorView = case _ of
-  Just e -> HH.p [ cls "error" ] [ HH.text e ]
+  Just e ->
+    HH.p [ cls "error", HP.title "Press to dismiss", HE.onClick \_ -> DismissError ]
+      [ HH.span [ cls "error-text" ] [ HH.text e ], HH.span [ cls "error-x" ] [ iconSized "sm" "x" ] ]
   Nothing -> HH.text ""

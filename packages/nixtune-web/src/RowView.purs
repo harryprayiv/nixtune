@@ -10,6 +10,8 @@
 module RowView
   ( tick
   , body
+  , words
+  , sound
   , marks
   , bulk
   , playButton
@@ -20,7 +22,12 @@ import Prelude
 
 import Data.Array (elem, length, null)
 import Data.Array as Array
-import Data.Maybe (Maybe(..), isJust)
+import Data.Int as Int
+import Data.Maybe (Maybe(..), fromMaybe, isJust, maybe)
+import Data.String (joinWith)
+import Facts as Facts
+import Mpd (Song)
+import Mpd as Mpd
 import Halogen as H
 import Halogen.HTML as HH
 import Halogen.HTML.Events as HE
@@ -28,6 +35,8 @@ import Halogen.HTML.Properties as HP
 import Marks as Marks
 import Types (Action(..), State)
 import Ui (classes, cls, iconSized)
+import Wheel as Wheel
+import WheelView as WheelView
 
 -- | A row's tick box. The click is read with its shift key, which a
 -- | change event does not carry.
@@ -43,7 +52,70 @@ tick st i =
 
 -- | A row's words, which tick it.
 body :: forall m. Int -> Array (H.ComponentHTML Action () m) -> H.ComponentHTML Action () m
-body i = HH.div [ cls "grow", HP.style "cursor:default;min-width:0", HE.onClick (PickRow i) ]
+body i = HH.div [ cls "grow words", HP.style "cursor:default;min-width:0", HE.onClick (PickRow i) ]
+
+-- | What a row says of its track, for a narrow list and for a wide one
+-- | at once; index.html shows the one that fits.
+-- |
+-- | Narrow, a row is two lines: the title over the artist and album,
+-- | which wrap between words when they have to. Wide, a row is one line
+-- | of three cells, title, artist, album with its year, each cut short
+-- | with an ellipsis where it does not fit and carrying the whole text
+-- | as its title, so every row is the same height and the eye can run
+-- | down a column. Wide rows used to be the two lines stretched across
+-- | the screen, breaking a long title in the middle of a word.
+-- |
+-- | `extra` is anything more to say on the second line: who added it.
+words :: forall w i. Song -> String -> Array (HH.HTML w i)
+words s extra =
+  [ HH.div [ cls "title", HP.title title ] [ HH.text title ]
+  , HH.div [ cls "line" ] [ HH.text (joinWith " · " (Array.filter (_ /= "") [ Mpd.songLine s, extra ])) ]
+  , HH.div [ cls "c-artist", HP.title artist ] [ HH.text artist ]
+  , HH.div [ cls "c-album", HP.title album ] [ HH.text album ]
+  ]
+  where
+  title = Mpd.songTitle s
+  artist = joinWith " · " (Array.filter (_ /= "") [ fromMaybe "" s.artist, extra ])
+  album = fromMaybe "" s.album <> maybe "" (\y -> if isJust s.album then "  (" <> y <> ")" else y) (Mpd.songYear s)
+
+-- | A row's tempo and key, as the catalog has them (Facts), when it
+-- | does. The key is a chip in its colour on the Camelot wheel. Before
+-- | it is a mark that is lit when this track's key mixes with the key
+-- | of the track above it (`before`, when there is one): the same key,
+-- | its relative, or one place round the wheel. A run of lit marks down
+-- | a queue is a run of changes that blend.
+-- |
+-- | The two cells are always there, empty when nothing is known, so the
+-- | columns of every row line up.
+sound :: forall w i. State -> Maybe Song -> Song -> Array (HH.HTML w i)
+sound st before s =
+  [ HH.span [ cls "bpm", HP.title "Tempo, in beats a minute" ] [ HH.text (maybe "" (\b -> show (Int.round b)) (fact >>= _.bpm)) ]
+  , HH.span [ cls "keycell" ]
+      ( case key of
+          Nothing -> []
+          Just k ->
+            [ HH.span
+                [ classes ([ "mix" ] <> mixed)
+                , HP.title (maybe "" (\b -> "From the track above: " <> Wheel.blendWords b) how)
+                ]
+                []
+            , WheelView.keyChip k ("Key: " <> Wheel.label k <> ", " <> Wheel.name k)
+            ]
+      )
+  ]
+  where
+  fact = Facts.factOf st s.file
+  key = fact >>= _.key >>= Wheel.parse
+  above = before >>= \b -> Facts.factOf st b.file >>= _.key >>= Wheel.parse
+  how = Wheel.blend <$> above <*> key
+  mixed = case how of
+    Just Wheel.Same -> [ "on" ]
+    Just Wheel.Relative -> [ "on" ]
+    Just Wheel.Step -> [ "on" ]
+    Just Wheel.Diagonal -> [ "near" ]
+    Just Wheel.Lift -> [ "lift" ]
+    Just Wheel.Apart -> [ "off" ]
+    Nothing -> []
 
 -- | A bar for each saved playlist the file is in, in that playlist's
 -- | colour.
