@@ -4,6 +4,7 @@ module MpdLinkSpec (spec) where
 
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.STM
+import Control.Exception (SomeException, finally, try)
 import Control.Monad (forever, void)
 import Data.ByteString.Char8 qualified as B
 import Network.Socket
@@ -13,8 +14,16 @@ import Nixtune.Deck.MpdLink (Addr (..), spawnWorkerWith)
 import Test.Hspec
 
 -- | A pretend MPD: OK to everything but "previous", a status when
--- asked, and it remembers every line it was sent. `hangUp` closes every client it
--- has, from its own side, without a word.
+-- asked, and it remembers every line it was sent. `hangUp` ends every
+-- client it has, from its own side, without a word.
+--
+-- A socket is closed only by the thread that reads it. `hangUp` shuts
+-- the connection down, which the client sees as MPD going away and the
+-- reading thread sees as the end of its stream; that thread then
+-- closes the socket. Closing it from another thread while the reader
+-- waits takes the descriptor from under the wait, and the runtime
+-- prints "threadWait: invalid argument (Bad file descriptor)" into the
+-- test's output for a thread nobody was watching.
 data Fake = Fake
   { fakePort :: Int
   , fakeSeen :: TVar [B.ByteString]
@@ -33,7 +42,7 @@ fake = do
   void $ forkIO $ forever $ do
     (cs, _) <- accept s
     atomically (modifyTVar' clients (cs :))
-    void $ forkIO $ do
+    void $ forkIO $ quietly $ flip finally (quietly (close cs)) $ do
       c <- wrap cs
       sendLines c ["OK MPD 0.24.0"]
       let loop inList = do
@@ -48,13 +57,19 @@ fake = do
                   _ | inList -> loop True
                   ("status" : _) -> sendLines c ["state: play", "songid: 5", "OK"] >> loop False
                   -- Read, and then gone without an answer.
-                  ["previous"] -> shutdown cs ShutdownBoth >> close cs
+                  ["previous"] -> shutdown cs ShutdownBoth
                   _ -> sendLines c ["OK"] >> loop False
       loop False
   let hang = do
         cs <- atomically (swapTVar clients [])
-        mapM_ (\c -> shutdown c ShutdownBoth >> close c) cs
+        -- One that has already ended is closed, and refuses this.
+        mapM_ (\c -> quietly (shutdown c ShutdownBoth)) cs
   pure (Fake (fromIntegral port) seen hang)
+
+-- | Run something whose failure is not the test's business: a client
+-- that went first.
+quietly :: IO () -> IO ()
+quietly act = void (try act :: IO (Either SomeException ()))
 
 -- | The next event the worker posts, or Nothing after two seconds.
 next :: TQueue Event -> IO (Maybe Event)
