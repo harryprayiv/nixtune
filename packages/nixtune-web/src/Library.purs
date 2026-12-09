@@ -244,7 +244,7 @@ songRow s =
 -- | THE DIVIDERS. Between two columns that sit side by side there is a
 -- | divider to drag, and under the columns another. Dragging one moves
 -- | space between the two things it separates and leaves everything else
--- | as it was (Browse.shiftWidths, Main.DragDivider). The sizes are flex
+-- | as it was (Browse.shiftWidths, Arranging.dividerDragged). The sizes are flex
 -- | weights set inline from the state, so the stylesheet still decides
 -- | what a narrow screen does: stacked, the weights of columns that are
 -- | not drawn count for nothing.
@@ -554,7 +554,7 @@ gridOf st = "column-gap:0;padding-left:.3rem;padding-right:.3rem;grid-template-c
 -- | nothing sorts, because MPD cannot.
 -- |
 -- | An edge of every heading but one is a handle: dragged, it sizes
--- | that column (Main.GrabProp). The one without is the column that
+-- | that column (Arranging.propGrabbed). The one without is the column that
 -- | stretches (Props.stretch). A column before it has its handle on the
 -- | right and a column after it on the left, so the edge stays under
 -- | the pointer.

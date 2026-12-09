@@ -41,7 +41,10 @@
 -- |   Core.purs     what the page does, as a function of a message and
 -- |                 the state: Flow (what a rule is written with), Heard
 -- |                 (what the player and deck say), Deeds (what the
--- |                 listener does). This module carries its steps out.
+-- |                 listener does), and the rest Core.purs lists. This
+-- |                 module carries its steps out, and writes the state
+-- |                 itself only for what it alone holds: the sockets
+-- |                 and the listeners of a drag.
 -- |   Reorder.purs  dragging a queue row
 -- |   Art.purs      cover images from the library
 -- |   Nick.purs     the role and the guest nickname
@@ -83,18 +86,18 @@ module Main (main) where
 
 import Prelude
 
-import Browse (Browser, axisOrder, emptyBrowser, minShare, shiftWidths, shownAxes)
+import Browse (axisOrder, emptyBrowser)
 import Cache as Cache
 import Canon as Canon
 import Caps as Caps
-import Data.Array (elem, filter, length, snoc, uncons)
+import Data.Array (length, snoc, uncons)
 import Data.Array as Array
 import Control.Monad.Except (runExcept)
 import Data.Either (Either(..), hush)
 import Foreign (readString)
 import Data.Foldable (for_)
 import Data.Int (toNumber)
-import Data.Maybe (Maybe(..), fromMaybe, isJust, isNothing, maybe)
+import Data.Maybe (Maybe(..), isJust, isNothing, maybe)
 import Data.String (trim)
 import Data.String as String
 import Data.Traversable (sequence, traverse)
@@ -117,7 +120,7 @@ import Lock as Lock
 import Net (connect, connectDeck, connectYoutube, deckSend, linkOf, liveLink, modifyLink, pushLine, reopen, send, sendList, setLink, socketUrl, takeBlock, takeLines)
 import Nick (nicknameFor, roleFromPath)
 import Page (render)
-import Reorder (dragTarget, edgePull, rowMiddles, rowRef)
+import Reorder (edgePull, rowMiddles, rowRef)
 import Rooms as Rooms
 import RowOps as RowOps
 import Types
@@ -130,24 +133,21 @@ import Types
   , Role(..)
   , View(..)
   , browserRef
-  , colSwapPx
   , columnsRef
   , headRef
   , keepaliveMs
   , colRef
   , pageRef
   , tracksRef
-  , propFloor
   , idleCommand
   , initial
   , isQuiet
-  , stretchFloor
   )
 import Props as Props
 import Web.DOM.Element as Element
 import Web.DOM.HTMLCollection as HTMLCollection
 import Web.DOM.ParentNode as ParentNode
-import Web.Event.Event (EventType(..), preventDefault, target)
+import Web.Event.Event (Event, EventType(..), preventDefault, target)
 import Web.HTML (window)
 import Web.HTML.HTMLDocument as HTMLDocument
 import Web.HTML.Window (document, innerHeight)
@@ -197,20 +197,11 @@ perform = case _ of
         browser <- liftEffect (Layout.restore (emptyBrowser (toNumber height)))
         table <- liftEffect (Layout.restoreProps { shown: Props.defaults, widths: [] })
         locked <- liftEffect Lock.restore
-        H.modify_ _ { caps = Just caps, role = role, nickname = nick, browser = browser, props = table.shown, propWidths = table.widths, locked = locked }
-        connect Cmd
-        connect Idle
-        connect Lib
-        for_ caps.volumePath connectDeck
-        for_ caps.youtubePath connectYoutube
         { emitter, listener } <- liftEffect HS.create
         _ <- liftEffect (setInterval 1000 (HS.notify listener Tick))
         _ <- liftEffect (setInterval keepaliveMs (HS.notify listener Keepalive))
         void (H.subscribe emitter)
-        -- The host has no Now playing view; what it showed is in the
-        -- bar. The host's page opens on the queue. The requests this
-        -- makes are held until the command connection has greeted.
-        when (role == Host) (drive (Core.ViewOpened Queue))
+        drive (Core.Began { caps, role, nickname: nick, browser, props: table.shown, widths: table.widths, locked })
         void (H.subscribe (HQE.eventListener (EventType "resize") (Window.toEventTarget win) (const (Just Measure))))
   Opened _ _ -> pure unit
   -- Only the socket the connection is actually using closing means the
@@ -269,47 +260,31 @@ perform = case _ of
   -- silently dropped.
   CommitVolume -> drive Core.LevelCommitted
   VolumeKey k -> when (k == "Enter") (drive Core.LevelCommitted)
+  -- The drags (Arranging). A handler here reads what only the page can
+  -- say (where the pointer is, how big a box is, where the rows are)
+  -- and, when the core has taken the grab, listens on the document for
+  -- the rest of it: a finger that outruns what it holds still steers
+  -- the drag, and a pointer released anywhere at all ends it. A pointer
+  -- event is a mouse event, so one pair of handlers covers a mouse, a
+  -- finger and a stylus. preventDefault stops a drag being read as a
+  -- text selection; touch-action on a handle stops it being read as a
+  -- scroll.
   GrabRow i ev -> do
     st <- H.get
-    let
-      -- The queue's rows, or the open playlist's: the two are never on
-      -- the page at once, and both carry the same row refs.
-      rows = RowOps.shown st
-    -- A pointer event is a mouse event, so one pair of handlers covers a
-    -- mouse, a finger and a stylus. preventDefault stops the drag being
-    -- read as a text selection; touch-action on the handle stops it
-    -- being read as a scroll.
-    for_ (MouseEvent.fromEvent ev) \me -> when (isNothing st.drag && rows > 1) do
+    for_ (MouseEvent.fromEvent ev) \me -> when (isNothing st.drag && RowOps.shown st > 1) do
       liftEffect (preventDefault ev)
-      mids <- rowMiddles rows
-      when (length mids == rows) do
-        doc <- liftEffect (window >>= document)
-        let
-          target = HTMLDocument.toEventTarget doc
-          y = toNumber (MouseEvent.clientY me)
-          at j = fromMaybe 0.0 (Array.index mids j)
-          advance = case Array.index mids (i + 1), Array.index mids (i - 1) of
-            Just below, _ -> below - at i
-            _, Just above -> at i - above
-            _, _ -> 0.0
-        -- Listened for on the document, not the row: a finger that
-        -- outruns the row still steers the drag, and a pointer released
-        -- anywhere at all ends it.
-        move <- H.subscribe (HQE.eventListener (EventType "pointermove") target (Just <<< DragRow))
-        up <- H.subscribe (HQE.eventListener (EventType "pointerup") target (const (Just DropRow)))
-        off <- H.subscribe (HQE.eventListener (EventType "pointercancel") target (const (Just DropRow)))
-        scroll <- viewScroll
-        H.modify_ _ { drag = Just { from: i, startY: y, y, mids, advance, subs: [ move, up, off ], scroll0: scroll, scroll } }
+      mids <- rowMiddles (RowOps.shown st)
+      scroll <- viewScroll
+      drive (Core.RowGrabbed i (toNumber (MouseEvent.clientY me)) mids scroll)
+      held <- H.gets _.drag
+      when (isJust held) do
+        listen DragRow DropRow
         void (H.fork edgeScroll)
   DragRow ev -> for_ (MouseEvent.fromEvent ev) \me ->
     drive (Core.DragMoved (toNumber (MouseEvent.clientY me)))
   -- Let go. The listeners go here, because only the page holds them;
   -- where the row lands and what MPD is told is the core's.
-  DropRow -> do
-    st <- H.get
-    for_ st.drag \d -> do
-      for_ d.subs H.unsubscribe
-      drive (Core.RowDropped d.from (dragTarget d))
+  DropRow -> unlisten *> drive Core.RowLetGo
   GripKey pos ev -> do
     rows <- H.gets RowOps.shown
     let
@@ -329,51 +304,16 @@ perform = case _ of
   Browse p -> drive (Core.FolderOpened p)
   SetMode m -> drive (Core.ModeSet m)
   -- The press that ends a drag of the button is not a toggle.
-  ToggleColumn axis -> do
-    moved <- H.gets _.colMoved
-    unless moved (drive (Core.ColumnToggled axis) *> saveLayout)
-  -- A column button dragged along its row changes places with the
-  -- button it passes, and the columns follow.
+  ToggleColumn axis -> drive (Core.ColumnToggled axis)
   GrabCol axis ev -> do
     st <- H.get
     for_ (MouseEvent.fromEvent ev) \me -> when (isNothing st.colDrag) do
-      doc <- liftEffect (window >>= document)
-      let
-        target = HTMLDocument.toEventTarget doc
-      move <- H.subscribe (HQE.eventListener (EventType "pointermove") target (Just <<< DragCol))
-      up <- H.subscribe (HQE.eventListener (EventType "pointerup") target (const (Just DropCol)))
-      off <- H.subscribe (HQE.eventListener (EventType "pointercancel") target (const (Just DropCol)))
-      H.modify_ _ { colDrag = Just { axis, start: toNumber (MouseEvent.clientX me), dx: 0.0, moved: false, subs: [ move, up, off ] } }
-  DragCol ev -> do
-    st <- H.get
-    for_ st.colDrag \d -> for_ (MouseEvent.fromEvent ev) \me -> do
-      let
-        dx = toNumber (MouseEvent.clientX me) - d.start
-        order = st.browser.order
-        at = fromMaybe 0 (Array.elemIndex d.axis order)
-        swapWith j = fromMaybe order do
-          other <- Array.index order j
-          Array.updateAt j d.axis order >>= Array.updateAt at other
-        moved = d.moved || dx > 6.0 || dx < -6.0
-      if dx > colSwapPx && at < Array.length order - 1 then do
-        modifyBrowser _ { order = swapWith (at + 1) }
-        H.modify_ _ { colDrag = Just d { start = d.start + colSwapPx, dx = dx - colSwapPx, moved = true } }
-      else if dx < negate colSwapPx && at > 0 then do
-        modifyBrowser _ { order = swapWith (at - 1) }
-        H.modify_ _ { colDrag = Just d { start = d.start - colSwapPx, dx = dx + colSwapPx, moved = true } }
-      else H.modify_ _ { colDrag = Just d { dx = dx, moved = moved } }
-  DropCol -> do
-    st <- H.get
-    for_ st.colDrag \d -> do
-      for_ d.subs H.unsubscribe
-      H.modify_ _ { colDrag = Nothing, colMoved = d.moved }
-      when d.moved do
-        drive Core.ColumnsReordered
-        saveLayout
-        -- The browser sends a click after the release; by now it has.
-        H.liftAff (delay (Milliseconds 80.0))
-        H.modify_ _ { colMoved = false }
-  ToggleLossless -> drive Core.LosslessToggled *> saveLayout
+      drive (Core.ColGrabbed axis (toNumber (MouseEvent.clientX me)))
+      listen DragCol DropCol
+  DragCol ev -> for_ (MouseEvent.fromEvent ev) \me ->
+    drive (Core.ColDragged (toNumber (MouseEvent.clientX me)))
+  DropCol -> unlisten *> drive Core.ColLetGo
+  ToggleLossless -> drive Core.LosslessToggled
   ResetLibrary -> drive Core.LibraryReset
   GrabDivider divider ev -> do
     st <- H.get
@@ -386,39 +326,16 @@ perform = case _ of
         extent <- liftEffect case divider of
           BetweenColumns _ _ -> Element.clientWidth el
           UnderColumns -> Element.clientHeight el
-        doc <- liftEffect (window >>= document)
         let
-          target = HTMLDocument.toEventTarget doc
           start = toNumber case divider of
             BetweenColumns _ _ -> MouseEvent.clientX me
             UnderColumns -> MouseEvent.clientY me
-        move <- H.subscribe (HQE.eventListener (EventType "pointermove") target (Just <<< DragDivider))
-        up <- H.subscribe (HQE.eventListener (EventType "pointerup") target (const (Just DropDivider)))
-        off <- H.subscribe (HQE.eventListener (EventType "pointercancel") target (const (Just DropDivider)))
-        when (extent > 0.0) $
-          H.modify_ _ { resize = Just { divider, start, extent, widths: st.browser.widths, split: st.browser.split, subs: [ move, up, off ] } }
-  -- Reckoned from where the drag started every time, so the divider is
-  -- always exactly as far from its start as the pointer is from its own.
-  DragDivider ev -> do
-    st <- H.get
-    for_ st.resize \r -> for_ (MouseEvent.fromEvent ev) \me -> case r.divider of
-      BetweenColumns left right -> do
-        let
-          share = (toNumber (MouseEvent.clientX me) - r.start) / r.extent
-        modifyBrowser \br -> br { widths = shiftWidths left right share (shownAxes br) r.widths }
-      UnderColumns -> do
-        let
-          share = (toNumber (MouseEvent.clientY me) - r.start) / r.extent
-        modifyBrowser _ { split = clamp minShare (1.0 - minShare) (r.split + share) }
-        -- The lists changed height, so what each has to draw changed.
-        measureLists
-  DropDivider -> do
-    st <- H.get
-    for_ st.resize \r -> do
-      for_ r.subs H.unsubscribe
-      H.modify_ _ { resize = Nothing }
-      measureLists
-      saveLayout
+        when (extent > 0.0) do
+          drive (Core.DividerGrabbed divider start extent)
+          listen DragDivider DropDivider
+  DragDivider ev -> for_ (MouseEvent.fromEvent ev) \me ->
+    drive (Core.DividerDragged (toNumber (MouseEvent.clientX me)) (toNumber (MouseEvent.clientY me)))
+  DropDivider -> unlisten *> drive Core.DividerLetGo
   -- The library's columns, track list and search are the core's
   -- (Browsing). What is read here is what only an event or the page
   -- can say: which keys were down, and where a list has scrolled to.
@@ -444,31 +361,13 @@ perform = case _ of
     top <- liftEffect (Element.scrollTop el)
     height <- liftEffect (Element.clientHeight el)
     drive (Core.TracksSeen top height)
-  -- The press that ends a drag of a column's edge is not a sort.
-  SortBy key -> do
-    moved <- H.gets _.propMoved
-    unless moved (drive (Core.SortedBy key))
-  ToggleProps -> H.modify_ \s -> s { propsOpen = not s.propsOpen }
-  -- A property switched on goes to the end of the shown ones.
-  ToggleProp key -> do
-    H.modify_ \s -> s { props = if elem key s.props then filter (_ /= key) s.props else snoc s.props key }
-    saveTable
-  -- One place earlier or later among the shown properties.
-  MoveProp key by -> do
-    H.modify_ \s -> s
-      { props = fromMaybe s.props do
-          at <- Array.elemIndex key s.props
-          other <- Array.index s.props (at + by)
-          Array.updateAt (at + by) key s.props >>= Array.updateAt at other
-      }
-    saveTable
-  ResetPropWidths -> do
-    H.modify_ _ { propWidths = [] }
-    saveTable
-  -- An edge of a property's column, grabbed in the heading row. Every
-  -- shown column is first given the width it has on the page at this
-  -- moment, so the stretching column is the only thing left that gives
-  -- and the edge under the pointer moves exactly as far as the pointer.
+  SortBy key -> drive (Core.SortedBy key)
+  ToggleProps -> drive Core.PropsToggled
+  ToggleProp key -> drive (Core.PropToggled key)
+  MoveProp key by -> drive (Core.PropMoved key by)
+  ResetPropWidths -> drive Core.PropWidthsReset
+  -- An edge of a property's column, grabbed in the heading row: the
+  -- width every heading has on the page at this moment goes with it.
   GrabProp key ev -> do
     st <- H.get
     for_ (MouseEvent.fromEvent ev) \me -> when (isNothing st.propDrag) do
@@ -477,53 +376,12 @@ perform = case _ of
       for_ box \el -> do
         cells <- liftEffect (ParentNode.children (Element.toParentNode el) >>= HTMLCollection.toArray)
         rects <- liftEffect (traverse Element.getBoundingClientRect cells)
-        let
-          shown = Props.shown st.props
-          keys = map _.key shown
-          -- One heading for each shown property, in their order.
-          measured = Array.zipWith (\k r -> { key: k, px: r.width }) keys rects
-          flex = Props.stretch shown
-          room = fromMaybe 0.0 (flex >>= Props.widthOf measured)
-          -- Before the stretching column the edge is the right one.
-          before = fromMaybe false do
-            f <- flex
-            at <- Array.elemIndex key keys
-            mid <- Array.elemIndex f keys
-            pure (at < mid)
-        for_ (Props.widthOf measured key) \width -> when (flex /= Just key) do
-          doc <- liftEffect (window >>= document)
-          let
-            target = HTMLDocument.toEventTarget doc
-            kept = filter (\w -> not (elem w.key keys)) st.propWidths
-          move <- H.subscribe (HQE.eventListener (EventType "pointermove") target (Just <<< DragProp))
-          up <- H.subscribe (HQE.eventListener (EventType "pointerup") target (const (Just DropProp)))
-          off <- H.subscribe (HQE.eventListener (EventType "pointercancel") target (const (Just DropProp)))
-          H.modify_ _
-            { propWidths = kept <> measured
-            , propDrag = Just
-                { key
-                , start: toNumber (MouseEvent.clientX me)
-                , width
-                , sign: if before then 1.0 else -1.0
-                , most: width + max 0.0 (room - stretchFloor)
-                , subs: [ move, up, off ]
-                }
-            }
-  DragProp ev -> do
-    st <- H.get
-    for_ st.propDrag \d -> for_ (MouseEvent.fromEvent ev) \me -> do
-      let
-        px = clamp propFloor (max propFloor d.most) (d.width + d.sign * (toNumber (MouseEvent.clientX me) - d.start))
-      H.modify_ \s -> s { propWidths = map (\w -> if w.key == d.key then w { px = px } else w) s.propWidths }
-  DropProp -> do
-    st <- H.get
-    for_ st.propDrag \d -> do
-      for_ d.subs H.unsubscribe
-      H.modify_ _ { propDrag = Nothing, propMoved = true }
-      saveTable
-      -- The browser sends a click after the release; by now it has.
-      H.liftAff (delay (Milliseconds 80.0))
-      H.modify_ _ { propMoved = false }
+        drive (Core.PropGrabbed key (toNumber (MouseEvent.clientX me)) (map _.width rects))
+        held <- H.gets _.propDrag
+        when (isJust held) (listen DragProp DropProp)
+  DragProp ev -> for_ (MouseEvent.fromEvent ev) \me ->
+    drive (Core.PropDragged (toNumber (MouseEvent.clientX me)))
+  DropProp -> unlisten *> drive Core.PropLetGo
   AddFilter -> drive (Core.SendPressed false)
   PlayFilter -> drive (Core.SendPressed true)
   -- One browser, one vote, per track. The tally is an MPD sticker on the
@@ -600,11 +458,6 @@ perform = case _ of
   RoomBring origin -> drive (Core.RoomBrought origin)
   RoomSilence name -> drive (Core.RoomSilenced name)
   RoomEverywhere -> drive Core.RoomsEverywhere
--- | The tag browser's layout, changed by a drag (the widths, the
--- | split, the order). Not a rule of the core: a drag reads the page as
--- | it goes.
-modifyBrowser :: forall o m. (Browser -> Browser) -> M o m Unit
-modifyBrowser f = H.modify_ \st -> st { browser = f st.browser }
 
 -- | Say that one request was refused or failed (Flow.fault).
 fault :: forall o m. MonadAff m => String -> M o m Unit
@@ -699,6 +552,10 @@ run = case _ of
     st <- H.get
     for_ (Rooms.linkOf name st) \k -> when k.ready (liftEffect (WS.sendString k.socket line))
   Core.SaveLock on -> liftEffect (Lock.save on)
+  Core.SaveLayout -> H.gets _.browser >>= (liftEffect <<< Layout.save)
+  Core.SaveTable -> do
+    st <- H.get
+    liftEffect (Layout.saveProps { shown: st.props, widths: st.propWidths })
 
 -- | Open a socket to one room's coordinator. This room is reached at
 -- | the address the page itself came from, so the panel works however
@@ -772,16 +629,24 @@ measureQueue = do
               r <- liftEffect (Element.getBoundingClientRect e)
               if ok { top: r.top, bottom: r.bottom } then go lo mid else go (mid + 1) hi
 
--- | Write the library's layout to the browser's store.
-saveLayout :: forall o m. MonadAff m => M o m Unit
-saveLayout = H.gets _.browser >>= (liftEffect <<< Layout.save)
+-- | Listen on the document for the rest of a drag: every move of the
+-- | pointer, and its release or its loss, which both end the drag.
+listen :: forall o m. MonadAff m => (Event -> Action) -> Action -> M o m Unit
+listen moved ended = do
+  doc <- liftEffect (window >>= document)
+  let
+    target = HTMLDocument.toEventTarget doc
+  move <- H.subscribe (HQE.eventListener (EventType "pointermove") target (Just <<< moved))
+  up <- H.subscribe (HQE.eventListener (EventType "pointerup") target (const (Just ended)))
+  off <- H.subscribe (HQE.eventListener (EventType "pointercancel") target (const (Just ended)))
+  H.modify_ _ { pointer = [ move, up, off ] }
 
--- | Write which properties the track table shows, and their widths, to
--- | the browser's store.
-saveTable :: forall o m. MonadAff m => M o m Unit
-saveTable = do
-  st <- H.get
-  liftEffect (Layout.saveProps { shown: st.props, widths: st.propWidths })
+-- | Stop listening: the drag is over.
+unlisten :: forall o m. MonadAff m => M o m Unit
+unlisten = do
+  subs <- H.gets _.pointer
+  for_ subs H.unsubscribe
+  H.modify_ _ { pointer = [] }
 
 -- | Where the scrolling view is scrolled to.
 viewScroll :: forall o m. MonadAff m => M o m Number
@@ -810,8 +675,9 @@ edgeScroll = do
         after <- liftEffect (Element.scrollTop e)
         -- Written only when the view really moved, and only if the same
         -- drag is still under way.
-        when (after /= d.scroll) $
-          H.modify_ \s -> s { drag = map (\x -> if x.startY == d.startY && x.from == d.from then x { scroll = after } else x) s.drag }
+        when (after /= d.scroll) do
+          now <- H.gets _.drag
+          when (map (\x -> { y: x.startY, from: x.from }) now == Just { y: d.startY, from: d.from }) (drive (Core.DragScrolled after))
     edgeScroll
 
 -- | Read every list of the Library view off the page and tell the core

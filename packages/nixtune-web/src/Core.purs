@@ -29,13 +29,16 @@
 -- |   Near      which rows of a long queue are drawn in full
 -- |   Youtube   the YouTube box
 -- |   Rooms     the rooms
+-- |   Arranging the start; a row carried; the library's columns, their
+-- |             order and widths; the dividers; the track table's
+-- |             columns
 -- |
 -- | Not here, and not meant to be: what only a browser can do. Main
 -- | opens the sockets and reads replies off them (Net), reads the page
--- | (where a list has scrolled to, how tall a row is), follows a drag as
--- | the pointer moves, and keeps the layout in the browser's store.
--- | Each of those either gives the core a message or runs one of its
--- | commands.
+-- | (where a list has scrolled to, how tall a row is, where the pointer
+-- | is), listens on the document for the length of a drag, and writes
+-- | the arrangement to the browser's store when asked. Each of those
+-- | either gives the core a message or runs one of its commands.
 module Core
   ( module Flow
   , module Heard
@@ -50,6 +53,7 @@ import Control.Monad.State (execState, gets)
 import Data.Maybe (Maybe(..))
 import Deeds as Deeds
 import Facts as Facts
+import Arranging as Arranging
 import Flow (Command(..), Fetch, Flow, Msg(..), RuleFor(..), Step, change, fault)
 import Heard (morphMs, voicesOf)
 import Links as Links
@@ -108,7 +112,10 @@ rule = case _ of
   TicksCleared -> Deeds.ticksCleared
   TickedRemoved -> Deeds.tickedRemoved
   TickedMoved code -> Deeds.tickedMoved code
+  RowGrabbed i y mids scroll -> Arranging.rowGrabbed i y mids scroll
   DragMoved y -> Deeds.dragMoved y
+  DragScrolled to -> Arranging.dragScrolled to
+  RowLetGo -> Arranging.rowLetGo
   RowDropped from to -> Deeds.rowDropped from to
   RowStepped pos to -> Deeds.rowStepped pos to
   LockToggled -> Deeds.lockToggled
@@ -118,15 +125,15 @@ rule = case _ of
   ValueChosen axis v shift extend -> Browsing.valueChosen axis v shift extend
   ColumnCleared axis -> Browsing.columnCleared axis
   LetterJumped axis l -> Browsing.letterJumped axis l
-  ColumnToggled axis -> Browsing.columnToggled axis
+  ColumnToggled axis -> Arranging.columnPressed axis
   ColumnsReordered -> Browsing.columnsReordered
-  LosslessToggled -> Browsing.losslessToggled
+  LosslessToggled -> Arranging.losslessPressed
   LibraryReset -> Browsing.libraryReset
   QueryTyped q -> Browsing.queryTyped q
   QueryPaused tick -> Browsing.queryPaused tick
   QueryEntered -> Browsing.queryEntered
   QueryCleared -> Browsing.queryCleared
-  SortedBy key -> Browsing.sortedBy key
+  SortedBy key -> Arranging.headingPressed key
   TrackChosen row shift extend -> Browsing.trackChosen row shift extend
   TracksUnpicked -> Browsing.tracksUnpicked
   AllTracksPicked -> Browsing.allTracksPicked
@@ -193,6 +200,22 @@ rule = case _ of
   Resized -> Links.resized
   FactsSaid sign got -> Facts.said sign got
   RowsSeen first last height -> Near.rowsSeen first last height
+  Began s -> Arranging.began s
+  ColGrabbed axis x -> Arranging.colGrabbed axis x
+  ColDragged x -> Arranging.colDragged x
+  ColLetGo -> Arranging.colLetGo
+  ColClickPassed -> Arranging.colClickPassed
+  DividerGrabbed d start extent -> Arranging.dividerGrabbed d start extent
+  DividerDragged x y -> Arranging.dividerDragged x y
+  DividerLetGo -> Arranging.dividerLetGo
+  PropsToggled -> Arranging.propsToggled
+  PropToggled key -> Arranging.propToggled key
+  PropMoved key by -> Arranging.propMoved key by
+  PropWidthsReset -> Arranging.propWidthsReset
+  PropGrabbed key x widths -> Arranging.propGrabbed key x widths
+  PropDragged x -> Arranging.propDragged x
+  PropLetGo -> Arranging.propLetGo
+  PropClickPassed -> Arranging.propClickPassed
   YtTyped t -> Youtube.typed t
   YtSubmitted -> Youtube.submitted
   YtUp -> Youtube.up

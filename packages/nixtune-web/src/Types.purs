@@ -138,7 +138,6 @@ type ColDrag =
   , start :: Number
   , dx :: Number
   , moved :: Boolean
-  , subs :: Array H.SubscriptionId
   }
 
 -- | Kissaten mode's settings: how long a crossfade takes, in
@@ -166,7 +165,6 @@ type PropDrag =
   , width :: Number
   , sign :: Number
   , most :: Number
-  , subs :: Array H.SubscriptionId
   }
 
 type Resize =
@@ -175,7 +173,6 @@ type Resize =
   , extent :: Number
   , widths :: Widths
   , split :: Number
-  , subs :: Array H.SubscriptionId
   }
 
 -- | A read that is asked for again every time something changes, kept to
@@ -344,7 +341,6 @@ type Link =
 -- |   startY   where the pointer went down, and where it is now
 -- |   mids     the vertical middle of every row, at the moment of grabbing
 -- |   advance  how far a displaced row moves: one row plus the gap
--- |   subs     the document listeners that run for the length of the drag
 -- |   scroll0  where the view was scrolled to at the grab, and where it is
 -- |   scroll   now: a drag held near an edge scrolls the view, and the
 -- |            row has then travelled by the scroll as well as the finger
@@ -354,7 +350,6 @@ type Drag =
   , y :: Number
   , mids :: Array Number
   , advance :: Number
-  , subs :: Array H.SubscriptionId
   , scroll0 :: Number
   , scroll :: Number
   }
@@ -440,6 +435,10 @@ type State =
   -- The queue row under the finger, while one is being dragged. In an
   -- open playlist the same drag moves that playlist's rows.
   , drag :: Maybe Drag
+  -- The document listeners that run for the length of whichever drag
+  -- is under way (a row, a column's button, a divider, a column's
+  -- edge). Main's alone: it starts them and ends them.
+  , pointer :: Array H.SubscriptionId
   -- The host's Queue view: which pane is up, the playlists saved on the
   -- player, the tracks of the open one, the save-as and rename fields,
   -- a replace or delete waiting for its second press (numbered like
@@ -626,6 +625,7 @@ initial =
   , clearArmed: Nothing
   , clearTick: 0
   , drag: Nothing
+  , pointer: []
   , pane: PaneQueue
   , saved: []
   , plSongs: []

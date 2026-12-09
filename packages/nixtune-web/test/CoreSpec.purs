@@ -18,7 +18,7 @@ import Mpd as Mpd
 import Browse (Axis(..), TagValue, columnOf)
 import Canon as Canon
 import Data.Tuple (Tuple(..))
-import Types (Link, BarTab(..), BrowseMode(..), Conn(..), Dest(..), QueuePane(..), Req(..), Role(..), State, View(..), VoiceState(..), initial)
+import Types (Divider(..), Link, BarTab(..), BrowseMode(..), Conn(..), Dest(..), QueuePane(..), Req(..), Role(..), State, View(..), VoiceState(..), initial)
 import Unsafe.Coerce (unsafeCoerce)
 
 -- | A case: its name, and whether it held.
@@ -58,6 +58,8 @@ handed r = catMaybes (map name r.commands)
     ToRoom n l -> Just (n <> ": " <> l)
     ToHelper l -> Just ("helper: " <> l)
     MeasureLists -> Just "lists"
+    SaveLayout -> Just "save layout"
+    SaveTable -> Just "save table"
     _ -> Nothing
 
 -- | The delays a step starts, each with the morph it ends, if it ends one.
@@ -263,6 +265,9 @@ isSendLib :: Command -> Boolean
 isSendLib = case _ of
   Send Lib _ _ -> true
   _ -> false
+
+about :: Number -> Number -> Boolean
+about a b = a - b < 0.0001 && b - a < 0.0001
 
 -- | The lines a step sends on the idle connection.
 idleSent :: Step -> Array String
@@ -1068,6 +1073,86 @@ cases =
       r = step RoomsEverywhere inRooms
     in
       check "everywhere asks every other room to follow this one" (handed r == [ "lab: follow kitchen" ])
+  -- ---- how the page is arranged, and the drags (Arranging) ----
+  , case (withCatalog host).caps of
+      Nothing -> check "the fixture has capabilities" false
+      Just caps ->
+        let
+          start role = { caps: caps { volumePath = Just "/volume" }, role, nickname: "ann", browser: initial.browser { split = 0.4 }, props: [ "title" ], widths: [], locked: true }
+          h = step (Began (start Host)) initial
+          g = step (Began (start Guest)) initial
+        in
+          check "the page begins by opening every connection, the deck's only where there is one, and the host's opens on the queue" (take 4 (handed h) == [ "connect cmd", "connect idle", "connect lib", "connect deck" ] && h.state.view == Queue && has "playlistinfo" (sent h) && h.state.locked && h.state.browser.split == 0.4 && h.state.props == [ "title" ] && handed g == [ "connect cmd", "connect idle", "connect lib", "connect deck" ] && g.state.nickname == "ann" && null (sent g))
+  , let
+      st = queued 4 onQueue
+      held = step (RowGrabbed 1 100.0 [ 50.0, 100.0, 150.0, 200.0 ] 0.0) st
+      carried = run [ DragMoved 160.0, RowLetGo ] held.state
+      short = step (RowGrabbed 1 100.0 [ 50.0, 100.0 ] 0.0) st
+      second' = step (RowGrabbed 2 150.0 [ 50.0, 100.0, 150.0, 200.0 ] 0.0) held.state
+    in
+      check "a row grabbed with every row measured is held, carried a row and a bit and let go it moves one place, and a second grab is ignored" (map _.advance held.state.drag == Just 50.0 && sent carried == [ "move 1 2" ] && isNothing carried.state.drag && isNothing short.state.drag && map _.from second'.state.drag == Just 1)
+  , let
+      st = queued 4 onQueue
+      held = step (RowGrabbed 1 100.0 [ 50.0, 100.0, 150.0, 200.0 ] 20.0) st
+      r = run [ DragScrolled 130.0, RowLetGo ] held.state
+    in
+      check "a held row the view scrolls under has travelled by the scroll" (sent r == [ "move 1 3" ])
+  , let
+      r = step (ColumnToggled AxGenre) lib0
+      after = step (ColumnToggled AxGenre) (lib0 { colMoved = true })
+      loss = step LosslessToggled lib0
+    in
+      check "a column's button shows or hides it and the arrangement is kept, but the press that ends a drag of the button does nothing" (r.state.browser.hidden /= lib0.browser.hidden && has "save layout" (handed r) && after.state.browser.hidden == lib0.browser.hidden && null (handed after) && loss.state.browser.lossless && has "save layout" (handed loss))
+  , let
+      held = step (ColGrabbed AxArtist 100.0) lib0
+      over = step (ColDragged 150.0) held.state
+      let' = step ColLetGo over.state
+      passed = step ColClickPassed let'.state
+      wiggle = run [ ColGrabbed AxArtist 100.0, ColDragged 103.0, ColLetGo ] lib0
+    in
+      check "a column's button dragged past its neighbour changes places with it; the order is kept and the click after the release ignored; a press that barely moved is still a press" (over.state.browser.order == [ AxGenre, AxAlbum, AxArtist ] && let'.state.colMoved && isNothing let'.state.colDrag && has "save layout" (handed let') && waits let' == [ 80 ] && not passed.state.colMoved && not wiggle.state.colMoved && null (handed wiggle) && wiggle.state.browser.order == lib0.browser.order)
+  , let
+      held = step (DividerGrabbed UnderColumns 300.0 600.0) lib0
+      down = step (DividerDragged 0.0 360.0) held.state
+      far = step (DividerDragged 0.0 3000.0) held.state
+      let' = step DividerLetGo down.state
+      none = step (DividerGrabbed UnderColumns 300.0 0.0) lib0
+    in
+      check "the divider under the columns moves as far as the pointer, within its limits, the lists are measured as it goes and the split is kept at the end" (about (down.state.browser.split - lib0.browser.split) 0.1 && handed down == [ "lists" ] && about far.state.browser.split 0.85 && isNothing let'.state.resize && handed let' == [ "lists", "save layout" ] && isNothing none.state.resize)
+  , let
+      held = step (DividerGrabbed (BetweenColumns AxArtist AxAlbum) 400.0 800.0) (lib0 { browser = lib0.browser { hidden = [] } })
+      r = step (DividerDragged 480.0 0.0) held.state
+      w = r.state.browser.widths
+    in
+      check "a divider between two columns gives to one what it takes from the other" (w.artist > 1.0 && w.album < 1.0 && about (w.artist + w.album) 2.0 && w.genre == 1.0)
+  , let
+      on = step (PropToggled "bpm") host
+      off = step (PropToggled "bpm") on.state
+      moved = step (PropMoved "title" 1) host
+      edge = step (PropMoved "num" (-1)) host
+      reset = step PropWidthsReset (host { propWidths = [ { key: "year", px: 90.0 } ] })
+    in
+      check "a property switched on goes to the end, one moved changes places with its neighbour, and each change is kept" (on.state.props == snoc host.props "bpm" && handed on == [ "save table" ] && off.state.props == host.props && take 3 moved.state.props == [ "num", "artist", "title" ] && edge.state.props == host.props && null reset.state.propWidths && handed reset == [ "save table" ])
+  , let
+      widths = [ 40.0, 300.0, 200.0, 250.0, 60.0, 120.0, 60.0 ]
+      held = step (PropGrabbed "artist" 500.0 widths) host
+      wider = step (PropDragged 450.0) held.state
+      most = step (PropDragged 0.0) held.state
+      least = step (PropDragged 5000.0) held.state
+      before = step (PropGrabbed "num" 40.0 widths) host
+      flex = step (PropGrabbed "title" 340.0 widths) host
+      px k st = map _.px (head (filter (\w -> w.key == k) st.propWidths))
+    in
+      check "a column's edge moves with the pointer, the stretching column pays down to its floor, and the stretching column's own edge is not dragged" (map _.sign held.state.propDrag == Just (-1.0) && length held.state.propWidths == 7 && px "artist" wider.state == Just 250.0 && px "artist" most.state == Just 388.0 && px "artist" least.state == Just 36.0 && map _.sign before.state.propDrag == Just 1.0 && isNothing flex.state.propDrag)
+  , let
+      widths = [ 40.0, 300.0, 200.0, 250.0, 60.0, 120.0, 60.0 ]
+      held = step (PropGrabbed "artist" 500.0 widths) lib0
+      let' = step PropLetGo held.state
+      ignored = step (SortedBy "artist") let'.state
+      passed = step PropClickPassed let'.state
+      sorted = step (SortedBy "artist") passed.state
+    in
+      check "an edge let go keeps the widths, and the click after the release does not sort" (isNothing let'.state.propDrag && handed let' == [ "save table" ] && waits let' == [ 80 ] && isNothing ignored.state.trackSort && map _.key sorted.state.trackSort == Just "artist")
   ]
 
 main :: Effect Unit

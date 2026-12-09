@@ -3882,7 +3882,8 @@ deferred Nixtune.system             -- see: nixtune.allium
 --     Deeds  what the listener does
 --     Core   step: the rule for each message
 --   (and Browsing, P82; Sending, Saved and Builder, P83; Links,
---   Facts, Near, Youtube and Rooms, P84. Chore and `hand` went in P84.)
+--   Facts, Near, Youtube and Rooms, P84; Arranging, P85. Chore and
+--   `hand` went in P84.)
 --   Main reads what a rule needs out of the browser's event (a
 --   pointer's height, whether shift was down, which arrow) and passes
 --   plain values on. A rule never holds an event.
@@ -4191,6 +4192,95 @@ deferred Nixtune.system             -- see: nixtune.allium
 --   that drops, a Bring that never joins, a refusal from a room.
 --   CoreSpec tries the rule of each of the last three. Nothing on the
 --   Pi, blade or a phone.
+--
+-- P85  The start, the drags and the arrangement go through the same
+--      function (2026-12-09)
+--     Arranging  what Main read before anything was drawn (Began); a
+--                row of the queue or the open playlist held and
+--                carried; a column's button pressed or dragged along
+--                its row; the lossless switch; the two kinds of
+--                divider; the track table's settings, its columns'
+--                order and their edges
+--
+--   rule ADragIsThreeMessages
+--     grabbed, with what Main measured on the page at that moment (the
+--     middle of every row and the view's scroll; the pointer; the size
+--     of the box a divider divides; the width of every heading);
+--     moved, with where the pointer is; let go. The core decides
+--     whether a grab starts a drag (every row measured, more than one
+--     row, nothing already held, the stretching column's edge not
+--     dragged), and Main listens on the document only when the grab
+--     left a drag in the state.
+--   rule TheListenersAreMains
+--     the document listeners of a drag are held in `pointer`, which
+--     only Main writes. Drag, ColDrag, Resize and PropDrag no longer
+--     hold them.
+--   rule TheClickAfterARelease
+--     the browser sends a click after the release that ends a drag.
+--     For 80 ms after a column's button or a column's edge is let go
+--     (colMoved, propMoved; ColClickPassed, PropClickPassed) a press
+--     on a column's button does not toggle and a press on a heading
+--     does not sort. The two guards were in Main's handlers and are
+--     now in the rules for the press (Arranging.columnPressed,
+--     Arranging.headingPressed).
+--   rule ARuleAsksForTheArrangementToBeKept
+--     SaveLayout and SaveTable write the state's arrangement to the
+--     browser's store after the state is written. Asked for by: a
+--     column shown or hidden, the lossless switch, a reorder, a
+--     divider let go, a property on, off or moved, widths forgotten,
+--     an edge let go.
+--   Moved, with behaviour unchanged: everything above, and a row held
+--   near an edge of the view scrolling it (Main still scrolls; the
+--   core is told how far, DragScrolled).
+--   Removed, because the core holds what they did: Main.saveLayout,
+--   Main.saveTable and Main.modifyBrowser; the `subs` field of Drag,
+--   ColDrag, Resize and PropDrag. No file is removed.
+--   STILL in Main, and meant to stay: the socket transport (Net), the
+--   reads of the page, the listeners of a drag, the two timers. Main
+--   writes the state in 5 places, from 91 at b47c68f: Main.drive (the
+--   core's step), Main.listen and Main.unlisten (`pointer`), and two
+--   in Main.openRoom (a room's socket). Net writes the connections.
+--   The state the core is given still holds the sockets and the
+--   listeners, so CoreSpec's fixtures stand in for the sockets.
+--
+-- Verified, 2026-12-09 (P85)
+--   test/CoreSpec.purs, 141 cases (10 of P85), all pass under node 22.
+--   Three faults put in on purpose (a heading sorting on the click
+--   after an edge was let go; a row held with not every row measured;
+--   an edge on the left of its column moving the wrong way) failed
+--   one case each. Page compiles with no warnings. NOT built with Nix
+--   here.
+--   In headless Chromium against the pretend MPD and the catalog, at
+--   1500 px wide: a press on a column's button showed the column; the
+--   button dragged past its neighbour reordered the columns and the
+--   release did not toggle; the divider under the columns moved 75 px
+--   for an 80 px drag; a divider between columns gave one 69 px and
+--   took 68 from the other; the Artist column's edge dragged 60 px
+--   made it 60 px wider and the title 60 narrower, and the release
+--   did not sort; a heading pressed afterwards sorted; BPM switched
+--   on was a new last heading; after the page was loaded again the
+--   order, the shown columns, the split, the widths and the table
+--   were the same. The filter and scroll checks of P82 gave the same
+--   results.
+--   Against the real deck and MPD 0.23: the page began and followed
+--   45 s of the 1080-row queue with consume, random and a 12 s
+--   crossfade; a row dragged three places at 1500 and 390 px left
+--   MPD's queue as expected; a row held at the bottom edge of the
+--   view for two seconds was carried from place 0 to place 27, with 8
+--   rows below it on screen at the grab and every other row in order;
+--   the transport, level, removal, Clear, playlist, dropped-bridge
+--   and pretend-house checks of P84 pass again.
+--   SEEN, not caused by P85 (the P84 build does the same):
+--   - the first drawing of a 1080-row queue holds the page for 450 to
+--     670 ms (four loads, two of each build).
+--   - previous held for 1.5 s moved the track back by 1, 5 and 10 s
+--     in three runs, where five steps of 4 s are asked for. Next held
+--     moves forward as far as asked. Not looked into. Deeds.scrubDue
+--     reckons each step from status.elapsed, which the second's tick
+--     and status replies also write during a scrub.
+--   NOT tried: any drag by touch, a drag of a row of an open playlist,
+--   MoveProp and the widths' reset in a browser (CoreSpec tries their
+--   rules). Nothing on the Pi, blade or a phone.
 --
 -- Deku, looked at 2026-12-08 (github.com/mikesol/purescript-deku at
 -- 753e9eb, and the registry)

@@ -14,6 +14,7 @@
 -- | no browser and no player.
 module Flow
   ( Msg(..)
+  , Start
   , Fetch
   , RuleFor(..)
   , Command(..)
@@ -40,15 +41,28 @@ module Flow
 import Prelude
 
 import Control.Monad.State (State, gets, modify_)
-import Browse (Axis, TagValue)
+import Browse (Axis, Browser, TagValue)
+import Caps (Caps)
+import Props as Props
 import Canon as Canon
 import Data.Array (length, null, snoc)
 import Data.Foldable (for_)
 import Data.Int (round)
 import Data.Maybe (Maybe(..))
 import Mpd as Mpd
-import Types (Ask, BarTab(..), BrowseMode, Conn(..), Dest, QueuePane, Req(..), View, faultMs)
+import Types (Ask, BarTab(..), BrowseMode, Conn(..), Dest, Divider, QueuePane, Req(..), Role, View, faultMs)
 import Types as T
+
+-- | What Main read before anything was drawn (Arranging.began).
+type Start =
+  { caps :: Caps
+  , role :: Role
+  , nickname :: String
+  , browser :: Browser
+  , props :: Array String
+  , widths :: Array Props.Sized
+  , locked :: Boolean
+  }
 
 -- | Something that happened: the player or the deck said something, a
 -- | time came, or the listener did something. A message carries plain
@@ -121,7 +135,10 @@ data Msg
   | TickedRemoved
   | TickedMoved Int
   -- A drag of a row: where the pointer is now, and where it let go.
+  | RowGrabbed Int Number (Array Number) Number
   | DragMoved Number
+  | DragScrolled Number
+  | RowLetGo
   | RowDropped Int Int
   -- A row stepped one place by an arrow key on its handle.
   | RowStepped Int Int
@@ -262,6 +279,33 @@ data Msg
   -- Which rows of the queue are on screen, first and last, and the
   -- height of the first, as read off the page.
   | RowsSeen Int Int Number
+  -- ---- how the page is arranged (Arranging) ----
+  -- What Main read before anything was drawn.
+  | Began Start
+  -- A column's button dragged along its row: pressed (which, and the
+  -- pointer across), moved, let go, and the browser's click after the
+  -- release gone by.
+  | ColGrabbed Axis Number
+  | ColDragged Number
+  | ColLetGo
+  | ColClickPassed
+  -- A divider: pressed (which, the pointer along its axis, the size of
+  -- the box it divides), moved (the pointer across and down), let go.
+  | DividerGrabbed Divider Number Number
+  | DividerDragged Number Number
+  | DividerLetGo
+  -- The track table's columns: the settings opened or shut; a
+  -- property on or off; one place earlier or later; widths forgotten;
+  -- a column's edge pressed (which, the pointer across, each heading's
+  -- width), moved, let go, and the click after the release gone by.
+  | PropsToggled
+  | PropToggled String
+  | PropMoved String Int
+  | PropWidthsReset
+  | PropGrabbed String Number (Array Number)
+  | PropDragged Number
+  | PropLetGo
+  | PropClickPassed
   -- ---- the YouTube box (Youtube) ----
   -- The field typed in and submitted; the helper's socket opened and
   -- closed; what the helper said; time to open its socket again.
@@ -366,6 +410,10 @@ data Command
   | ToRoom String String
   -- Keep the lock between visits (the browser's store).
   | SaveLock Boolean
+  -- Write the library's arrangement, or the track table's, to the
+  -- browser's store, as the state now has it.
+  | SaveLayout
+  | SaveTable
 
 -- | The next state, whether it differs from the last, and what to do.
 -- | `changed` is false when the message altered nothing, so Main.drive
