@@ -1,0 +1,125 @@
+-- | What the page does, as a function.
+-- |
+-- | `step` takes one message and the page's state and gives back the next
+-- | state and a list of commands. It reads no clock, touches no socket
+-- | and no element, and starts nothing. Main.drive is the one place that
+-- | carries a step out: it writes the state once, which is one drawing of
+-- | the page, and then runs the commands in order.
+-- |
+-- | Before this the same rules were written inside the Halogen handlers,
+-- | where reading the state, writing it, sending to MPD and waiting were
+-- | interleaved. A rule could only be tried by running a browser against
+-- | a player, so most never were, and one reply wrote the state two or
+-- | three times and drew the page as often. Here each rule is a function
+-- | named for the message it answers, and test/CoreSpec.purs tries each
+-- | one with no browser and no player.
+-- |
+-- |   Flow    the messages, the commands, and what a rule is written with
+-- |   Heard   what the player and the deck say, and the second's tick
+-- |   Deeds   what the listener does: the transport, the level, the seek
+-- |           bar, a held skip button, rows of the queue and a playlist
+-- |   Browsing  the library: its columns, its track list, its search
+-- |
+-- | Not here yet: sending the library's tracks to the queue or a
+-- | playlist, the playlists' own buttons and their marks, the smart
+-- | builder, the YouTube box, the rooms, and connections coming up and
+-- | going down. Those are still in
+-- | the handlers and are reached through `Hand`, a command that names a
+-- | piece of work the handlers still own (Flow.Chore).
+module Core
+  ( module Flow
+  , module Heard
+  , step
+  ) where
+
+import Prelude
+
+import Browsing as Browsing
+import Control.Monad.State (execState)
+import Deeds as Deeds
+import Flow (Chore(..), Command(..), Flow, Msg(..), Step)
+import Heard (morphMs, voicesOf)
+import Heard (answered, deck, deckDown, deckRetry, deckUp, refused, second, told) as H
+import Types as T
+
+-- | One message, carried through.
+step :: Msg -> T.State -> Step
+step msg st0 = execState (rule msg) { state: st0, changed: false, commands: [] }
+
+-- | The rule for each message.
+rule :: Msg -> Flow Unit
+rule = case _ of
+  Told block -> H.told block
+  Answered req block -> H.answered req block
+  Refused req -> H.refused req
+  Deck ws -> H.deck ws
+  Second -> H.second
+  DeckUp -> H.deckUp
+  DeckDown -> H.deckDown
+  DeckRetry -> H.deckRetry
+  Line l -> Deeds.line l
+  Transported c -> Deeds.transported c
+  StationPlayed url -> Deeds.stationPlayed url
+  PathPlayed p -> Deeds.pathPlayed p
+  RowPlayed n -> Deeds.rowPlayed n
+  PathAdded p -> Deeds.pathAdded p
+  RowRemoved i -> Deeds.rowRemoved i
+  ClearPressed -> Deeds.clearPressed
+  ClearDue press -> Deeds.clearDue press
+  Voted uri id -> Deeds.voted uri id
+  FadeStop raw -> Deeds.fadeStop raw
+  GlideStepped -> Deeds.glideStepped
+  ModeToggled -> Deeds.modeToggled
+  TurnOver key -> Deeds.turnOver key
+  LevelNamed raw -> Deeds.levelNamed raw
+  LevelNudged by -> Deeds.levelNudged by
+  LevelFocused -> Deeds.levelFocused
+  LevelTyped t -> Deeds.levelTyped t
+  LevelCommitted -> Deeds.levelCommitted
+  MuteToggled -> Deeds.muteToggled
+  LevelDue -> Deeds.levelDue
+  SeekDragged raw -> Deeds.seekDragged raw
+  SeekCommitted raw -> Deeds.seekCommitted raw
+  HoldBegan dir -> Deeds.holdBegan dir
+  ScrubDue press -> Deeds.scrubDue press
+  HoldEnded -> Deeds.holdEnded
+  SkipPressed dir -> Deeds.skipPressed dir
+  RowTicked row shift -> Deeds.rowTicked row shift
+  AllTicked -> Deeds.allTicked
+  TicksCleared -> Deeds.ticksCleared
+  TickedRemoved -> Deeds.tickedRemoved
+  TickedMoved code -> Deeds.tickedMoved code
+  DragMoved y -> Deeds.dragMoved y
+  RowDropped from to -> Deeds.rowDropped from to
+  RowStepped pos to -> Deeds.rowStepped pos to
+  LockToggled -> Deeds.lockToggled
+  BarTabSet t -> Deeds.barTabSet t
+  DestSet raw -> Deeds.destSet raw
+  ArtMissed -> Deeds.artMissed
+  ValueChosen axis v shift extend -> Browsing.valueChosen axis v shift extend
+  ColumnCleared axis -> Browsing.columnCleared axis
+  LetterJumped axis l -> Browsing.letterJumped axis l
+  ColumnToggled axis -> Browsing.columnToggled axis
+  ColumnsReordered -> Browsing.columnsReordered
+  LosslessToggled -> Browsing.losslessToggled
+  LibraryReset -> Browsing.libraryReset
+  QueryTyped q -> Browsing.queryTyped q
+  QueryPaused tick -> Browsing.queryPaused tick
+  QueryEntered -> Browsing.queryEntered
+  QueryCleared -> Browsing.queryCleared
+  SortedBy key -> Browsing.sortedBy key
+  TrackChosen row shift extend -> Browsing.trackChosen row shift extend
+  TracksUnpicked -> Browsing.tracksUnpicked
+  AllTracksPicked -> Browsing.allTracksPicked
+  ColumnSeen axis top height -> Browsing.columnSeen axis top height
+  TracksSeen top height -> Browsing.tracksSeen top height
+  ColumnAt axis top -> Browsing.columnAt axis top
+  ListsMeasured cols list -> Browsing.listsMeasured cols list
+  TagsShown -> Browsing.tagsShown
+  ColumnsWanted -> Browsing.columnsWanted
+  ColumnWanted store axis -> Browsing.columnWanted store axis
+  TracksWanted -> Browsing.tracksWanted
+  Settle -> Browsing.settle
+  StoreSaid axis hit -> Browsing.storeSaid axis hit
+  CatalogSaid w got -> Browsing.catalogSaid w got
+  LibraryDropped -> Browsing.libraryDropped

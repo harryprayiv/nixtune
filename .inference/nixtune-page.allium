@@ -3778,6 +3778,286 @@ deferred Nixtune.system             -- see: nixtune.allium
 --   first 4000 distinct files. A saved playlist's rows show no tempo
 --   or key.
 
+--
+-- P79  A long queue draws only the rows near the screen (Near.purs)
+--   The Queue view drew every row of the queue for every change of the
+--   page's state: the clock each second, the deck's voices each second,
+--   a scan's count each second, each as its own change. With 1082 rows,
+--   consume on and shuffle on (the kitchen Pi, 2026-12-08) a desktop
+--   browser's script thread was busy 27 seconds of every 30 on the page
+--   as it was at b47c68f and on the page of 2026-12-07 alike, and each
+--   end of a track stalled it for about 1.8 s before and 3.4 s after
+--   the 2026-12-07 batch, which added a key and a tempo to every row
+--   and asked the catalog again whenever consume took a row. A browser
+--   slower than that never caught up, and the page stopped following
+--   the player while the sound went on. That is what was reported on
+--   2026-12-08: the deck's journal has the crossfade into the next
+--   track at the second MPD logged the track played.
+--
+--   rule LongQueueDrawsNearRows
+--     when the queue has more than Near.nearFrom (200) rows
+--     then a row is drawn in full only if it is on screen or within
+--          Near.margin (40) rows of the screen, or is the row that is
+--          playing, or is a row the room hears, or is held by a drag
+--     and  every other row is still a row of the list, with its ref,
+--          holding its place with the height of a measured row and
+--          nothing inside it
+--     and  the rows on screen are found from the rows' own boxes when
+--          the page scrolls, the queue is read or the window changes
+--          size, and are chosen again only when the screen comes
+--          within Near.slack (12) rows of the edge of those drawn
+--   rule ShortQueueDrawnWhole
+--     when the queue has Near.nearFrom rows or fewer
+--     then every row is drawn in full, as before
+--   rule TickIsOneChange
+--     the second's clock, voices and scan count are one change of the
+--     state, so one drawing
+--   rule FactsAskedOnlyForNewFiles
+--     the catalog is asked about the queue's files only when a file is
+--     among them that was not in the last question (Facts.within)
+--
+-- Verified, 2026-12-08 (P79)
+--   Real MPD 0.23, the deck as it is, a stand-in card, headless
+--   Chromium, 1080 rows, consume and shuffle on, 12 s crossfade.
+--   Script time in 30 s: 10.8 s before, 1.3 s after. Thread busy in
+--   30 s: 27 s before, 12 s after; the same page with four rows is
+--   busy 7 s, which is the turning record in a browser with no
+--   graphics card. Stalls over 250 ms at four ends of a track: three
+--   of about a second each before, none after. The row, the record
+--   and the playhead went to the next track at each end.
+--   At 1500 and 390 pixels wide, scrolled to the top, the middle and
+--   the bottom: no row on screen was a bare place, 983 to 1025 of the
+--   1080 were, and the playing row was drawn in full. A row dragged
+--   three rows down from the middle of the list landed in MPD's queue
+--   three rows down. A queue of four rows had no bare place.
+--   NOT TRIED: a phone, Safari, the Pi, a drag carried past the rows
+--   drawn in full, rows whose titles wrap.
+--
+-- P80  What the player says goes through one function (Core.purs)
+--   The page was one Halogen component whose handlers read the state,
+--   wrote it, sent to MPD and waited, interleaved, with 203 writes of
+--   a 101-field state across the modules. No rule could be tried
+--   without a browser and a player, and one reply wrote the state two
+--   or three times and drew the page as often.
+--
+--   contract Core.step : Msg -> State -> { state, changed, commands }
+--     reads no clock, touches no socket and no element, starts nothing
+--   rule DriveIsTheOnlyDoor
+--     Main.drive carries a step out: it writes the state once if
+--     `changed`, then runs the commands in order. A message from the
+--     player reaches the state nowhere else.
+--   Msg     Told (idle report), Answered (reply), Refused, Deck (a line
+--           from the deck), Second (the tick)
+--   Command Send conn req line | SendList conn lines | ToDeck line |
+--           Later ms msg | Hand chore
+--   Chore   work the handlers still own, by name. The list of chores is
+--           the list of what has not been moved: AskFacts, LookNear,
+--           ReloadTags, RecountTags, LibraryCount, RefreshPlaylists,
+--           RefreshMarks, Fault, SaveLock, ConnectDeck, Reply, Refusal.
+--   Moved in this part, with behaviour unchanged: status, current
+--   song, queue, stats, folder listing, stickers and votes replies; the
+--   three reads kept one in flight (Types.Ask); the idle report;
+--   refusals of those reads; the deck's settings, voices, level and err
+--   lines; the tick.
+--
+-- Verified, 2026-12-08 (P80)
+--   test/CoreSpec.purs, 27 cases, all pass under node 22, and the
+--   build runs them (default.nix). Two faults put into Core on purpose
+--   (the stale mark never set; the turn ended a millisecond late)
+--   failed four cases, so the cases do bite. Page compiles with no
+--   warnings. default.nix parses; NOT built with Nix here.
+--   With the core in place, against the real MPD and deck with 1080
+--   rows: the row, record and playhead followed four ends of a track
+--   with no stall over 250 ms; scrolled top, middle and bottom no row
+--   on screen was a bare place; a row dragged three down landed three
+--   down. Against the pretend MPD and the catalog: filters keep their
+--   columns, a notice expires and dismisses, the smart builder counts
+--   as rules change.
+--
+-- P81  What the listener does goes through the same function
+--   (2026-12-08, evening.) Core is now four modules:
+--     Flow   Msg, Command, Chore, and what a rule is written with
+--            (change, send, sendList, toDeck, soft, later, hand)
+--     Heard  P80's rules: what the player and the deck say
+--     Deeds  what the listener does
+--     Core   step: the rule for each message
+--   (and Browsing, P82)
+--   Main reads what a rule needs out of the browser's event (a
+--   pointer's height, whether shift was down, which arrow) and passes
+--   plain values on. A rule never holds an event.
+--
+--   rule AWaitIsAMessage
+--     a rule that has to wait asks for a message to be given back
+--     after so many milliseconds (Later). The level's sender, a scrub,
+--     the turn of the player, Clear's lapse and the deck's retry were
+--     loops and sleeps inside handlers; each is now a rule that asks
+--     for its own message again. No rule sleeps.
+--   rule SoftIsDecidedInTheCore
+--     a command that changes what is audible goes to the deck as
+--     `cut K` and K lines when the deck is connected, and to MPD as it
+--     is otherwise (Flow.soft). The page's handlers no longer decide.
+--   Moved, with behaviour unchanged: the transport; play of a station,
+--   a path and a row; add of a path (host to the chosen playlist, guest
+--   to the queue, signed); removal of a row; Clear and its lapse; a
+--   vote; the fade knob, the glide key and the mode switch; the level
+--   named, stepped, typed, committed, muted, and its sender; the seek
+--   bar; a held skip button, its scrub and its release; ticking rows,
+--   removing and moving the ticked; a dragged row let go; a row
+--   stepped by an arrow key; the lock; the bar's tab; where additions
+--   go; the deck's socket opening and closing.
+--   Removed, because Deeds now holds what they did: Volume.purs (the
+--   module), RowOps.pick, pickAll, clear, removePicked, movePicked and
+--   dropped, Playlists.move, Net.queueTouched, Main.scrub,
+--   Main.modeShown, Main.shownRows, Main.renumbered. RowOps is now
+--   four pure functions.
+--   STILL in the handlers: picking a row up (GrabRow, which measures
+--   every row and listens on the document), the library's columns and
+--   track list (Tags, Library), the playlists' own buttons and their
+--   marks, the smart builder, the YouTube box, the rooms, the search
+--   box, connections coming up and going down, notices. Main writes
+--   the state in 39 places, from 91 at b47c68f. State is still
+--   Types.State whole, and it still holds the deck's socket, which is
+--   why CoreSpec has one stand-in value for it.
+--
+-- Verified, 2026-12-08 (P81)
+--   test/CoreSpec.purs, 56 cases (27 of P80, 29 of P81), all pass
+--   under node 22. Three faults put in on purpose (a moved row keeps
+--   its ticks; the playing row's removal not eased; a cut sent without
+--   its count) failed one, one and seven cases. Page compiles with no
+--   warnings. NOT built with Nix here.
+--   In headless Chromium against the real MPD 0.23 and the deck: the
+--   play button paused and played; a short press of next skipped one
+--   track; next held two seconds moved 45 s on in the same track and
+--   skipped nothing, previous held moved back, and the deck's journal
+--   had a seek cut for each step; the seek bar let go at 200 s put MPD
+--   at 200 s; a drag of the level through four values left the deck at
+--   the last; a row's remove button took one of 1080 out; two ticked
+--   rows removed took those two; Clear did nothing on the first press
+--   and emptied the queue on the second; a row dragged three down
+--   landed three down at 1500 and at 390 pixels wide; the row, record
+--   and playhead followed three ends of a track with no stall over
+--   250 ms after the page had settled. Against the pretend MPD and the
+--   catalog: filters keep their columns, a notice expires and
+--   dismisses, the smart builder counts as rules change.
+--   NOT tried: a guest's page, a vote reaching its limit, an open
+--   playlist's rows in a browser (CoreSpec tries their rules), the
+--   arrow keys on a handle in a browser, anything on the Pi or a phone.
+--
+-- P82  The library's columns, list and search go through the same
+--      function (2026-12-08, night; Browsing.purs)
+--   Tags.purs ran each rule as it read the page and the browser's
+--   store. Three things a rule cannot do are now commands whose answer
+--   comes back as a message:
+--     the browser's store   ReadStore, answered by StoreSaid
+--     where a list is       PlaceColumn (ColumnAt), PlaceTracks,
+--                           MeasureLists (ListsMeasured)
+--     the catalog           AskCatalog, answered by CatalogSaid
+--   and one that only a socket can do: Reopen, which cancels what MPD
+--   is working through on the library connection.
+--
+--   rule OrderIsKeptByNow
+--     MPD answers a connection in the order it was asked. Where a rule
+--     did one thing after another and each depended on what the last
+--     found (a column answered from the store lands before the next
+--     column is thought about), it asks for messages to be given next
+--     (Now): ColumnWanted for each column, then TracksWanted or
+--     Settle. Main gives them in order, each after the commands of the
+--     one before. The order of requests on the library connection is
+--     the order it was before, and CoreSpec's `play` carries a message
+--     out the same way to check it.
+--   Moved, with behaviour unchanged: a click on a value (plain, shift,
+--   the add-one modifier); a column back to All; the letter rail; a
+--   column in or out of the chain; the columns reordered; the lossless
+--   switch; Reset; the search box and its pause, Enter and clear; a
+--   heading's sort; picking tracks; a column and the list scrolled;
+--   the lists measured; the tag browser coming on screen; a column's
+--   reply and its arrival; the count and the pages of the list from
+--   MPD and from the catalog, the catalog's silence and the return to
+--   MPD's list; the library connection going away; the probe for
+--   regular expressions. Chores ReloadTags, RecountTags and
+--   LibraryCount are gone: they are rules now.
+--   Removed from Tags.purs, because Browsing holds what they did:
+--   everything but sending tracks (filterCommand and what it calls)
+--   and modifyBrowser and getTracks. Main.showTags and Main.typedQuery
+--   are gone the same way. Tags.purs is 984 lines down to 292.
+--   STILL in the handlers: sending the library's tracks to the queue
+--   or a playlist (Tags.filterCommand, which waits on the catalog as
+--   it goes), dragging a column's button or a divider, the track
+--   table's columns (Props), picking a queue row up, the playlists'
+--   own buttons and marks, the smart builder, the YouTube box, the
+--   rooms, connections coming up and going down, notices. Main writes
+--   the state in 35 places.
+--   WHAT THIS DOES NOT DO: it does not make the library faster. The
+--   same requests go out in the same order. The 10 to 20 seconds the
+--   list took to catch up was the catalog working out the whole result
+--   for every window (nixtune-catalog.allium C-held, fixed in the
+--   catalog on 2026-12-07 and NOT YET KNOWN to be running on blade),
+--   and the columns still come from MPD's `list`.
+--
+-- Verified, 2026-12-08 (P82)
+--   test/CoreSpec.purs, 81 cases (25 of P82), all pass under node 22.
+--   Three faults put in on purpose (the list asked for before the
+--   columns to its right have landed; a stale column reply shown;
+--   clearing a column clearing those to its right) failed one, one and
+--   three cases. Page compiles with no warnings. NOT built with Nix
+--   here.
+--   In headless Chromium against the pretend MPD of 150,000 tracks and
+--   the catalog, the same checks as 2026-12-07 with the same results:
+--   genre, artist and album chosen, then genre and artist put back to
+--   All one at a time, kept what was chosen to the right (4, 4, 20
+--   songs); a changed genre dropped what it no longer held and put the
+--   album column at its top; first rows 5 ms after the list was asked
+--   for, rows back 10 ms after a scroll through 60% of the list
+--   stopped, a jump to the middle 110 ms; the phone, mid and wide
+--   layouts drew with no page error; a notice expired and dismissed;
+--   the smart builder counted as its rules changed. Against the real
+--   MPD 0.23 with no catalog: the columns and the list of seven songs
+--   came up, a click on the artist and a typed search each asked and
+--   were answered, the same as the page at b47c68f on the same player.
+--   The queue's checks of P81 pass again.
+--   NOT tried: a slow or failing catalog in a browser (CoreSpec tries
+--   the rule), a rescan in progress, anything on the Pi, blade or a
+--   phone.
+--
+-- Deku, looked at 2026-12-08 (github.com/mikesol/purescript-deku at
+-- 753e9eb, and the registry)
+--   Commits: 266 in 2022, 38 in 2023, 16 in 2024, 2 in 2025, 4 in
+--   2026, the last on 2026-10-29. Last tag v0.12.2, 2026-04-10. Two of
+--   the 2026 commits are co-authored by Claude Sonnet 4.6: a fix to
+--   region bounds and added scroll listeners. The registry's newest
+--   deku is 0.9.24 of June 2023; deku-core and deku-dom, which 0.12 is
+--   split into, are not in the registry, and its newest hyrule is
+--   2.4.0 where Deku's own workspace takes hyrule v2.5.1 from git. So
+--   Deku 0.12 still has to come from git pins, and this package's
+--   default.nix fetches registry packages only.
+--   Tried the same day: deku-core, deku-dom and deku-spa at 753e9eb
+--   with hyrule v2.5.1 and tldr 7945d3f compile under purs 0.15.16
+--   against package set 81.6.0, the set this page is on, with every
+--   other dependency taken from that set. Three git pins in all.
+--   Deku.Toplevel is now Deku.SPA, so code written for 0.9 does not
+--   compile unchanged. A list of 1082 rows of about a queue row's
+--   size, every row drawn, a clock moving four times a second and the
+--   playing row moving every six seconds: 0.03 s of script in 30 s in
+--   desktop Chromium, against 10.8 s for the Halogen page drawing
+--   every row and 1.3 s with P79. NOT tried: a drag, a long list
+--   being replaced, anything on a phone.
+--   Not decided. To be settled by porting the Queue view both ways and
+--   measuring on the 1080-row trial.
+
+--
+-- KnownIssue far_rows_are_one_height
+--   The place of a row that is not drawn has the height of the first
+--   row measured. Where titles wrap (a narrow screen), rows are of
+--   several heights, so the list's length is a few pixels out for each
+--   such row until it is drawn, and a browser without scroll anchoring
+--   may shift the list by that much while scrolling up. A drag carried
+--   far enough to bring bare places on screen is reckoned against the
+--   heights measured when it began.
+--
+-- KnownIssue open_playlist_is_drawn_whole
+--   P79 is the queue only. A saved playlist open for editing is still
+--   drawn whole (PlaylistView).
+
 ------------------------------------------------------------
 -- Open Questions
 ------------------------------------------------------------

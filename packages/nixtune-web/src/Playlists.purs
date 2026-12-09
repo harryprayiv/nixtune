@@ -34,7 +34,6 @@ module Playlists
   , delete
   , rename
   , remove
-  , move
   , touched
   , playFrom
   , badName
@@ -272,19 +271,6 @@ remove pos = do
     H.modify_ \s -> s { plSongs = fromMaybe s.plSongs (Array.deleteAt pos s.plSongs) }
     touched
     send Cmd RFire ("playlistdelete " <> Mpd.quote n <> " " <> show pos)
-
--- | One row of the open playlist to another position, from a drag or an
--- | arrow key.
-move :: forall o m. MonadAff m => Int -> Int -> M o m Unit
-move from to = do
-  st <- H.get
-  for_ (editing st) \n ->
-    when (from /= to) do
-      -- Shown moved at once, so a dropped row stays where it was dropped
-      -- and does not spring back for the moment MPD takes to say so.
-      H.modify_ \s -> s { plSongs = moved from to s.plSongs }
-      touched
-      send Cmd RFire ("playlistmove " <> Mpd.quote n <> " " <> show from <> " " <> show to)
 
 -- | The page has just changed its own copy of the open playlist, ahead
 -- | of MPD. A read already in flight was answered before that change, so

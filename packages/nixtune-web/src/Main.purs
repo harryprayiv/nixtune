@@ -39,7 +39,10 @@
 -- |   Browse.purs   the tag browser as data, and its arithmetic
 -- |   Tags.purs     the tag browser's behaviour
 -- |   Net.purs      the sockets and the requests
--- |   Volume.purs   the level asked for
+-- |   Core.purs     what the page does, as a function of a message and
+-- |                 the state: Flow (what a rule is written with), Heard
+-- |                 (what the player and deck say), Deeds (what the
+-- |                 listener does). This module carries its steps out.
 -- |   Reorder.purs  dragging a queue row
 -- |   Art.purs      cover images from the library
 -- |   Nick.purs     the role and the guest nickname
@@ -82,21 +85,19 @@ module Main (main) where
 
 import Prelude
 
-import Browse (emptyBrowser, minShare, shiftWidths, shownAxes)
+import Browse (axisOrder, emptyBrowser, minShare, shiftWidths, shownAxes)
+import Cache as Cache
+import Canon as Canon
 import Caps as Caps
-import Data.Array (any, elem, filter, head, length, null, snoc, uncons, (:))
+import Data.Array (elem, filter, length, null, snoc, uncons)
 import Data.Array as Array
 import Data.Either (Either(..))
 import Data.Foldable (for_)
-import Data.Int (fromString, toNumber)
-import Data.Int as Int
+import Data.Int (toNumber)
 import Data.Maybe (Maybe(..), fromMaybe, isJust, isNothing, maybe)
-import Data.Number as Number
-import Data.String (joinWith, trim)
+import Data.String (trim)
 import Data.String as String
-import Data.String.CodeUnits (toCharArray)
 import Data.Traversable (traverse)
-import Data.Tuple (Tuple(..))
 import Effect (Effect)
 import Effect.Aff (Milliseconds(..), delay)
 import Effect.Aff.Class (class MonadAff)
@@ -107,13 +108,14 @@ import Halogen.Aff as HA
 import Halogen.Query.Event as HQE
 import Halogen.Subscription as HS
 import Halogen.VDom.Driver (runUI)
-import Mpd (PlayState(..))
 import Mpd as Mpd
+import Core as Core
 import Facts as Facts
+import Near as Near
 import Layout as Layout
 import Lock as Lock
 import Marks as Marks
-import Net (askCurrent, askQueue, askStatus, browse, connect, connectDeck, connectYoutube, deckSend, linkOf, liveLink, modifyLink, pushLine, queueTouched, refreshAll, send, setLink, softly, takeBlock, takeLines)
+import Net (askQueue, askStatus, browse, connect, connectDeck, connectYoutube, deckSend, linkOf, liveLink, modifyLink, pushLine, refreshAll, reopen, send, sendList, setLink, takeBlock, takeLines)
 import Nick (nicknameFor, roleFromPath)
 import Page (render)
 import Reorder (dragTarget, edgePull, rowMiddles)
@@ -123,66 +125,41 @@ import Smart as Smart
 import Tags as Tags
 import Types
   ( Action(..)
-  , BarTab(..)
   , BrowseMode(..)
   , Conn(..)
-  , Dest(..)
   , Divider(..)
   , M
   , Req(..)
   , Role(..)
   , State
   , View(..)
-  , VoiceState(..)
-  , Voice
-  , arrived
   , browserRef
-  , clearConfirmMs
   , colSwapPx
   , faultMs
-  , kissFades
-  , morphDefaultMs
   , columnsRef
   , headRef
-  , holdDelayMs
-  , holdEveryMs
-  , holdFastAfter
-  , holdMostSteps
-  , holdStep
-  , holdStepFast
   , keepaliveMs
   , offlineNoticeMs
+  , colRef
   , pageRef
+  , tracksRef
   , propFloor
   , quietAsk
   , idleCommand
   , initial
   , isQuiet
-  , maxVolumeOf
-  , searchMinChars
-  , searchPauseMs
   , smartPauseMs
-  , shownVolume
   , stickerFind
-  , stickerName
   , stretchFloor
-  , unmuteFloor
   , vetoFind
-  , vetoLimit
-  , vetoName
-  , volumeFloor
-  , votersAgainst
   )
-import Volume (setVolume)
-import Art (artUrl)
-import Glides (nextGlide)
 import Youtube as Youtube
 import Playlists as Playlists
 import Props as Props
 import Web.DOM.Element as Element
 import Web.DOM.HTMLCollection as HTMLCollection
 import Web.DOM.ParentNode as ParentNode
-import Web.Event.Event (EventType(..), preventDefault)
+import Web.Event.Event (EventType(..), preventDefault, target)
 import Web.HTML (window)
 import Web.HTML.HTMLDocument as HTMLDocument
 import Web.HTML.Window (document, innerHeight)
@@ -253,7 +230,7 @@ perform = case _ of
     when (isJust (liveLink conn serial st)) do
       setLink conn Nothing
       when (conn == Lib) do
-        Tags.dropPending
+        drive Core.LibraryDropped
         Tags.albumFailed
       -- Replies to what was outstanding will never come.
       when (conn == Cmd) (H.modify_ _ { statusAsk = quietAsk, currentAsk = quietAsk, queueAsk = quietAsk, plAsk = quietAsk })
@@ -297,40 +274,7 @@ perform = case _ of
       for_ lines \line ->
         if Mpd.isGreeting line || Mpd.isEnd line then finished conn line
         else liftEffect (pushLine k line)
-  Tick -> do
-    before <- H.get
-    let
-      -- The host's clock is in the player bar, on every view; a guest's
-      -- is on the Now playing card only, so a guest's page does not
-      -- re-render once a second for a clock nobody is looking at. Every
-      -- list on the page is drawn a slice at a time, so a render is a
-      -- few hundred nodes whatever the library holds. Open NowPlaying
-      -- asks for `status`, so a guest's clock is right again the moment
-      -- it is visible.
-      running =
-        (before.role == Host || before.view == NowPlaying)
-          && before.status.state == Playing
-          && isNothing before.seekDraft
-          && before.status.duration > 0.0
-          && before.status.elapsed < before.status.duration
-    when running $
-      H.modify_ \st -> st { status = st.status { elapsed = st.status.elapsed + 1.0 } }
-    -- What the room hears moves on with the clock until the deck says
-    -- otherwise, which it does at least once a second.
-    unless (null before.voices) $
-      H.modify_ \st -> st { voices = map (\v -> v { elapsed = v.elapsed + 1.0, left = max 0.0 (v.left - 1.0) }) st.voices }
-    -- A scan that runs for days changes the "database" subsystem only at
-    -- its end, so the count is asked for every ten seconds while it runs.
-    -- The counter only turns while a scan is running, which keeps an
-    -- idle page from re-rendering on a timer at all.
-    when before.status.updating do
-      H.modify_ \st -> st { ticks = st.ticks + 1 }
-      st <- H.get
-      when (st.ticks `mod` 10 == 0) do
-        send Cmd RStats "stats"
-        when (st.view == Library) $ case st.mode of
-          Folders -> browse st.path
-          Tags -> Tags.recount
+  Tick -> drive Core.Second
   Open v -> do
     before <- H.gets _.view
     H.modify_ _ { view = v }
@@ -359,73 +303,46 @@ perform = case _ of
       st <- H.modify _ { catalogDown = false }
       case st.mode of
         Folders -> browse st.path
-        Tags -> showTags
+        Tags -> drive Core.TagsShown
       -- The "Add to" select lists the saved playlists.
       when (st.role == Host) Playlists.refresh
-  Measure -> Tags.measure
-  Command c -> send Cmd RFire c
-  -- Play, pause and anything else that changes what is audible: a cut,
-  -- which the deck runs in silence (Net.softly).
-  Transport c -> softly [ c ]
-  -- Kissaten mode's crossfade knob. A turn is sent to the deck as it is
-  -- made, so the next crossfade already has it. The deck keeps it and
-  -- tells every page. The knob reports which of its stops it is on.
-  SetKissFade raw -> for_ (fromString raw >>= Array.index kissFades) \v -> do
-    H.modify_ \s -> s { kiss = s.kiss { fade = v } }
-    deckSend ("fade " <> show v)
-  -- The key in the middle of the knob steps to the next glide, and round
-  -- to the first.
-  CycleGlide -> do
-    st <- H.modify \s -> s { kiss = s.kiss { glide = nextGlide s.kiss.glide } }
-    deckSend ("glide " <> st.kiss.glide)
-  -- The change of track is over, unless a later one has replaced it.
-  MorphDone key -> H.modify_ \st -> if map _.key st.morph == Just key then st { morph = Nothing } else st
+  -- The rows of a long queue are a different height in a window of a
+  -- different width, so the height of a place is taken again (Near).
+  Measure -> do
+    measureLists
+    H.modify_ _ { farPx = 0.0 }
+    Near.seen
+  PageScrolled -> Near.seen
+  -- What the listener does on the transport, the level, the seek bar
+  -- and the rows is a message to the core (Deeds). A handler here reads
+  -- what it needs out of the browser's event and passes plain values on.
+  Command c -> drive (Core.Line c)
+  Transport c -> drive (Core.Transported c)
+  SetKissFade raw -> drive (Core.FadeStop raw)
+  CycleGlide -> drive Core.GlideStepped
+  MorphDone key -> drive (Core.TurnOver key)
   -- What the deck said: the settings, the level, what the room hears, or
   -- why it refused.
   DeckChunk raw ->
     for_ (String.split (String.Pattern "\n") raw) \l ->
-      heard (Array.filter (_ /= "") (String.split (String.Pattern " ") (trim l)))
-  SetVolume raw -> for_ (fromString raw) \v -> do
-    top <- H.gets maxVolumeOf
-    H.modify_ _ { volBeforeMute = Nothing }
-    setVolume (clamp volumeFloor top v)
-  Nudge by -> do
-    st <- H.get
-    for_ (shownVolume st) \now -> do
-      -- Floored like the bar, so a stepper can never silence the player.
-      let
-        v = clamp volumeFloor (maxVolumeOf st) (now + by)
-      when (v /= now) do
-        H.modify_ _ { volBeforeMute = Nothing }
-        setVolume v
-  VolumeFocus -> do
-    st <- H.get
-    H.modify_ _ { volText = Just (maybe "" show (shownVolume st)) }
-  VolumeText t -> H.modify_ _ { volText = Just t }
+      drive (Core.Deck (Array.filter (_ /= "") (String.split (String.Pattern " ") (trim l))))
+  SetVolume raw -> drive (Core.LevelNamed raw)
+  Nudge by -> drive (Core.LevelNudged by)
+  VolumeFocus -> drive Core.LevelFocused
+  VolumeText t -> drive (Core.LevelTyped t)
   -- Committed on Enter and on leaving the field, not on the change event:
   -- Halogen writes the value property on every render, which clears the
   -- browser's dirty flag, and an input the browser thinks is unmodified
   -- never fires change. Typing a level and pressing Done would have been
   -- silently dropped.
-  CommitVolume -> do
-    st <- H.get
-    H.modify_ _ { volText = Nothing }
-    for_ (st.volText >>= (fromString <<< trim)) \typed -> do
-      -- A typed zero is a deliberate silence, so it is allowed where the
-      -- bar's floor forbids it, and it remembers where to come back to.
-      if typed <= 0 then do
-        for_ (shownVolume st) \now -> when (now > 0) (H.modify_ _ { volBeforeMute = Just now })
-        setVolume 0
-      else do
-        H.modify_ _ { volBeforeMute = Nothing }
-        setVolume (clamp volumeFloor (maxVolumeOf st) typed)
-  VolumeKey k -> when (k == "Enter") (handle CommitVolume)
+  CommitVolume -> drive Core.LevelCommitted
+  VolumeKey k -> when (k == "Enter") (drive Core.LevelCommitted)
   GrabRow i ev -> do
     st <- H.get
     let
       -- The queue's rows, or the open playlist's: the two are never on
       -- the page at once, and both carry the same row refs.
-      rows = shownRows st
+      rows = RowOps.shown st
     -- A pointer event is a mouse event, so one pair of handlers covers a
     -- mouse, a finger and a stylus. preventDefault stops the drag being
     -- read as a text selection; touch-action on the handle stops it
@@ -452,77 +369,31 @@ perform = case _ of
         scroll <- viewScroll
         H.modify_ _ { drag = Just { from: i, startY: y, y, mids, advance, subs: [ move, up, off ], scroll0: scroll, scroll } }
         void (H.fork edgeScroll)
-  DragRow ev -> do
-    st <- H.get
-    for_ st.drag \d -> for_ (MouseEvent.fromEvent ev) \me ->
-      H.modify_ _ { drag = Just (d { y = toNumber (MouseEvent.clientY me) }) }
+  DragRow ev -> for_ (MouseEvent.fromEvent ev) \me ->
+    drive (Core.DragMoved (toNumber (MouseEvent.clientY me)))
+  -- Let go. The listeners go here, because only the page holds them;
+  -- where the row lands and what MPD is told is the core's.
   DropRow -> do
     st <- H.get
     for_ st.drag \d -> do
       for_ d.subs H.unsubscribe
-      H.modify_ _ { drag = Nothing }
-      let
-        to = dragTarget d
-        at j = fromMaybe j (Array.index st.queue j >>= _.pos)
-      -- A ticked row takes the other ticked rows with it (RowOps).
-      block <- RowOps.dropped d.from to
-      unless block case Playlists.editing st of
-        Just _ -> Playlists.move d.from to
-        Nothing -> when (to /= d.from) do
-          -- Shown moved at once, so the row stays where it was dropped
-          -- and does not spring back for the moment MPD takes to report
-          -- the new order. MPD's own order then replaces the page's.
-          H.modify_ \s -> s { queue = renumbered (Playlists.moved d.from to s.queue) }
-          queueTouched
-          send Cmd RFire ("move " <> show (at d.from) <> " " <> show (at to))
+      drive (Core.RowDropped d.from (dragTarget d))
   GripKey pos ev -> do
-    st <- H.get
+    rows <- H.gets RowOps.shown
     let
-      lastPos = shownRows st - 1
-      step to = case Playlists.editing st of
-        Just _ -> Playlists.move pos to
-        Nothing -> send Cmd RFire ("move " <> show pos <> " " <> show to)
-    case KE.key ev of
-      "ArrowUp" -> when (pos > 0) do
-        liftEffect (preventDefault (KE.toEvent ev))
-        RowOps.clear
-        step (pos - 1)
-      "ArrowDown" -> when (pos < lastPos) do
-        liftEffect (preventDefault (KE.toEvent ev))
-        RowOps.clear
-        step (pos + 1)
-      _ -> pure unit
-  ToggleMute -> do
-    st <- H.get
-    for_ (shownVolume st) \now ->
-      if now > 0 then do
-        H.modify_ _ { volBeforeMute = Just now }
-        setVolume 0
-      else do
-        -- Always restores to something audible. A player left silent with
-        -- no earlier level remembered comes back at unmuteFloor rather
-        -- than leaving the button doing nothing, which is the dead state
-        -- the first version of this had.
-        let
-          back = clamp volumeFloor (maxVolumeOf st) (fromMaybe unmuteFloor st.volBeforeMute)
-        H.modify_ _ { volBeforeMute = Nothing }
-        setVolume back
-  -- The deck says its settings and the level as soon as a page connects.
-  DeckOpened -> H.modify_ \st -> st { deck = map (_ { ready = true }) st.deck }
-  -- systemd restarts a deck that stops, within a second; the page tries
-  -- again after two.
-  DeckClosed -> do
-    H.modify_ _ { deck = Nothing, deckLevel = Nothing }
-    H.liftAff (delay (Milliseconds 2000.0))
-    path <- H.gets (\st -> st.caps >>= _.volumePath)
-    for_ path connectDeck
-  ArtMissing -> H.modify_ \st -> st { artTry = st.artTry + 1 }
-  DragSeek raw -> for_ (Number.fromString raw) \t ->
-    H.modify_ _ { seekDraft = Just t }
-  CommitSeek raw -> for_ (Number.fromString raw) \t -> do
-    H.modify_ \st -> st { seekDraft = Nothing, status = st.status { elapsed = t } }
-    -- A seek is a cut from one place in the waveform to another.
-    softly [ "seekcur " <> show t ]
+      to = case KE.key ev of
+        "ArrowUp" -> Just (pos - 1)
+        "ArrowDown" -> Just (pos + 1)
+        _ -> Nothing
+    for_ to \t -> when (t >= 0 && t < rows) do
+      liftEffect (preventDefault (KE.toEvent ev))
+      drive (Core.RowStepped pos t)
+  ToggleMute -> drive Core.MuteToggled
+  DeckOpened -> drive Core.DeckUp
+  DeckClosed -> drive Core.DeckDown
+  ArtMissing -> drive Core.ArtMissed
+  DragSeek raw -> drive (Core.SeekDragged raw)
+  CommitSeek raw -> drive (Core.SeekCommitted raw)
   Browse p -> do
     H.modify_ _ { mode = Folders }
     browse p
@@ -531,11 +402,11 @@ perform = case _ of
     st <- H.get
     case m of
       Folders -> browse st.path
-      Tags -> showTags
+      Tags -> drive Core.TagsShown
   -- The press that ends a drag of the button is not a toggle.
   ToggleColumn axis -> do
     moved <- H.gets _.colMoved
-    unless moved (Tags.toggleColumn axis *> saveLayout)
+    unless moved (drive (Core.ColumnToggled axis) *> saveLayout)
   -- A column button dragged along its row changes places with the
   -- button it passes, and the columns follow.
   GrabCol axis ev -> do
@@ -572,16 +443,13 @@ perform = case _ of
       for_ d.subs H.unsubscribe
       H.modify_ _ { colDrag = Nothing, colMoved = d.moved }
       when d.moved do
-        Tags.reorderColumns
+        drive Core.ColumnsReordered
         saveLayout
         -- The browser sends a click after the release; by now it has.
         H.liftAff (delay (Milliseconds 80.0))
         H.modify_ _ { colMoved = false }
-  ToggleLossless -> Tags.toggleLossless *> saveLayout
-  ResetLibrary -> do
-    -- Reset also asks the catalog again, if it had stopped answering.
-    H.modify_ \s -> s { query = "", queryTick = s.queryTick + 1, catalogDown = false }
-    Tags.reset
+  ToggleLossless -> drive Core.LosslessToggled *> saveLayout
+  ResetLibrary -> drive Core.LibraryReset
   GrabDivider divider ev -> do
     st <- H.get
     for_ (MouseEvent.fromEvent ev) \me -> when (isNothing st.resize) do
@@ -618,27 +486,43 @@ perform = case _ of
           share = (toNumber (MouseEvent.clientY me) - r.start) / r.extent
         Tags.modifyBrowser _ { split = clamp minShare (1.0 - minShare) (r.split + share) }
         -- The lists changed height, so what each has to draw changed.
-        Tags.measure
+        measureLists
   DropDivider -> do
     st <- H.get
     for_ st.resize \r -> do
       for_ r.subs H.unsubscribe
       H.modify_ _ { resize = Nothing }
-      Tags.measure
+      measureLists
       saveLayout
-  Choose axis v ev -> Tags.choose axis v ev
-  ClearColumn axis -> Tags.clearColumn axis
-  JumpTo axis l -> Tags.jumpTo axis l
-  ChooseTrack row ev -> Tags.chooseTrack row ev
-  ClearTracks -> Tags.clearPicked
-  PickAllTracks -> Tags.pickAll
-  TrackKey ev -> Tags.trackKey ev
-  Scrolled axis ev -> Tags.scrolled axis ev
-  ScrolledTracks ev -> Tags.scrolledTracks ev
+  -- The library's columns, track list and search are the core's
+  -- (Browsing). What is read here is what only an event or the page
+  -- can say: which keys were down, and where a list has scrolled to.
+  Choose axis v ev -> drive (Core.ValueChosen axis v (MouseEvent.shiftKey ev) (MouseEvent.ctrlKey ev || MouseEvent.metaKey ev))
+  ClearColumn axis -> drive (Core.ColumnCleared axis)
+  JumpTo axis l -> drive (Core.LetterJumped axis l)
+  ChooseTrack row ev -> drive (Core.TrackChosen row (MouseEvent.shiftKey ev) (MouseEvent.ctrlKey ev || MouseEvent.metaKey ev))
+  ClearTracks -> drive Core.TracksUnpicked
+  PickAllTracks -> drive Core.AllTracksPicked
+  -- A key pressed with the track list in focus: the platform's modifier
+  -- and A picks everything, Escape picks nothing.
+  TrackKey ev
+    | (KE.ctrlKey ev || KE.metaKey ev) && (KE.key ev == "a" || KE.key ev == "A") -> do
+        liftEffect (preventDefault (KE.toEvent ev))
+        drive Core.AllTracksPicked
+    | KE.key ev == "Escape" -> drive Core.TracksUnpicked
+    | otherwise -> pure unit
+  Scrolled axis ev -> for_ (target ev >>= Element.fromEventTarget) \el -> do
+    top <- liftEffect (Element.scrollTop el)
+    height <- liftEffect (Element.clientHeight el)
+    drive (Core.ColumnSeen axis top height)
+  ScrolledTracks ev -> for_ (target ev >>= Element.fromEventTarget) \el -> do
+    top <- liftEffect (Element.scrollTop el)
+    height <- liftEffect (Element.clientHeight el)
+    drive (Core.TracksSeen top height)
   -- The press that ends a drag of a column's edge is not a sort.
   SortBy key -> do
     moved <- H.gets _.propMoved
-    unless moved (Tags.sortBy key)
+    unless moved (drive (Core.SortedBy key))
   ToggleProps -> H.modify_ \s -> s { propsOpen = not s.propsOpen }
   -- A property switched on goes to the end of the shown ones.
   ToggleProp key -> do
@@ -723,103 +607,23 @@ perform = case _ of
   -- that removes the track, by id rather than by position so a racing
   -- removal cannot take the wrong one, and clears the tally so the track
   -- does not arrive pre-vetoed if somebody queues it again.
-  Veto uri songId -> do
-    st <- H.get
-    let
-      voters = votersAgainst st uri
-      me = st.nickname
-      updated = if elem me voters then voters else snoc voters me
-    when (not (elem me voters)) do
-      send Cmd RFire ("sticker set song " <> Mpd.quote uri <> " " <> vetoName <> " " <> Mpd.quote (joinWith "," updated))
-      H.modify_ \s -> s { vetoes = (Tuple uri (joinWith "," updated)) : filter (\(Tuple u _) -> u /= uri) s.vetoes }
-    when (length updated >= vetoLimit st) do
-      -- Every copy of this track goes, because the tally is per URI and
-      -- leaving a second copy queued would make the vote meaningless.
-      for_ (filter (\q -> q.file == uri) st.queue) \q ->
-        for_ q.id \i -> send Cmd RFire ("deleteid " <> show i)
-      for_ songId \i -> when (not (any (\q -> q.file == uri) st.queue)) (send Cmd RFire ("deleteid " <> show i))
-      send Cmd RFire ("sticker delete song " <> Mpd.quote uri <> " " <> vetoName)
-      H.modify_ \s -> s { vetoes = filter (\(Tuple u _) -> u /= uri) s.vetoes }
-  -- The search narrows the columns and the list as it is typed, once
-  -- typing pauses. Each keystroke takes a number; a pause applies the
-  -- search only if no keystroke came after the one it was waiting on.
-  SetQuery q -> do
-    st <- H.modify \s -> s { query = q, queryTick = s.queryTick + 1 }
-    let
-      tick = st.queryTick
-    void $ H.fork do
-      H.liftAff (delay (Milliseconds searchPauseMs))
-      handle (QueryPaused tick)
-  QueryPaused tick -> do
-    st <- H.get
-    when (tick == st.queryTick) (Tags.commitQuery (typedQuery false st.query))
-  -- Enter applies whatever is there, however short, at once.
+  Veto uri songId -> drive (Core.Voted uri songId)
+  -- The search box (Browsing). Enter's own default, a form submitted,
+  -- is stopped here, because only the event can stop it.
+  SetQuery q -> drive (Core.QueryTyped q)
+  QueryPaused tick -> drive (Core.QueryPaused tick)
   Search ev -> do
     liftEffect (preventDefault ev)
-    st <- H.modify \s -> s { queryTick = s.queryTick + 1 }
-    Tags.commitQuery (typedQuery true st.query)
-  ClearQuery -> do
-    H.modify_ \s -> s { query = "", queryTick = s.queryTick + 1 }
-    Tags.commitQuery Nothing
-  PlayStation s -> softly [ "clear", "add " <> Mpd.quote s.url, "play" ]
-  AddPath p -> do
-    st <- H.get
-    case st.dest of
-      -- Host only: a guest has no "Add to" select and no playlists.
-      ToPlaylist n | st.role == Host -> do
-        send Cmd RFire ("playlistadd " <> Mpd.quote n <> " " <> Mpd.quote p)
-        H.modify_ _ { libNote = Just ("Added " <> Mpd.basename p <> " to the playlist " <> n <> ".") }
-      _ -> send Cmd RFire ("add " <> Mpd.quote p)
-    when (st.role == Guest) do
-      -- Attribution, on the file itself. For a folder MPD has no single
-      -- URI to sticker, so a folder appended by a guest is unattributed.
-      send Cmd RFire ("sticker set song " <> Mpd.quote p <> " " <> stickerName <> " " <> Mpd.quote st.nickname)
-      H.modify_ \s -> s { addedBy = (Tuple p st.nickname) : s.addedBy }
-      -- The one transport command a guest can cause: a silent player
-      -- starts when a guest adds something to it.
-      when (st.status.state == Stopped) (softly [ "play" ])
-  PlayPath p -> softly [ "clear", "add " <> Mpd.quote p, "play" ]
-  PlayPos n -> softly [ "play " <> show n ]
-  -- By the row's index on the page. The row leaves the page at once and
-  -- MPD is told to delete that song by its id, which names the same
-  -- queue entry whatever has moved since the page last read the queue.
-  -- Deleting by position was a count taken from a list that the delete
-  -- before it had already shortened.
-  DeletePos i -> do
-    st <- H.get
-    -- The ticks were of places, and every place after this one moves.
-    RowOps.clear
-    for_ (Array.index st.queue i) \song -> do
-      H.modify_ \s -> s
-        { queue = renumbered (fromMaybe s.queue (Array.deleteAt i s.queue))
-        , status = s.status { queueLength = max 0 (s.status.queueLength - 1) }
-        }
-      queueTouched
-      let
-        line = case song.id of
-          Just id -> "deleteid " <> show id
-          Nothing -> "delete " <> show (fromMaybe i song.pos)
-      -- Removing the track that is playing cuts it off, so that one
-      -- removal is eased. The rest change nothing anyone can hear.
-      if song.pos == st.status.song && st.status.state == Playing then softly [ line ]
-      else send Cmd RFire line
-  ClearQueue -> do
-    st <- H.get
-    case st.clearArmed of
-      Just _ -> do
-        H.modify_ _ { clearArmed = Nothing }
-        softly [ "clear" ]
-      Nothing -> do
-        let
-          press = st.clearTick + 1
-        H.modify_ _ { clearArmed = Just press, clearTick = press }
-        void $ H.fork do
-          H.liftAff (delay (Milliseconds clearConfirmMs))
-          handle (ClearDisarm press)
-  ClearDisarm press -> do
-    armed <- H.gets _.clearArmed
-    when (armed == Just press) (H.modify_ _ { clearArmed = Nothing })
-  UpdateLibrary -> send Cmd RFire "update"
+    drive Core.QueryEntered
+  ClearQuery -> drive Core.QueryCleared
+  PlayStation s -> drive (Core.StationPlayed s.url)
+  AddPath p -> drive (Core.PathAdded p)
+  PlayPath p -> drive (Core.PathPlayed p)
+  PlayPos n -> drive (Core.RowPlayed n)
+  DeletePos i -> drive (Core.RowRemoved i)
+  ClearQueue -> drive Core.ClearPressed
+  ClearDisarm press -> drive (Core.ClearDue press)
+  UpdateLibrary -> drive (Core.Line "update")
   YtOpened -> Youtube.opened
   YtClosed -> Youtube.closed
   YtChunk raw -> Youtube.received raw
@@ -834,16 +638,14 @@ perform = case _ of
   DeletePlaylist n -> Playlists.delete n
   RenameText t -> H.modify_ _ { plRename = t }
   RenamePlaylist ev -> Playlists.rename ev
-  PlRemove i -> RowOps.clear *> Playlists.remove i
+  PlRemove i -> drive Core.TicksCleared *> Playlists.remove i
   PlPlayFrom name row -> Playlists.playFrom name row
-  PickRow row ev -> RowOps.pick row ev
-  PickAllRows -> RowOps.pickAll
-  ClearRows -> RowOps.clear
-  RemovePicked -> RowOps.removePicked
-  MovePicked code -> RowOps.movePicked code
-  ToggleLock -> do
-    st <- H.modify \s -> s { locked = not s.locked }
-    liftEffect (Lock.save st.locked)
+  PickRow row ev -> drive (Core.RowTicked row (MouseEvent.shiftKey ev))
+  PickAllRows -> drive Core.AllTicked
+  ClearRows -> drive Core.TicksCleared
+  RemovePicked -> drive Core.TickedRemoved
+  MovePicked code -> drive (Core.TickedMoved code)
+  ToggleLock -> drive Core.LockToggled
   -- A change to the rule, and then what it finds once the changes
   -- pause. The file a rule is like is set from a row and runs at once
   -- (Smart.set), so it is not waited on.
@@ -863,47 +665,13 @@ perform = case _ of
   SmartQueue play -> Smart.toQueue play
   SmartOpen name -> Smart.open name
   SmartRebuild name -> Smart.rebuild name
-  -- Previous or next, pressed. Nothing happens yet: a release inside
-  -- holdDelayMs is a skip (SkipClick), and a press that lasts longer
-  -- starts to scrub.
-  HoldStart dir -> do
-    st <- H.modify \s -> s
-      { holdTick = s.holdTick + 1
-      , hold = Just { dir, press: s.holdTick + 1, seeking: false, steps: 0 }
-      , swallow = false
-      }
-    let
-      press = st.holdTick
-    void $ H.fork do
-      H.liftAff (delay (Milliseconds holdDelayMs))
-      scrub press
-  -- Released, or the pointer left the button. The release of a press
-  -- that scrubbed is followed by a click, which must not also skip.
-  HoldEnd -> do
-    st <- H.get
-    H.modify_ \s -> case s.hold of
-      Just h -> s { hold = Nothing, swallow = h.seeking }
-      Nothing -> s
-    -- The scrub was silent (scrub, below). Land where it stopped, and
-    -- let the deck bring the level back once MPD is playing from there.
-    for_ st.hold \h -> when h.seeking do
-      softly [ "seekcur " <> show st.status.elapsed ]
-      deckSend "release"
-  SkipClick dir -> do
-    st <- H.get
-    if st.swallow then H.modify_ _ { swallow = false }
-    else softly [ if dir < 0 then "previous" else "next" ]
-  SetBarTab t -> H.modify_ _ { barTab = t }
-  -- The deck holds the mode, so the switch asks it and the bar changes
-  -- when the deck says so, on every page at once. A host with no deck
-  -- (the null output) has nothing to fade, and the switch changes only
-  -- how this page adds from the library.
-  ToggleAlbumMode -> do
-    st <- H.get
-    case st.deck of
-      Just k | k.ready -> deckSend ("kissaten " <> (if st.albumMode then "0" else "1"))
-      _ -> modeShown (not st.albumMode)
-  SetDest raw -> H.modify_ _ { dest = if raw == "" then ToQueue else ToPlaylist raw, libNote = Nothing }
+  -- Previous or next held down scrubs, and a short press skips (Deeds).
+  HoldStart dir -> drive (Core.HoldBegan dir)
+  HoldEnd -> drive Core.HoldEnded
+  SkipClick dir -> drive (Core.SkipPressed dir)
+  SetBarTab t -> drive (Core.BarTabSet t)
+  ToggleAlbumMode -> drive Core.ModeToggled
+  SetDest raw -> drive (Core.DestSet raw)
   RoomOpened name serial -> Rooms.opened name serial
   RoomClosed name serial -> Rooms.closed name serial
   RoomChunk name serial raw -> Rooms.received name serial raw
@@ -943,80 +711,62 @@ smartSoon = do
     H.liftAff (delay (Milliseconds smartPauseMs))
     handle (SmartPaused tick)
 
--- | A queue with every row's position set to where it now sits, after
--- | the page has moved or removed one itself.
-renumbered :: Array Mpd.Song -> Array Mpd.Song
-renumbered = Array.mapWithIndex \i s -> s { pos = Just i }
-
--- | One line from the deck, as its words (nix/module/volume.nix lists
--- | them).
-heard :: forall o m. MonadAff m => Array String -> M o m Unit
-heard = case _ of
-  [ "settings", on, fade, glide ] ->
-    case fromString on, fromString fade of
-      Just k, Just f -> do
-        H.modify_ _ { kiss = { fade: f, glide } }
-        modeShown (k == 1)
-      _, _ -> pure unit
-  words | Array.head words == Just "voices" ->
-    H.modify_ _ { voices = voicesOf (Array.drop 1 words) }
-  [ "level", target, sounding, cutting ] ->
-    case fromString target, fromString sounding of
-      Just t, Just s -> H.modify_ \st ->
-        let
-          -- The cap stays where the hand put it until the deck has
-          -- taken that level as its target.
-          done = not st.volSending && arrived st.volDraft (Just t)
-        in
-          st
-            { deckLevel = Just { target: t, sounding: s, cutting: cutting == "1" }
-            , volDraft = if done then Nothing else st.volDraft
-            , volSent = if done then Nothing else st.volSent
-            }
-      _, _ -> pure unit
-  -- A cut MPD refused, or one the deck could not run. MPD's own refusal
-  -- reads as it would have on the command connection.
-  words | Array.head words == Just "err" ->
-    fault (joinWith " " (Array.drop 1 words))
-  _ -> pure unit
-
--- | The deck's voices line, after its first word: six words to a sound
--- | (packages/nixtune-deck, Requests.hs).
-voicesOf :: Array String -> Array Voice
-voicesOf ws = case Array.take 6 ws of
-  [ i, el, dur, st, fade, left ] ->
-    case fromString i, fromString el, fromString dur, stateOf st, fromString fade, fromString left of
-      Just id, Just e, Just d, Just state, Just f, Just l ->
-        { id, elapsed: ms e, duration: if d < 0 then 0.0 else ms d, state, fade: ms f, left: ms l } : voicesOf (Array.drop 6 ws)
-      _, _, _, _, _, _ -> []
-  _ -> []
-  where
-  ms n = toNumber n / 1000.0
-  stateOf = case _ of
-    "in" -> Just Coming
-    "out" -> Just Going
-    "on" -> Just Steady
-    _ -> Nothing
-
--- | How long the player's change to a new track takes: as long as the
--- | crossfade still has to run, as the deck says it (the longer of what
--- | is left of the new track's fade in and the old one's fade out), or a
--- | short default when it has said nothing.
-morphMs :: State -> Int -> Int
-morphMs st id =
+-- | Carry out one step of the core: write the state it gives, once, which
+-- | is one drawing of the page, and then run its commands in order. This
+-- | is the only place a message from the player reaches the state.
+drive :: forall o m. MonadAff m => Core.Msg -> M o m Unit
+drive msg = do
+  st <- H.get
   let
-    coming = map _.left (filter (\v -> v.id == id && v.state == Coming) st.voices)
-    going = map _.left (filter (\v -> v.id /= id && v.state == Going) st.voices)
-    longest = Array.foldl max 0.0 (coming <> going)
-  in
-    if longest > 0.0 then clamp 300 12000 (Int.round (longest * 1000.0)) else morphDefaultMs
+    r = Core.step msg st
+  when r.changed (H.put r.state)
+  for_ r.commands run
 
--- | Kissaten mode on or off, as shown. The bar's third tab holds the fade
--- | controls and goes with them.
-modeShown :: forall o m. MonadAff m => Boolean -> M o m Unit
-modeShown on = do
-  st <- H.modify _ { albumMode = on }
-  when (not on && st.barTab == TabKiss) (H.modify_ _ { barTab = TabVolume })
+-- | One command of the core's.
+run :: forall o m. MonadAff m => Core.Command -> M o m Unit
+run = case _ of
+  Core.Send conn req line -> send conn req line
+  Core.SendList conn lines -> sendList conn lines
+  Core.ToDeck line -> deckSend line
+  -- A wait is a message that comes back: the core asks to be told
+  -- again, and nothing here sleeps on its behalf in the meantime.
+  Core.Later ms msg -> void $ H.fork do
+    H.liftAff (delay (Milliseconds (toNumber ms)))
+    drive msg
+  Core.Now msg -> drive msg
+  Core.Reopen conn -> reopen conn
+  -- The browser's store, and the page's own lists: what is found is
+  -- given back to the core as a message.
+  Core.ReadStore axis tag stamp -> do
+    hit <- liftEffect (Cache.read tag stamp)
+    drive (Core.StoreSaid axis hit)
+  Core.WriteStore tag stamp values -> liftEffect (Cache.write tag stamp values)
+  Core.PlaceColumn axis top -> do
+    el <- H.getRef (colRef axis)
+    for_ el \e -> do
+      liftEffect (Element.setScrollTop top e)
+      actual <- liftEffect (Element.scrollTop e)
+      drive (Core.ColumnAt axis actual)
+  Core.PlaceTracks top -> do
+    el <- H.getRef tracksRef
+    for_ el \e -> liftEffect (Element.setScrollTop top e)
+  Core.MeasureLists -> measureLists
+  -- Beside whatever else is going on: the catalog may take seconds.
+  Core.AskCatalog path wanted w -> void $ H.fork do
+    got <- H.liftAff (Canon.query path wanted)
+    drive (Core.CatalogSaid w got)
+  Core.Hand chore -> case chore of
+    Core.AskFacts -> Facts.refresh
+    Core.LookNear -> Near.seen
+    Core.RefreshPlaylists -> Playlists.refresh
+    Core.RefreshMarks -> Marks.refresh
+    Core.Fault text -> fault text
+    Core.SaveLock on -> liftEffect (Lock.save on)
+    Core.ConnectDeck -> do
+      path <- H.gets (\st -> st.caps >>= _.volumePath)
+      for_ path connectDeck
+    Core.Reply req block -> reply req block
+    Core.Refusal req -> failed req
 
 -- | Write the library's layout to the browser's store.
 saveLayout :: forall o m. MonadAff m => M o m Unit
@@ -1060,55 +810,24 @@ edgeScroll = do
           H.modify_ \s -> s { drag = map (\x -> if x.startY == d.startY && x.from == d.from then x { scroll = after } else x) s.drag }
     edgeScroll
 
--- | One step of a scrub, and the next one after it, for as long as the
--- | press that started it is still down.
-scrub :: forall o m. MonadAff m => Int -> M o m Unit
-scrub press = do
-  st <- H.get
-  for_ st.hold \h -> when (h.press == press) do
-    let
-      seekable = st.status.duration > 0.0 && st.status.state /= Stopped
-      by = (if h.steps >= holdFastAfter then holdStepFast else holdStep) * toNumber h.dir
-      last = max 0.0 (st.status.duration - 1.0)
-      to = clamp 0.0 last (st.status.elapsed + by)
-      -- A scrub that has reached the end it is heading for has nowhere
-      -- to go, and one that has gone on for holdMostSteps is one whose
-      -- release was lost (a phone that dropped the touch). Either ends
-      -- as a release would, so a scrub always ends.
-      atEnd = if h.dir > 0 then st.status.elapsed >= last else st.status.elapsed <= 0.0
-      over = atEnd || h.steps >= holdMostSteps
-    if seekable && not over then do
-      H.modify_ \s -> s
-        { hold = Just (h { seeking = true, steps = h.steps + 1 })
-        , status = s.status { elapsed = to }
-        }
-      -- A scrub is a run of cuts, several a second. It is done in
-      -- silence: the first step tells the deck to hold the level down
-      -- after its cuts, every step is a cut, and the release lets the
-      -- level come back (HoldEnd).
-      when (h.steps == 0) (deckSend "hold")
-      softly [ "seekcur " <> show to ]
-      H.liftAff (delay (Milliseconds holdEveryMs))
-      scrub press
-    else when h.seeking (handle HoldEnd)
-
--- | How many rows the reorderable list on screen has: the open
--- | playlist's while one is open, the queue's otherwise.
-shownRows :: State -> Int
-shownRows st = case Playlists.editing st of
-  Just _ -> length st.plSongs
-  Nothing -> length st.queue
-
--- | The tag browser has just come on screen. Its columns were fetched at
--- | startup, so this usually asks for nothing; a page whose fetch never
--- | happened (the library connection came up after the stamp) asks now.
--- | Either way the new elements are put where the state says they were
--- | and measured.
-showTags :: forall o m. MonadAff m => M o m Unit
-showTags = do
-  st <- H.get
-  when (null st.browser.artist.values && not st.browser.artist.pending) Tags.reload
-  Tags.sync
+-- | Read every list of the Library view off the page and tell the core
+-- | (Core.ListsMeasured): each column's scroll position and height, and
+-- | the track list's with its width. A list that is not on the page is
+-- | left out.
+measureLists :: forall o m. MonadAff m => M o m Unit
+measureLists = do
+  cols <- traverse readColumn axisOrder
+  list <- H.getRef tracksRef >>= traverse \e -> liftEffect do
+    top <- Element.scrollTop e
+    height <- Element.clientHeight e
+    width <- Element.clientWidth e
+    pure { top, height, width }
+  drive (Core.ListsMeasured (Array.catMaybes cols) list)
+  where
+  readColumn axis = H.getRef (colRef axis) >>= traverse \e -> liftEffect do
+    top <- Element.scrollTop e
+    height <- Element.clientHeight e
+    pure { axis, top, height }
 
 -- | A greeting, or the line that ends a reply. These are the only two
 -- | lines off the wire that change anything the page draws.
@@ -1143,7 +862,7 @@ finished conn l
           st <- H.get
           when (st.view == Library) $ case st.mode of
             Folders -> browse st.path
-            Tags -> Tags.reload
+            Tags -> drive Core.ColumnsWanted
   | otherwise = do
       st <- H.get
       block <- case linkOf conn st of
@@ -1151,7 +870,7 @@ finished conn l
         Nothing -> pure []
       case conn of
         Idle -> do
-          changed block
+          drive (Core.Told block)
           send Idle RFire (idleCommand (withDeck st))
         _ -> case uncons (maybe [] _.asked (linkOf conn st)) of
           Nothing -> pure unit
@@ -1160,15 +879,12 @@ finished conn l
             -- A missing sticker is reported by MPD as an error; it is
             -- the normal state of a track nobody attributed.
             when (Mpd.isError l && not (isQuiet req)) (fault l)
-            if Mpd.isError l then failed req else reply req block
+            drive (if Mpd.isError l then Core.Refused req else Core.Answered req block)
 
--- | A request MPD refused. Whatever was waiting on its reply stops
--- | waiting.
+-- | A refusal of a request that belongs to a part of the page the core
+-- | does not hold yet (Core.Refusal).
 failed :: forall o m. MonadAff m => Req -> M o m Unit
 failed = case _ of
-  RStatus -> H.modify_ _ { statusAsk = quietAsk }
-  RCurrent -> H.modify_ _ { currentAsk = quietAsk }
-  RQueue -> H.modify_ _ { queueAsk = quietAsk }
   RSaved -> Playlists.settle
   RPlaylistSongs _ -> Playlists.settle
   RAlbum _ -> Tags.albumFailed
@@ -1181,144 +897,15 @@ failed = case _ of
 withDeck :: State -> Boolean
 withDeck st = isJust (st.caps >>= _.volumePath)
 
--- | The idle connection's reply: which subsystems changed. `status` is
--- | read after every report and the current song after a change of the
--- | player or the queue, each one read in flight at a time, so a burst of
--- | reports costs two reads and not two per report.
-changed :: forall o m. MonadAff m => Array String -> M o m Unit
-changed block = do
-  askStatus
-  when (elem "changed: player" block || elem "changed: playlist" block) askCurrent
-  st <- H.get
-  when (elem "changed: playlist" block && st.view == Queue) askQueue
-  when (elem "changed: sticker" block && st.view == Queue) do
-    send Cmd RStickers stickerFind
-    send Cmd RVetoes vetoFind
-  -- A vote removes a track, so a guest watching the queue needs the
-  -- playlist back even though the page's own tab is what gates the
-  -- fetch above.
-  when (elem "changed: playlist" block && st.view == Queue) (send Cmd RVetoes vetoFind)
-  -- A playlist's colour or rule is a sticker, and another page may
-  -- have just set one.
-  when (elem "changed: sticker" block && st.role == Host && (st.view == Queue || st.view == Library)) Marks.refresh
-  -- Every stored playlist command raises this, from this page or any
-  -- other, so the saved list and the open playlist are only ever what
-  -- MPD has on disk.
-  when (elem "changed: stored_playlist" block && (st.view == Queue || st.view == Library) && st.role == Host) Playlists.refresh
-  when (elem "changed: database" block || elem "changed: update" block) do
-    -- Only the folder tree is refreshed here. The tag columns follow
-    -- the database stamp that this `stats` carries, so reloading them
-    -- here as well would fetch the artist list twice for one rescan.
-    send Cmd RStats "stats"
-    when (st.view == Library && st.mode == Folders) (browse st.path)
-
--- | A command connection's reply, read against what was asked.
+-- | A reply that belongs to a part of the page the core does not hold
+-- | yet (Core.Reply): the library's columns, the playlists and their
+-- | marks.
 reply :: forall o m. MonadAff m => Req -> Array String -> M o m Unit
 reply req block = case req of
-  -- A status that something has overtaken is still shown: it is a true
-  -- picture a moment old, and the read that follows replaces it.
-  RStatus -> do
-    let
-      status = Mpd.parseStatus block
-      -- On a host with no deck the draft is cleared when MPD reports the
-      -- level asked for, once the sender has stopped. With a deck the
-      -- deck's own report clears it (Main.heard).
-      done st = isNothing st.deck && not st.volSending && arrived st.volDraft status.volume
-    again <- H.gets _.statusAsk.again
-    H.modify_ \st ->
-      st
-        { status = status
-        , volDraft = if done st then Nothing else st.volDraft
-        , volSent = if done st then Nothing else st.volSent
-        , statusAsk = quietAsk
-        }
-    when again askStatus
-  RCurrent -> do
-    let
-      cur = head (Mpd.parseSongs block)
-    before <- H.get
-    again <- H.gets _.currentAsk.again
-    H.modify_ \st ->
-      st
-        { current = cur
-        , artTry = if map _.file cur == map _.file st.current then st.artTry else 0
-        , currentAsk = quietAsk
-        }
-    -- A new track: the player turns from the old one to it, in the time
-    -- the crossfade into it takes.
-    case before.current, cur of
-      Just old, Just new | old.file /= new.file || old.id /= new.id -> do
-        let
-          ms = morphMs before (fromMaybe 0 new.id)
-          key = before.morphTick + 1
-          sweep =
-            if before.status.duration > 0.0 then clamp 0.0 1.0 (before.status.elapsed / before.status.duration)
-            else 0.0
-        H.modify_ _
-          { morph = Just { title: Mpd.songTitle old, line: Mpd.songLine old, art: artUrl before, sweep, ms, key }
-          , morphTick = key
-          }
-        void $ H.fork do
-          H.liftAff (delay (Milliseconds (toNumber (ms + 200))))
-          handle (MorphDone key)
-      _, _ -> pure unit
-    when again askCurrent
-    queueOpen <- H.gets \st -> st.view == Queue
-    when queueOpen Facts.refresh
-  -- A reply that something has overtaken is not shown: the read that
-  -- follows it is already owed, and showing this one would put back a
-  -- row the page has just removed until that read took it out again.
-  RQueue -> do
-    again <- H.gets _.queueAsk.again
-    H.modify_ \st ->
-      let
-        queue = if again then st.queue else Mpd.parseSongs block
-      in
-        st
-          { queue = queue
-          -- A ticked row stays ticked wherever it now is.
-          , rowPicks = if isJust (Playlists.editing st) then st.rowPicks else RowOps.requeued st.queue queue st.rowPicks
-          , queueAsk = quietAsk
-          }
-    when again askQueue
-    -- The tempo and key of whatever is queued now (Facts).
-    unless again Facts.refresh
-  RStats -> do
-    before <- H.gets _.dbStamp
-    let
-      stats = Mpd.parseStats block
-    H.modify_ _ { songs = stats.songs, dbStamp = stats.stamp }
-    Tags.setLibraryCount stats.songs
-    -- The index is fetched as soon as the stamp is known, not when the
-    -- Library tab is first opened, so the column is already there when
-    -- it is. On a warm cache this costs nothing at all.
-    when (stats.stamp /= before) do
-      mode <- H.gets _.mode
-      when (mode == Tags) Tags.reload
-  RBrowse p -> H.modify_ _ { path = p, entries = Mpd.parseEntries block }
-  RStickers -> H.modify_ _ { addedBy = Mpd.parseStickers block }
-  RVetoes -> H.modify_ _ { vetoes = Mpd.parseStickers block }
-  RTagValues axis gen -> Tags.tagValues axis gen block
-  RTrackCount gen -> Tags.trackCount gen block
-  RTracks w -> Tags.tracks w block
-  -- An OK is the answer; the reply's rows do not matter.
-  RProbe -> Tags.modifyBrowser _ { regex = true }
   RSaved -> Playlists.savedReply block
   RPlaylistSongs n -> Playlists.songsReply n block
   RAlbum w -> Tags.albumReply w block
   RHues -> Marks.huesReply block
   RRules -> Marks.rulesReply block
   RFiles names -> Marks.filesReply names block
-  RQuietly -> pure unit
-  RFire -> pure unit
-
--- | What the search box holds, as a search: trimmed, and Nothing when it
--- | is empty or, unless Enter was pressed, shorter than searchMinChars.
-typedQuery :: Boolean -> String -> Maybe String
-typedQuery enter raw =
-  let
-    q = trim raw
-  in
-    if q == "" then Nothing
-    else if enter || length (toCharArray q) >= searchMinChars then Just q
-    else Nothing
+  _ -> pure unit

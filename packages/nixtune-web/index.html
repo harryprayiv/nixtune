@@ -1353,6 +1353,8 @@ button.rescan.busy .i { animation: turn 1.4s linear infinite; color: var(--tui-l
 /* What the rule found, while the answer to the rule as it now stands is
    on its way: still there, dimmed, and replaced in place. */
 .list.stale { opacity: .55; transition: opacity 160ms var(--ease, ease); }
+/* A row of a long queue that is nowhere near the screen: its place, and nothing in it (Near.purs). */
+.list li.song.far, .pane .list li.song.far { height: var(--far, 2.7rem); box-sizing: border-box; padding: 0; }
 </style>
 <script defer src="index.js"></script>
 </head>

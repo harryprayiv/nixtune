@@ -24,6 +24,7 @@
   callPackage,
   fetchurl,
   esbuild,
+  nodejs,
 }:
 let
   purs = callPackage ./purs.nix { };
@@ -61,6 +62,7 @@ stdenvNoCC.mkDerivation {
     root = ./.;
     fileset = lib.fileset.unions [
       ./src
+      ./test
       ./index.html
     ];
   };
@@ -68,6 +70,8 @@ stdenvNoCC.mkDerivation {
   nativeBuildInputs = [
     purs
     esbuild
+    # Runs test/CoreSpec.purs in the build. Not in what is installed.
+    nodejs
   ];
 
   buildPhase = ''
@@ -75,7 +79,17 @@ stdenvNoCC.mkDerivation {
 
     ${unpack}
 
-    purs compile 'src/**/*.purs' 'deps/*/src/**/*.purs'
+    purs compile 'src/**/*.purs' 'test/**/*.purs' 'deps/*/src/**/*.purs'
+
+    # The rules of Core.step, tried with no browser and no player
+    # (test/CoreSpec.purs). A case that fails throws, naming it, and
+    # the build stops here. The bundle below starts from Main, which
+    # does not import the tests, so none of them reach index.js.
+    # purs writes ES modules into files named .js; this tells node so.
+    echo '{ "type": "module" }' > package.json
+    echo 'import { main } from "./output/CoreSpec/index.js"; main();' > check.mjs
+    node check.mjs
+    echo "nixtune-web: Core cases passed"
 
     # What `spago bundle --platform browser --bundle-type app` produces: the
     # compiled Main module's main, called once, in a single self-contained

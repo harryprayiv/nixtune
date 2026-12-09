@@ -19,8 +19,9 @@ import Prelude
 import Canon (Fact)
 import Canon as Canon
 import Data.Array as Array
+import Data.Array.NonEmpty as NonEmpty
 import Data.Maybe (Maybe(..))
-import Data.String (joinWith)
+import Data.String (Pattern(..), joinWith, split)
 import Effect.Aff.Class (class MonadAff)
 import Halogen as H
 import Types (M, State, isStream)
@@ -34,19 +35,36 @@ most = 4000
 wanted :: State -> Array String
 wanted st =
   Array.take most
-    ( Array.nub
-        ( Array.sort
-            ( Array.filter (not <<< isStream)
-                (map _.file st.queue <> Array.fromFoldable (map _.file st.current))
+    ( map NonEmpty.head
+        ( Array.group
+            ( Array.sort
+                ( Array.filter (not <<< isStream)
+                    (map _.file st.queue <> Array.fromFoldable (map _.file st.current))
+                )
             )
         )
     )
 
--- | Ask the catalog about the queue's files, if they are not the files
--- | it was last asked about. Called when the queue or the current track
--- | has been read. An answer about a set of files that has since
--- | changed is dropped, because the request for the new set is already
--- | out.
+-- | Whether every one of `some` is among `all`, both in order and
+-- | without repeats. One walk down the two.
+within :: Array String -> Array String -> Boolean
+within some all = go 0 0
+  where
+  go i j = case Array.index some i, Array.index all j of
+    Nothing, _ -> true
+    Just _, Nothing -> false
+    Just a, Just b -> case compare a b of
+      EQ -> go (i + 1) (j + 1)
+      GT -> go i (j + 1)
+      LT -> false
+
+-- | Ask the catalog about the queue's files, unless every one of them
+-- | was among the files it was last asked about. Called when the queue
+-- | or the current track has been read. A queue that has only lost
+-- | rows (consume takes one at the end of every track) asks nothing,
+-- | and so draws nothing again for an answer it already has. An answer
+-- | about a set of files that has since grown is dropped, because the
+-- | request for the new set is already out.
 refresh :: forall o m. MonadAff m => M o m Unit
 refresh = do
   st <- H.get
@@ -54,7 +72,7 @@ refresh = do
     files = wanted st
     sign = joinWith "\n" files
   case st.caps >>= _.catalogPath of
-    Just path | sign /= st.knownFor && not (Array.null files) -> do
+    Just path | not (Array.null files) && not (within files (split (Pattern "\n") st.knownFor)) -> do
       H.modify_ _ { knownFor = sign }
       void $ H.fork do
         got <- H.liftAff (Canon.about path files)

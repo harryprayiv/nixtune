@@ -534,6 +534,11 @@ type State =
   -- twice.
   , known :: Array { file :: String, fact :: Fact }
   , knownFor :: String
+  -- The rows of a long queue that are drawn in full, first and last,
+  -- and the height given to the place of each of the others, in
+  -- pixels; 0 until a row has been measured (Near).
+  , near :: { first :: Int, last :: Int }
+  , farPx :: Number
   -- The reads that follow every change, one in flight each (Ask).
   , statusAsk :: Ask
   , currentAsk :: Ask
@@ -658,6 +663,9 @@ initial =
   , propMoved: false
   , known: []
   , knownFor: ""
+  -- The top of the list, which is where a page opens (Near.start).
+  , near: { first: 0, last: 80 }
+  , farPx: 0.0
   , statusAsk: quietAsk
   , currentAsk: quietAsk
   , queueAsk: quietAsk
@@ -752,6 +760,8 @@ data Action
   -- The window changed size, or a view with lists in it was opened:
   -- measure the lists again.
   | Measure
+  -- The page scrolled: a long queue may have new rows on screen (Near).
+  | PageScrolled
   | Veto String (Maybe Int)
   | AddFilter
   | PlayFilter

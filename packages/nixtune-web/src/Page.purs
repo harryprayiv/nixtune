@@ -22,6 +22,7 @@ import Library (libraryView)
 import Marks as Marks
 import Mpd (PlayState(..))
 import Mpd as Mpd
+import Near as Near
 import NowView (nowInfo)
 import Player (display, playerBar, qualityBadges, record, seekRow)
 import PlaylistView as PlaylistView
@@ -71,7 +72,7 @@ render st = HH.main_
                  ]
           )
       ]
-  , HH.section [ cls "page", HP.ref pageRef ] $ case st.view of
+  , HH.section [ cls "page", HP.ref pageRef, HE.handler (EventType "scroll") (const PageScrolled) ] $ case st.view of
       NowPlaying -> nowPlaying st
       Queue -> queueView st
       Library -> libraryView st
@@ -245,7 +246,14 @@ queueView st = case st.role, st.pane of
   pane kind = HH.div [ classes [ "pane", "pane-" <> kind ] ]
   queueList =
     if null st.queue then HH.p [ cls "empty" ] [ HH.text "The queue is empty. Add something from the library or pick a station." ]
-    else HH.ul [ classes ([ "list" ] <> (if isJust st.drag then [ "dragging" ] else [])) ] (Array.mapWithIndex item st.queue)
+    else
+      HH.ul
+        ( [ classes ([ "list" ] <> (if isJust st.drag then [ "dragging" ] else [])) ]
+            -- The height of the place of a row that is not drawn (Near).
+            <> (if st.farPx > 0.0 then [ HP.style ("--far:" <> show st.farPx <> "px") ] else [])
+        )
+        (Array.mapWithIndex item st.queue)
+  rowCount = length st.queue
   -- Where the player is. Everything before it has been played, which is
   -- what dims those rows, except a song still fading out in the room;
   -- with random on the order is not the order they were heard in, so
@@ -253,7 +261,20 @@ queueView st = case st.role, st.pane of
   playing = st.status.song
   -- Where every row is drawn while one is dragged (Reorder.drawn).
   shape = drawn st.drag st.rowPicks
-  item i s =
+  -- A row of a long queue that is nowhere near the screen is drawn as
+  -- its place only: the same row of the list with the same ref, so a
+  -- drag measures it like any other, and nothing in it (Near). A row
+  -- the room hears, the row that is playing and a row held by a drag
+  -- are always drawn in full, wherever they are.
+  item i s
+    | Near.isFar st.near rowCount i && not (lifted shape i) && Just (fromMaybe i s.pos) /= playing && not (Array.any (\v -> Just v.id == s.id) st.voices) =
+        HH.li
+          ( [ HP.ref (rowRef i), classes [ "song", "far" ] ]
+              <> maybe [] (\y -> [ HP.style y ]) (rowStyle shape i)
+          )
+          []
+    | otherwise = fullItem i s
+  fullItem i s =
     HH.li
       ( [ HP.ref (rowRef i)
         , classes

@@ -296,15 +296,6 @@ askQueue = do
     H.modify_ _ { queueAsk = { out: true, again: false } }
     send Cmd RQueue "playlistinfo"
 
--- | The page has just changed its own copy of the queue, ahead of MPD:
--- | a row removed or dropped somewhere new. A read that is already in
--- | flight was answered before that change and would undo it on screen,
--- | so it is marked stale. Its reply is then not shown and one more read
--- | follows, which MPD answers after the command, because both went down
--- | the one connection in order.
-queueTouched :: forall o m. M o m Unit
-queueTouched = H.modify_ \st -> if st.queueAsk.out then st { queueAsk = st.queueAsk { again = true } } else st
-
 -- | What the page asks for the moment the command connection comes up.
 -- | The queue itself is NOT here: `status` carries its length, which is
 -- | all any view but the Queue needs, and fetching a few hundred entries

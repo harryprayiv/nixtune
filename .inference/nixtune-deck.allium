@@ -1102,6 +1102,14 @@ default KnownIssue worker_proof_not_yet_on_the_pi = {
     closes_when: "on the kitchen Pi: pause, leave it two minutes, press skip or play on a row. The command runs and no notice appears. `journalctl -u nixtune-deck --since -5min` shows no \"MPD connection failed\""
 }
 
+default KnownIssue track_end_stall_was_the_page = {
+    repo: nixtune,
+    name: "a track's natural end reported as not followed was the page, not the deck",
+    status: closed,
+    effect: "reported 2026-12-08 from the kitchen Pi: a track reached its end and the Queue view stayed where it was. The Pi's journals for that minute: MPD logged the track played at 15:36:16 and the deck logged \"crossfading into the next track over 11998 ms\" at 15:36:17, and the next track played to its end at 15:40:55. The deck and MPD did what they should. The queue held 1082 rows with consume and shuffle on, and the page could not draw that many rows as often as its state changed (nixtune-page.allium P79). Tried the same day off the Pi with a real MPD 0.23, the deck as it is with the worker's proof (rule WorkerConnectionProven), and a stand-in for aplay: at every natural end, with 4 rows and with 1080, the card went from one tone to the next and the Conductor's status went to the next song",
+    closes_when: "closed 2026-12-08 for the deck; the page's part is P79"
+}
+
 default KnownIssue deck_fallback_cut = {
     repo: nixtune,
     name: "a page whose side door to the deck is down sends cuts to MPD itself",
