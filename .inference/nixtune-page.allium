@@ -3881,7 +3881,8 @@ deferred Nixtune.system             -- see: nixtune.allium
 --     Heard  P80's rules: what the player and the deck say
 --     Deeds  what the listener does
 --     Core   step: the rule for each message
---   (and Browsing, P82; Sending, Saved and Builder, P83)
+--   (and Browsing, P82; Sending, Saved and Builder, P83; Links,
+--   Facts, Near, Youtube and Rooms, P84. Chore and `hand` went in P84.)
 --   Main reads what a rule needs out of the browser's event (a
 --   pointer's height, whether shift was down, which arrow) and passes
 --   plain values on. A rule never holds an event.
@@ -4095,6 +4096,101 @@ deferred Nixtune.system             -- see: nixtune.allium
 --   the catalog's list, a rule saved or made again, a rename, colours
 --   on an MPD that keeps them (0.24). CoreSpec tries the rule of each.
 --   Nothing on the Pi, blade or a phone.
+--
+-- P84  Connections, views, the rooms, the YouTube box, what the
+--      catalog knows of the queue and which rows are drawn go through
+--      the same function (2026-12-09)
+--     Links    a connection greeting, going, being opened again and
+--              kept alive; a view opening; a folder opening; folders
+--              or tags; the window changing size
+--     Facts    what the catalog knows of the queue's files
+--     Near     which rows of a long queue are drawn in full (P79)
+--     Youtube  the YouTube box
+--     Rooms    the Rooms view
+--   Main keeps the sockets. It tells the core that one opened, said
+--   something or closed (Greeted, Dropped, YtUp, YtSaid, YtDown,
+--   RoomUp, RoomSaid, RoomDown) and does what the core asks of them
+--   (Connect, ConnectDeck, ConnectHelper, OpenRoom, CloseRooms,
+--   ToHelper, ToRoom).
+--
+--   rule TheCoreNeverReadsThePage
+--     which rows of the queue are on screen is read by Main (a binary
+--     search of the rows' boxes, MeasureQueue) and given to the core
+--     as three numbers (RowsSeen first, first-below, height). Near
+--     chooses the window from them. A scroll of the page asks for the
+--     measure directly; a queue read and a resize ask through the
+--     core.
+--   rule ASocketEventNamesItsSocket
+--     a room's events carry the serial of the socket they came from,
+--     and the core ignores one whose serial is not the room's present
+--     socket. A connection's Greeted says whether anything was waiting
+--     on it, since only Main sees the held lines.
+--   rule BringSilencesOnlyOnceJoined
+--     unchanged in behaviour, now a rule with cases: Bring here sends
+--     `follow` to this room, keeps {origin, source}, and sends
+--     `silence` to the origin only when a status from the source lists
+--     this room in its audience. After twenty seconds without that the
+--     origin is left playing and this room's row says so.
+--   Moved, with behaviour unchanged: what is read when the command
+--   connection greets and what the idle connection is told to watch;
+--   the library connection asking again only when it came back with
+--   nothing waiting; a lost connection opened again after 1.5 s and
+--   the notice after 8 s if it is still down; the ping every 25 s on a
+--   connection with nothing outstanding; what each view reads when it
+--   opens; the catalog asked about the queue's files only when one is
+--   new, a stale answer dropped, a silence asked again; the YouTube
+--   box's notes, its retry after 2 s; every button of the Rooms view,
+--   the two-press Silence, a room tried again after 5 s.
+--   Removed, because the core holds what they did: Flow.Chore,
+--   Flow.Hand and Flow.hand; Near.seen; Facts.refresh and Facts.said
+--   as page actions (they are rules of the same names); Youtube's and
+--   Rooms' page actions (rules of the same names, and Rooms.open and
+--   Rooms.close are Main.openRoom and the CloseRooms command);
+--   Main.withDeck and Main.standing. No file is removed.
+--   STILL in the handlers: the socket transport (Net), the drags that
+--   measure the page (a queue row, a column's button, a divider, a
+--   table column), column scrolling, the track table's sort and
+--   columns, the layout kept in the browser. Main writes the state in
+--   23 places, from 91 at b47c68f. The state the core is given still
+--   holds the sockets, so CoreSpec's fixtures stand in for them.
+--
+-- Verified, 2026-12-09 (P84)
+--   test/CoreSpec.purs, 131 cases (22 of P84), all pass under node 22.
+--   Three faults put in on purpose (Bring silencing before this room
+--   had joined; a stale answer about the queue's files shown; a
+--   library socket opened to cancel asking for the columns again)
+--   failed one case each. The first was not caught at first and the
+--   Bring case was strengthened until it was. Page compiles with no
+--   warnings. NOT built with Nix here.
+--   In headless Chromium against the real deck and MPD 0.23:
+--   sixty seconds of the 1080-row queue with consume, random and a
+--   12 s crossfade, the tab's count, the current row and the record
+--   followed every change with no stall; at 1500 and 390 px wide the
+--   rows drawn in full followed the screen at the top, middle and
+--   bottom and a drag of a row left MPD's queue as expected; pause,
+--   play, next, a held next, seek, the level, remove, remove ticked
+--   and Clear did to MPD what they say (next with random and consume
+--   off, since the check expects the following position); the hold
+--   and playlist checks of P81 and P83 pass on the five long tracks.
+--   A page whose bridge was killed for three seconds rejoined with no
+--   notice and still followed a removal from the queue; killed for
+--   ten seconds it showed "The player is not answering. Still
+--   trying." and dropped it on rejoining.
+--   Against a pretend house (two rooms and a helper, harness only):
+--   a link went to the helper once, trimmed, and the box showed
+--   "Queued 2 of 2 from the playlist." and emptied; opening Rooms
+--   subscribed to both rooms; Everywhere, Release and Bring here sent
+--   `follow kitchen` to lab, `own` to lab, and `follow lab` to
+--   kitchen then `silence` to lab; one press of Silence sent nothing;
+--   leaving and returning subscribed again.
+--   Against the pretend MPD and the catalog, the filter, narrowing,
+--   scroll, notice and smart builder checks gave the same results as
+--   at P83.
+--   NOT tried: the real nixtune-room coordinator or the real YouTube
+--   helper (their wire is taken from the page's own comments), a room
+--   that drops, a Bring that never joins, a refusal from a room.
+--   CoreSpec tries the rule of each of the last three. Nothing on the
+--   Pi, blade or a phone.
 --
 -- Deku, looked at 2026-12-08 (github.com/mikesol/purescript-deku at
 -- 753e9eb, and the registry)

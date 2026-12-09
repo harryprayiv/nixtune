@@ -17,7 +17,6 @@ module Flow
   , Fetch
   , RuleFor(..)
   , Command(..)
-  , Chore(..)
   , Step
   , Flow
   , change
@@ -27,7 +26,6 @@ module Flow
   , toDeck
   , soft
   , later
-  , hand
   , now
   , touchQueue
   , touchPlaylist
@@ -49,7 +47,7 @@ import Data.Foldable (for_)
 import Data.Int (round)
 import Data.Maybe (Maybe(..))
 import Mpd as Mpd
-import Types (Ask, BarTab(..), Conn(..), Dest, QueuePane, Req(..), faultMs)
+import Types (Ask, BarTab(..), BrowseMode, Conn(..), Dest, QueuePane, Req(..), View, faultMs)
 import Types as T
 
 -- | Something that happened: the player or the deck said something, a
@@ -240,6 +238,57 @@ data Msg
   | Standing String
   | NoticeDismissed
   | NoticeDue Int
+  -- ---- connections and views (Links) ----
+  -- A connection to MPD greeted, with whether nothing had been waiting
+  -- to go out on it; it went away; it is time to see whether it came
+  -- back, and to open it again; the keepalive's turn.
+  | Greeted Conn Boolean
+  | Dropped Conn
+  | LinkChecked Conn
+  | Reconnect Conn
+  | KeptAlive
+  -- A view opened; a folder of the library opened; the library looked
+  -- at as folders or as tags.
+  | ViewOpened View
+  | FolderOpened String
+  | ModeSet BrowseMode
+  -- The window changed size.
+  | Resized
+  -- ---- what the catalog knows of the queue (Facts) ----
+  -- Its answer about the files it was asked about, named by the
+  -- question, or its silence.
+  | FactsSaid String (Maybe (Array { file :: String, fact :: Canon.Fact }))
+  -- ---- a long queue (Near) ----
+  -- Which rows of the queue are on screen, first and last, and the
+  -- height of the first, as read off the page.
+  | RowsSeen Int Int Number
+  -- ---- the YouTube box (Youtube) ----
+  -- The field typed in and submitted; the helper's socket opened and
+  -- closed; what the helper said; time to open its socket again.
+  | YtTyped String
+  | YtSubmitted
+  | YtUp
+  | YtDown
+  | YtSaid String
+  | HelperRetry
+  -- ---- the rooms (Rooms) ----
+  -- A room's socket opened, closed, and is due to be tried again, each
+  -- with the serial of the socket it is about; what a room said.
+  | RoomUp String Int
+  | RoomDown String Int
+  | RoomRetry String Int
+  | RoomSaid String Int String
+  -- One request of one room; another room's music brought here, and
+  -- the wait for this room to join it over; a room silenced, and the
+  -- wait for the confirming press over; every room following this one.
+  | RoomAsked String String
+  | RoomBrought String
+  | BringDue String String
+  | RoomSilenced String
+  | RoomArmDue Int
+  | RoomsEverywhere
+  -- The rooms' sockets have been closed: what they said goes too.
+  | RoomsForgotten
 
 -- | A press that is waiting for tracks: whether it plays, where they
 -- | go, which list they are of, and whether Kissaten mode orders them.
@@ -300,20 +349,23 @@ data Command
   | AskRule String String RuleFor
   -- A dozen random hues for each of these playlists (HuesRolled).
   | RollHues (Array String)
-  -- Work the Halogen handlers still own.
-  | Hand Chore
-
--- | The work not yet moved into `step`, by name. Each is a part of the
--- | page still in the handlers, or something only a browser can do.
-data Chore
-  -- Ask the catalog about the files in the queue (Facts.refresh).
-  = AskFacts
-  -- Look at which rows of a long queue are on screen (Near.seen).
-  | LookNear
+  -- What the catalog knows of these files, the question named so its
+  -- answer can be told from an older one's (FactsSaid).
+  | AskAbout String (Array String) String
+  -- Read which rows of the queue are on screen (RowsSeen).
+  | MeasureQueue
+  -- Open a connection to MPD, the deck's socket, the YouTube helper's,
+  -- and one room's; close every room's.
+  | Connect Conn
+  | ConnectDeck
+  | ConnectHelper
+  | OpenRoom String
+  | CloseRooms
+  -- One line to the YouTube helper; one to a room's coordinator.
+  | ToHelper String
+  | ToRoom String String
   -- Keep the lock between visits (the browser's store).
   | SaveLock Boolean
-  -- Open the deck's socket again.
-  | ConnectDeck
 
 -- | The next state, whether it differs from the last, and what to do.
 -- | `changed` is false when the message altered nothing, so Main.drive
@@ -343,9 +395,6 @@ later ms m = emit (Later ms m)
 
 now :: Msg -> Flow Unit
 now = emit <<< Now
-
-hand :: Chore -> Flow Unit
-hand = emit <<< Hand
 
 -- | Commands that change what is audible. MPD cuts: a skip, a pause, a
 -- | seek and a new queue each end the sound mid-waveform and begin the

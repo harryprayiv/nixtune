@@ -61,7 +61,7 @@ import Data.Maybe (Maybe(..), fromMaybe, maybe)
 import Data.Number as Number
 import Data.String (joinWith, trim)
 import Data.Tuple (Tuple(..))
-import Flow (Chore(..), Flow, Msg(..), change, hand, later, send, sendList, showMode, soft, toDeck, touchPlaylist, touchQueue)
+import Flow (Command(..), Flow, Msg(..), change, emit, later, send, sendList, showMode, soft, toDeck, touchPlaylist, touchQueue)
 import Glides (nextGlide)
 import Mpd (PlayState(..))
 import Mpd as Mpd
@@ -548,7 +548,7 @@ lockToggled :: Flow Unit
 lockToggled = do
   change \s -> s { locked = not s.locked }
   locked <- gets _.state.locked
-  hand (SaveLock locked)
+  emit (SaveLock locked)
 
 barTabSet :: BarTab -> Flow Unit
 barTabSet t = change _ { barTab = t }

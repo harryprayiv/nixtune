@@ -87,9 +87,11 @@ import Browse (Browser, axisOrder, emptyBrowser, minShare, shiftWidths, shownAxe
 import Cache as Cache
 import Canon as Canon
 import Caps as Caps
-import Data.Array (elem, filter, length, null, snoc, uncons)
+import Data.Array (elem, filter, length, snoc, uncons)
 import Data.Array as Array
-import Data.Either (Either(..))
+import Control.Monad.Except (runExcept)
+import Data.Either (Either(..), hush)
+import Foreign (readString)
 import Data.Foldable (for_)
 import Data.Int (toNumber)
 import Data.Maybe (Maybe(..), fromMaybe, isJust, isNothing, maybe)
@@ -109,45 +111,38 @@ import Halogen.Subscription as HS
 import Halogen.VDom.Driver (runUI)
 import Mpd as Mpd
 import Core as Core
-import Facts as Facts
 import Near as Near
 import Layout as Layout
 import Lock as Lock
-import Net (askQueue, askStatus, browse, connect, connectDeck, connectYoutube, deckSend, linkOf, liveLink, modifyLink, pushLine, refreshAll, reopen, send, sendList, setLink, takeBlock, takeLines)
+import Net (connect, connectDeck, connectYoutube, deckSend, linkOf, liveLink, modifyLink, pushLine, reopen, send, sendList, setLink, socketUrl, takeBlock, takeLines)
 import Nick (nicknameFor, roleFromPath)
 import Page (render)
-import Reorder (dragTarget, edgePull, rowMiddles)
+import Reorder (dragTarget, edgePull, rowMiddles, rowRef)
 import Rooms as Rooms
 import RowOps as RowOps
 import Types
   ( Action(..)
-  , BrowseMode(..)
   , Conn(..)
   , Divider(..)
   , M
+  , QueuePane(..)
   , Req(..)
   , Role(..)
-  , State
   , View(..)
   , browserRef
   , colSwapPx
   , columnsRef
   , headRef
   , keepaliveMs
-  , offlineNoticeMs
   , colRef
   , pageRef
   , tracksRef
   , propFloor
-  , quietAsk
   , idleCommand
   , initial
   , isQuiet
-  , stickerFind
   , stretchFloor
-  , vetoFind
   )
-import Youtube as Youtube
 import Props as Props
 import Web.DOM.Element as Element
 import Web.DOM.HTMLCollection as HTMLCollection
@@ -157,6 +152,9 @@ import Web.HTML (window)
 import Web.HTML.HTMLDocument as HTMLDocument
 import Web.HTML.Window (document, innerHeight)
 import Web.HTML.Window as Window
+import Web.HTML.Location as Location
+import Web.Socket.Event.EventTypes as WSE
+import Web.Socket.Event.MessageEvent as ME
 import Web.Socket.WebSocket as WS
 import Web.UIEvent.KeyboardEvent as KE
 import Web.UIEvent.MouseEvent as MouseEvent
@@ -186,7 +184,7 @@ perform = case _ of
   Init -> do
     r <- H.liftAff Caps.fetch
     case r of
-      Left e -> standing ("capabilities.json could not be read: " <> e)
+      Left e -> drive (Core.Standing ("capabilities.json could not be read: " <> e))
       Right caps -> do
         role <- liftEffect (roleFromPath caps.hostPath)
         nick <- liftEffect nicknameFor
@@ -212,7 +210,7 @@ perform = case _ of
         -- The host has no Now playing view; what it showed is in the
         -- bar. The host's page opens on the queue. The requests this
         -- makes are held until the command connection has greeted.
-        when (role == Host) (handle (Open Queue))
+        when (role == Host) (drive (Core.ViewOpened Queue))
         void (H.subscribe (HQE.eventListener (EventType "resize") (Window.toEventTarget win) (const (Just Measure))))
   Opened _ _ -> pure unit
   -- Only the socket the connection is actually using closing means the
@@ -223,36 +221,13 @@ perform = case _ of
     st <- H.get
     when (isJust (liveLink conn serial st)) do
       setLink conn Nothing
-      when (conn == Lib) do
-        drive Core.LibraryDropped
-        drive Core.FetchFailed
-      -- Replies to what was outstanding will never come.
-      when (conn == Cmd) (H.modify_ _ { statusAsk = quietAsk, currentAsk = quietAsk, queueAsk = quietAsk, plAsk = quietAsk })
-      -- Nothing is said yet. A phone that was asleep, a wifi roam and a
-      -- player restarting all look like this and are all over within a
-      -- second or two; the dot in the corner shows it meanwhile. The
-      -- page says so only if the connection is still down after
-      -- offlineNoticeMs (LinkCheck).
-      void $ H.fork do
-        H.liftAff (delay (Milliseconds offlineNoticeMs))
-        handle (LinkCheck conn)
-      H.liftAff (delay (Milliseconds 1500.0))
-      connect conn
-  LinkCheck conn -> do
-    st <- H.get
-    unless (maybe false _.ready (linkOf conn st)) $
-      standing "The player is not answering. Still trying."
+      drive (Core.Dropped conn)
+  LinkCheck conn -> drive (Core.LinkChecked conn)
   -- The notice pressed away, or its time up. A timer for a notice that
   -- a later one has replaced does nothing.
   DismissError -> drive Core.NoticeDismissed
   ErrorExpire tick -> drive (Core.NoticeDue tick)
-  -- A ping on each connection that has nothing outstanding, so MPD's
-  -- connection_timeout never finds one silent (Types.keepaliveMs). The
-  -- idle connection is exempt on MPD's side and is left alone.
-  Keepalive -> do
-    st <- H.get
-    for_ [ Cmd, Lib ] \conn -> for_ (linkOf conn st) \k ->
-      when (k.ready && null k.asked) (send conn RFire "ping")
+  Keepalive -> drive Core.KeptAlive
   -- One message off the wire. Everything here that is not the end of a
   -- reply happens in Refs, through liftEffect, and touches no component
   -- state: Halogen renders the whole page on every state update, and a
@@ -267,44 +242,9 @@ perform = case _ of
         if Mpd.isGreeting line || Mpd.isEnd line then finished conn line
         else liftEffect (pushLine k line)
   Tick -> drive Core.Second
-  Open v -> do
-    before <- H.gets _.view
-    H.modify_ _ { view = v }
-    -- The rooms' sockets are held only while their view is open.
-    when (before == Rooms && v /= Rooms) Rooms.close
-    when (v == Rooms) Rooms.open
-    -- The clock stops advancing while another view is up (see Tick), so
-    -- it is resynced on the way back rather than kept warm the whole
-    -- time at the cost of a re-render a second.
-    when (v == NowPlaying) askStatus
-    -- The queue is fetched when the Queue view opens and not before. On
-    -- a few hundred entries that reply is the most expensive thing the
-    -- page asks for, and every other view needs only its length, which
-    -- `status` already carries.
-    when (v == Queue) do
-      -- The catalog may have analysed more since the view was last
-      -- open, so it is asked about the queue's files again.
-      Facts.forget
-      askQueue
-      send Cmd RStickers stickerFind
-      send Cmd RVetoes vetoFind
-      st <- H.get
-      when (st.role == Host) (drive Core.PlaylistsWanted)
-    when (v == Library) do
-      -- A catalog that did not answer is asked again from here on.
-      st <- H.modify _ { catalogDown = false }
-      case st.mode of
-        Folders -> browse st.path
-        Tags -> drive Core.TagsShown
-      -- The "Add to" select lists the saved playlists.
-      when (st.role == Host) (drive Core.PlaylistsWanted)
-  -- The rows of a long queue are a different height in a window of a
-  -- different width, so the height of a place is taken again (Near).
-  Measure -> do
-    measureLists
-    H.modify_ _ { farPx = 0.0 }
-    Near.seen
-  PageScrolled -> Near.seen
+  Open v -> drive (Core.ViewOpened v)
+  Measure -> drive Core.Resized
+  PageScrolled -> measureQueue
   -- What the listener does on the transport, the level, the seek bar
   -- and the rows is a message to the core (Deeds). A handler here reads
   -- what it needs out of the browser's event and passes plain values on.
@@ -386,15 +326,8 @@ perform = case _ of
   ArtMissing -> drive Core.ArtMissed
   DragSeek raw -> drive (Core.SeekDragged raw)
   CommitSeek raw -> drive (Core.SeekCommitted raw)
-  Browse p -> do
-    H.modify_ _ { mode = Folders }
-    browse p
-  SetMode m -> do
-    H.modify_ _ { mode = m }
-    st <- H.get
-    case m of
-      Folders -> browse st.path
-      Tags -> drive Core.TagsShown
+  Browse p -> drive (Core.FolderOpened p)
+  SetMode m -> drive (Core.ModeSet m)
   -- The press that ends a drag of the button is not a toggle.
   ToggleColumn axis -> do
     moved <- H.gets _.colMoved
@@ -616,11 +549,11 @@ perform = case _ of
   ClearQueue -> drive Core.ClearPressed
   ClearDisarm press -> drive (Core.ClearDue press)
   UpdateLibrary -> drive (Core.Line "update")
-  YtOpened -> Youtube.opened
-  YtClosed -> Youtube.closed
-  YtChunk raw -> Youtube.received raw
-  YtText t -> H.modify_ _ { ytText = t }
-  YtSubmit ev -> Youtube.submit ev
+  YtOpened -> drive Core.YtUp
+  YtClosed -> drive Core.YtDown
+  YtChunk raw -> drive (Core.YtSaid raw)
+  YtText t -> drive (Core.YtTyped t)
+  YtSubmit ev -> liftEffect (preventDefault ev) *> drive Core.YtSubmitted
   -- The saved playlists (Saved). A form submitted is stopped here,
   -- because only the event can stop it.
   SetPane p -> drive (Core.PaneSet p)
@@ -660,13 +593,13 @@ perform = case _ of
   SetBarTab t -> drive (Core.BarTabSet t)
   ToggleAlbumMode -> drive Core.ModeToggled
   SetDest raw -> drive (Core.DestSet raw)
-  RoomOpened name serial -> Rooms.opened name serial
-  RoomClosed name serial -> Rooms.closed name serial
-  RoomChunk name serial raw -> Rooms.received name serial raw
-  RoomAsk name line -> Rooms.ask name line
-  RoomBring origin -> Rooms.bring origin
-  RoomSilence name -> Rooms.silence name
-  RoomEverywhere -> Rooms.everywhere
+  RoomOpened name serial -> drive (Core.RoomUp name serial)
+  RoomClosed name serial -> drive (Core.RoomDown name serial)
+  RoomChunk name serial raw -> drive (Core.RoomSaid name serial raw)
+  RoomAsk name line -> drive (Core.RoomAsked name line)
+  RoomBring origin -> drive (Core.RoomBrought origin)
+  RoomSilence name -> drive (Core.RoomSilenced name)
+  RoomEverywhere -> drive Core.RoomsEverywhere
 -- | The tag browser's layout, changed by a drag (the widths, the
 -- | split, the order). Not a rule of the core: a drag reads the page as
 -- | it goes.
@@ -676,11 +609,6 @@ modifyBrowser f = H.modify_ \st -> st { browser = f st.browser }
 -- | Say that one request was refused or failed (Flow.fault).
 fault :: forall o m. MonadAff m => String -> M o m Unit
 fault = drive <<< Core.Faulted
-
--- | Say something that is so until it stops being so: the player is not
--- | answering.
-standing :: forall o m. MonadAff m => String -> M o m Unit
-standing = drive <<< Core.Standing
 
 -- | Carry out one step of the core: write the state it gives, once, which
 -- | is one drawing of the page, and then run its commands in order. This
@@ -749,13 +677,100 @@ run = case _ of
   Core.RollHues names -> do
     rolls <- liftEffect (traverse (\name -> { name, tries: _ } <$> traverse (\_ -> randomInt 0 359) (Array.range 1 12)) names)
     drive (Core.HuesRolled rolls)
-  Core.Hand chore -> case chore of
-    Core.AskFacts -> Facts.refresh
-    Core.LookNear -> Near.seen
-    Core.SaveLock on -> liftEffect (Lock.save on)
-    Core.ConnectDeck -> do
-      path <- H.gets (\st -> st.caps >>= _.volumePath)
-      for_ path connectDeck
+  Core.AskAbout path files sign -> void $ H.fork do
+    got <- H.liftAff (Canon.about path files)
+    drive (Core.FactsSaid sign got)
+  Core.MeasureQueue -> measureQueue
+  Core.Connect conn -> connect conn
+  Core.ConnectDeck -> do
+    path <- H.gets (\st -> st.caps >>= _.volumePath)
+    for_ path connectDeck
+  Core.ConnectHelper -> do
+    path <- H.gets (\st -> st.caps >>= _.youtubePath)
+    for_ path connectYoutube
+  Core.OpenRoom name -> openRoom name
+  Core.CloseRooms -> do
+    rooms <- H.gets _.rooms
+    for_ rooms \k -> liftEffect (WS.close k.socket)
+  Core.ToHelper line -> do
+    link <- H.gets _.ytLink
+    for_ link \k -> when k.ready (liftEffect (WS.sendString k.socket line))
+  Core.ToRoom name line -> do
+    st <- H.get
+    for_ (Rooms.linkOf name st) \k -> when k.ready (liftEffect (WS.sendString k.socket line))
+  Core.SaveLock on -> liftEffect (Lock.save on)
+
+-- | Open a socket to one room's coordinator. This room is reached at
+-- | the address the page itself came from, so the panel works however
+-- | the page was opened. The others are reached at the host and port
+-- | they are declared with, which is how this room's own coordinator
+-- | reaches them.
+openRoom :: forall o m. MonadAff m => String -> M o m Unit
+openRoom name = do
+  st <- H.modify \s -> s { sockets = s.sockets + 1 }
+  let
+    serial = st.sockets
+    peer = st.caps >>= _.multiroom >>= \mr -> Array.find (\p -> p.name == name) mr.peers
+  for_ peer \p -> do
+    url <-
+      if Rooms.here st == Just name then liftEffect (socketUrl "/room")
+      else liftEffect do
+        proto <- window >>= Window.location >>= Location.protocol
+        pure ((if proto == "https:" then "wss://" else "ws://") <> p.host <> ":" <> show p.port <> "/room")
+    socket <- liftEffect (WS.create url [])
+    let
+      from = WS.toEventTarget socket
+    void $ H.subscribe $ HQE.eventListener WSE.onOpen from (const (Just (RoomOpened name serial)))
+    void $ H.subscribe $ HQE.eventListener WSE.onClose from (const (Just (RoomClosed name serial)))
+    void $ H.subscribe $ HQE.eventListener WSE.onMessage from \ev -> do
+      me <- ME.fromEvent ev
+      text <- hush (runExcept (readString (ME.data_ me)))
+      pure (RoomChunk name serial text)
+    H.modify_ \s -> s
+      { rooms = Array.snoc (Array.filter (\k -> k.name /= name) s.rooms)
+          { name, socket, serial, ready: false, status: Nothing, note: Nothing }
+      }
+
+-- | Read which rows of the queue are on screen and tell the core
+-- | (Core.RowsSeen): the first row whose box reaches the top of the
+-- | page's scroller, the first that starts below its bottom, and the
+-- | height of the first. A binary search of the rows' own boxes, so it
+-- | is a dozen reads for a thousand rows. Nothing is read unless the
+-- | queue is on the page and is long.
+measureQueue :: forall o m. MonadAff m => M o m Unit
+measureQueue = do
+  st <- H.get
+  let
+    n = length st.queue
+    shown = st.view == Queue && (st.role == Guest || st.pane == PaneQueue)
+  when (shown && n > Near.nearFrom) do
+    page <- H.getRef pageRef
+    for_ page \p -> do
+      box <- liftEffect (Element.getBoundingClientRect p)
+      top <- firstWhere n (\r -> r.bottom >= box.top)
+      below <- firstWhere n (\r -> r.top > box.bottom)
+      el <- H.getRef (rowRef (min (n - 1) top))
+      height <- case el of
+        Just e -> _.height <$> liftEffect (Element.getBoundingClientRect e)
+        Nothing -> pure 0.0
+      drive (Core.RowsSeen top below height)
+  where
+  -- The first row of n whose box satisfies `ok`, given that every row
+  -- after one that does also does; n when none does or a row is not on
+  -- the page.
+  firstWhere n ok = go 0 n
+    where
+    go lo hi
+      | lo >= hi = pure lo
+      | otherwise = do
+          let
+            mid = (lo + hi) / 2
+          el <- H.getRef (rowRef mid)
+          case el of
+            Nothing -> pure n
+            Just e -> do
+              r <- liftEffect (Element.getBoundingClientRect e)
+              if ok { top: r.top, bottom: r.bottom } then go lo mid else go (mid + 1) hi
 
 -- | Write the library's layout to the browser's store.
 saveLayout :: forall o m. MonadAff m => M o m Unit
@@ -823,35 +838,11 @@ measureLists = do
 finished :: forall o m. MonadAff m => Conn -> String -> M o m Unit
 finished conn l
   | Mpd.isGreeting l = do
-      st0 <- H.get
       modifyLink conn _ { ready = true }
-      H.modify_ _ { error = Nothing }
       held <- H.gets (maybe [] _.queued <<< linkOf conn)
       modifyLink conn _ { queued = [] }
       for_ held \h -> send conn h.req h.line
-      case conn of
-        Cmd -> do
-          refreshAll
-          -- A connection that came back has missed whatever changed
-          -- while it was away, so what the open view shows is read
-          -- again.
-          st <- H.get
-          when (st.view == Queue) do
-            askQueue
-            send Cmd RStickers stickerFind
-            send Cmd RVetoes vetoFind
-          when (st.role == Host && (st.view == Queue || st.view == Library)) (drive Core.PlaylistsWanted)
-        Idle -> send Idle RFire (idleCommand (withDeck st0))
-        -- The library connection asks for nothing until a view wants
-        -- something from it, and a socket opened to cancel stale work
-        -- already carries what the click asked for in `queued`. Only a
-        -- connection that came back with nothing waiting on it has to
-        -- ask again.
-        Lib -> when (Array.null held) do
-          st <- H.get
-          when (st.view == Library) $ case st.mode of
-            Folders -> browse st.path
-            Tags -> drive Core.ColumnsWanted
+      drive (Core.Greeted conn (Array.null held))
   | otherwise = do
       st <- H.get
       block <- case linkOf conn st of
@@ -860,7 +851,7 @@ finished conn l
       case conn of
         Idle -> do
           drive (Core.Told block)
-          send Idle RFire (idleCommand (withDeck st))
+          send Idle RFire (idleCommand (isJust (st.caps >>= _.volumePath)))
         _ -> case uncons (maybe [] _.asked (linkOf conn st)) of
           Nothing -> pure unit
           Just { head: req, tail } -> do
@@ -869,8 +860,3 @@ finished conn l
             -- the normal state of a track nobody attributed.
             when (Mpd.isError l && not (isQuiet req)) (fault l)
             drive (if Mpd.isError l then Core.Refused req else Core.Answered req block)
-
--- | Whether this host has a deck: a sound output whose level and
--- | transitions nixtune-deck owns.
-withDeck :: State -> Boolean
-withDeck st = isJust (st.caps >>= _.volumePath)

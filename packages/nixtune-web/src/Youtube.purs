@@ -16,63 +16,66 @@
 -- |   skip <id> <reason>      it is not, and why
 -- |   done <added>/<n>        the request is finished
 -- |   err <reason>            the request queued nothing at all
+-- |
+-- | Rules of the core (Flow says what a rule is written with). A line to
+-- | the helper is a command (ToHelper), and so is opening its socket
+-- | again (ConnectHelper).
 module Youtube
-  ( submit
-  , received
-  , opened
-  , closed
+  ( typed
+  , submitted
+  , said
+  , up
+  , down
+  , retry
   ) where
 
 import Prelude
 
+import Control.Monad.State (gets)
 import Data.Array as Array
 import Data.Foldable (for_)
 import Data.Int as Int
 import Data.Maybe (Maybe(..), fromMaybe)
 import Data.String (Pattern(..), drop, indexOf, split, take, trim)
 import Data.Tuple (Tuple(..))
-import Effect.Aff (Milliseconds(..), delay)
-import Effect.Aff.Class (class MonadAff)
-import Effect.Class (liftEffect)
-import Halogen as H
+import Flow (Command(..), Flow, Msg(..), change, emit, later)
 import Mpd as Mpd
-import Net (connectYoutube)
-import Types (M, State)
-import Web.Event.Event (Event, preventDefault)
-import Web.Socket.WebSocket as WS
+import Types (State)
+
+typed :: String -> Flow Unit
+typed t = change _ { ytText = t }
 
 -- | The field was submitted. One request at a time from this page: the
 -- | helper runs them one at a time anyway, and a second link sent while
 -- | the first is downloading would only queue behind it with no word on
 -- | the page about which reply belongs to which.
-submit :: forall o m. MonadAff m => Event -> M o m Unit
-submit ev = do
-  liftEffect (preventDefault ev)
-  st <- H.get
+submitted :: Flow Unit
+submitted = do
+  st <- gets _.state
   let
     url = trim st.ytText
   unless (url == "" || st.ytBusy) $ case st.ytLink of
     Just k | k.ready -> do
-      liftEffect (WS.sendString k.socket ("get " <> url))
-      H.modify_ _
+      emit (ToHelper ("get " <> url))
+      change _
         { ytBusy = true
         , ytCount = { at: 0, total: 0 }
         , ytNote = Just "Sending the link to the player."
         }
-    _ -> H.modify_ _ { ytNote = Just "The player's YouTube helper is not reachable." }
+    _ -> change _ { ytNote = Just "The player's YouTube helper is not reachable." }
 
 -- | A message from the helper. websocat frames by read rather than by
 -- | line, but the helper writes one short line per reply and nothing
 -- | else, so a message is one or more whole lines.
-received :: forall o m. String -> M o m Unit
-received raw = for_ (Array.filter (_ /= "") (map trim (split (Pattern "\n") raw))) line
+said :: String -> Flow Unit
+said raw = for_ (Array.filter (_ /= "") (map trim (split (Pattern "\n") raw))) line
   where
   line l = case firstWord l of
     Tuple "playlist" n ->
       let
         total = fromMaybe 0 (Int.fromString n)
       in
-        H.modify_ _
+        change _
           { ytCount = { at: 0, total }
           , ytNote = Just ("Found " <> show total <> " videos. Each joins the end of the queue as it lands on the NAS.")
           }
@@ -80,7 +83,7 @@ received raw = for_ (Array.filter (_ /= "") (map trim (split (Pattern "\n") raw)
       let
         count = fromMaybe { at: 1, total: 1 } (fraction (secondWord rest))
       in
-        H.modify_ _
+        change _
           { ytCount = count
           , ytNote = Just
               ( if count.total > 1 then "Downloading " <> show count.at <> " of " <> show count.total <> "."
@@ -88,14 +91,14 @@ received raw = for_ (Array.filter (_ /= "") (map trim (split (Pattern "\n") raw)
               )
           }
     Tuple "added" uri ->
-      H.modify_ \st -> st { ytNote = Just (counted st "Queued" <> Mpd.basename uri) }
+      change \st -> st { ytNote = Just (counted st "Queued" <> Mpd.basename uri) }
     Tuple "skip" rest ->
-      H.modify_ \st -> st { ytNote = Just (counted st (if st.ytCount.total > 1 then "Skipped" else "Not queued") <> secondWord rest) }
+      change \st -> st { ytNote = Just (counted st (if st.ytCount.total > 1 then "Skipped" else "Not queued") <> secondWord rest) }
     Tuple "done" tally ->
       let
         result = fromMaybe { at: 0, total: 0 } (fraction tally)
       in
-        H.modify_ \st -> st
+        change \st -> st
           { ytBusy = false
           , ytText = if result.at > 0 then "" else st.ytText
           , ytNote =
@@ -103,7 +106,7 @@ received raw = for_ (Array.filter (_ /= "") (map trim (split (Pattern "\n") raw)
               else st.ytNote
           }
     Tuple "err" why ->
-      H.modify_ _ { ytBusy = false, ytNote = Just ("Not queued: " <> why) }
+      change _ { ytBusy = false, ytNote = Just ("Not queued: " <> why) }
     _ -> pure unit
 
 -- | "Queued: ", or "Queued 3 of 12: " while a playlist is under way.
@@ -133,18 +136,20 @@ fraction s = case split (Pattern "/") s of
     pure { at, total }
   _ -> Nothing
 
-opened :: forall o m. M o m Unit
-opened = H.modify_ \st -> st { ytLink = map (_ { ready = true }) st.ytLink }
+up :: Flow Unit
+up = change \st -> st { ytLink = map (_ { ready = true }) st.ytLink }
 
 -- | The socket went away: whatever was under way will not report back on
--- | it, so the field is freed, and the socket is opened again. The helper
--- | does not stop when its connection closes; it finishes the request, so
--- | the rest of a playlist still arrives in the queue.
-closed :: forall o m. MonadAff m => M o m Unit
-closed = do
-  busy <- H.gets _.ytBusy
-  H.modify_ _ { ytLink = Nothing, ytBusy = false }
-  when busy (H.modify_ _ { ytNote = Just "The connection to the helper dropped. The player carries on, so the tracks still arrive in the queue." })
-  H.liftAff (delay (Milliseconds 2000.0))
-  path <- H.gets (\st -> st.caps >>= _.youtubePath)
-  for_ path connectYoutube
+-- | it, so the field is freed, and the socket is opened again after two
+-- | seconds. The helper does not stop when its connection closes; it
+-- | finishes the request, so the rest of a playlist still arrives in
+-- | the queue.
+down :: Flow Unit
+down = do
+  busy <- gets _.state.ytBusy
+  change _ { ytLink = Nothing, ytBusy = false }
+  when busy (change _ { ytNote = Just "The connection to the helper dropped. The player carries on, so the tracks still arrive in the queue." })
+  later 2000 HelperRetry
+
+retry :: Flow Unit
+retry = emit ConnectHelper

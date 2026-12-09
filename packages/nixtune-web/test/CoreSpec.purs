@@ -7,7 +7,7 @@ module CoreSpec (main) where
 
 import Prelude
 
-import Core (Chore(..), Command(..), Msg(..), RuleFor(..), Step, step)
+import Core (Command(..), Msg(..), RuleFor(..), Step, step)
 import Data.Array (catMaybes, filter, foldl, head, index, length, null, range, snoc, take, uncons)
 import Data.Maybe (Maybe(..), fromMaybe, isJust, isNothing)
 import Data.String (Pattern(..), contains, joinWith, split)
@@ -18,7 +18,7 @@ import Mpd as Mpd
 import Browse (Axis(..), TagValue, columnOf)
 import Canon as Canon
 import Data.Tuple (Tuple(..))
-import Types (BarTab(..), BrowseMode(..), Conn(..), Dest(..), QueuePane(..), Req(..), Role(..), State, View(..), VoiceState(..), initial)
+import Types (Link, BarTab(..), BrowseMode(..), Conn(..), Dest(..), QueuePane(..), Req(..), Role(..), State, View(..), VoiceState(..), initial)
 import Unsafe.Coerce (unsafeCoerce)
 
 -- | A case: its name, and whether it held.
@@ -38,15 +38,26 @@ sent r = catMaybes (map line r.commands)
 count :: String -> Step -> Int
 count l r = length (filter (_ == l) (sent r))
 
--- | The names of the chores a step hands to the handlers, in order.
+-- | What a step asks the browser for besides sending lines, by name
+-- | and in order: the catalog about the queue, the rows on screen, the
+-- | lock kept, a socket opened.
 handed :: Step -> Array String
 handed r = catMaybes (map name r.commands)
   where
   name = case _ of
-    Hand AskFacts -> Just "facts"
-    Hand LookNear -> Just "near"
-    Hand (SaveLock on) -> Just (if on then "lock on" else "lock off")
-    Hand ConnectDeck -> Just "connect deck"
+    AskAbout _ _ _ -> Just "facts"
+    MeasureQueue -> Just "near"
+    SaveLock on -> Just (if on then "lock on" else "lock off")
+    ConnectDeck -> Just "connect deck"
+    ConnectHelper -> Just "connect helper"
+    Connect Cmd -> Just "connect cmd"
+    Connect Lib -> Just "connect lib"
+    Connect Idle -> Just "connect idle"
+    OpenRoom n -> Just ("open " <> n)
+    CloseRooms -> Just "close rooms"
+    ToRoom n l -> Just (n <> ": " <> l)
+    ToHelper l -> Just ("helper: " <> l)
+    MeasureLists -> Just "lists"
     _ -> Nothing
 
 -- | The delays a step starts, each with the morph it ends, if it ends one.
@@ -242,6 +253,39 @@ pageOf names = { total: length names, songs: Mpd.parseSongs (join (map (\n -> [ 
 shelved :: State
 shelved = (did [ Answered RSaved [ "playlist: Late", "Last-Modified: x", "playlist: Early", "Last-Modified: y" ], Answered RHues [ "playlist: Late", "sticker: nixtune.color=200" ] ] onQueue { plAsk = { out: true, again: false } }).state
 
+-- | A connection that has greeted, with these requests outstanding.
+-- | The socket and the two buffers are stand-ins nothing here touches
+-- | (see withDeck).
+linked :: Array Req -> Maybe Link
+linked asked = Just { socket: unsafeCoerce unit, serial: 1, ready: true, asked, queued: [], partial: unsafeCoerce unit, block: unsafeCoerce unit }
+
+isSendLib :: Command -> Boolean
+isSendLib = case _ of
+  Send Lib _ _ -> true
+  _ -> false
+
+-- | The lines a step sends on the idle connection.
+idleSent :: Step -> Array String
+idleSent r = catMaybes (map one r.commands)
+  where
+  one = case _ of
+    Send Idle _ l -> Just l
+    _ -> Nothing
+
+-- | A host built with multiroom: this room is the kitchen, and the lab
+-- | is the other.
+housed :: State
+housed = (withCatalog host) { caps = map (_ { multiroom = Just { room: "kitchen", peers: [ { name: "kitchen", host: "nixtune.lan", port: 80 }, { name: "lab", host: "labtunes.lan", port: 80 } ] } }) (withCatalog host).caps, view = Rooms }
+
+-- | The same with a socket open to each room, both ready.
+inRooms :: State
+inRooms = housed { rooms = [ room "kitchen" 1, room "lab" 2 ] }
+  where
+  room name serial = { name, socket: unsafeCoerce unit, serial, ready: true, status: Nothing, note: Nothing }
+
+noteOf :: String -> State -> Maybe String
+noteOf name st = join (map _.note (head (filter (\k -> k.name == name) st.rooms)))
+
 isPreview :: RuleFor -> Boolean
 isPreview = case _ of
   ForPreview _ -> true
@@ -354,7 +398,7 @@ cases =
     in
       check "a queue reply that was overtaken is not shown, and the queue is read again" (null r.state.queue && sent r == [ "playlistinfo" ] && null (handed r))
   , let
-      asked = step (Told [ "changed: playlist" ]) onQueue
+      asked = step (Told [ "changed: playlist" ]) (withCatalog onQueue)
       r = step (Answered RQueue (song 1 "a.flac" <> song 2 "b.flac")) asked.state
     in
       check "a fresh queue reply is shown, then the catalog and the rows on screen are looked at" (length r.state.queue == 2 && handed r == [ "facts", "near" ] && not r.state.queueAsk.out)
@@ -379,8 +423,8 @@ cases =
     in
       check "and never longer than twelve seconds" (map _.ms (delays r) == [ 12000 + 200 ])
   , let
-      r = step (Answered RCurrent (song 2 "b.flac")) onQueue
-      away = step (Answered RCurrent (song 2 "b.flac")) host
+      r = step (Answered RCurrent (song 2 "b.flac")) (withCatalog onQueue)
+      away = step (Answered RCurrent (song 2 "b.flac")) (withCatalog host)
     in
       check "the catalog is asked about a new current track only while the Queue view is open" (handed r == [ "facts" ] && null (handed away))
   , let
@@ -892,6 +936,138 @@ cases =
       away = step NoticeDismissed stood.state
     in
       check "a notice goes after nine seconds unless a later one replaced it; a standing one has no timer; a press takes either away" (waits a == [ 9000 ] && old.state.error == Just "two" && isNothing due.state.error && null (waits stood) && stood.state.error == Just "not answering" && isNothing away.state.error)
+  -- ---- connections and views (Links) ----
+  , let
+      r = step (Greeted Cmd true) (onQueue { error = Just "The player is not answering. Still trying." })
+      lib = step (Greeted Cmd true) (host { view = Library })
+    in
+      check "a command connection that greets reads what every view needs and what the open view shows, and the notice goes" (isNothing r.state.error && take 4 (sent r) == [ "status", "currentsong", "stats", "find \"(title =~ '^$')\" window 0:1" ] && has "playlistinfo" (sent r) && has "listplaylists" (sent r) && not (has "playlistinfo" (sent lib)) && has "listplaylists" (sent lib))
+  , let
+      back = play warm [ Greeted Lib true ] lib0
+      cancel = play warm [ Greeted Lib false ] lib0
+      elsewhere = play warm [ Greeted Lib true ] (lib0 { view = Queue })
+    in
+      check "a library connection that came back with nothing waiting asks for the columns again; one opened to cancel does not" (not (null back.lib) && null cancel.lib && null elsewhere.lib)
+  , let
+      r = step (Greeted Idle true) host
+      decked = step (Greeted Idle true) (withCatalog host) { caps = map (_ { volumePath = Just "/volume" }) (withCatalog host).caps }
+    in
+      check "the idle connection is told what to watch, and the mixer only on a host with no deck" (map (contains (Pattern "mixer")) (idleSent r) == [ true ] && map (contains (Pattern "mixer")) (idleSent decked) == [ false ])
+  , let
+      r = step (Dropped Cmd) (onQueue { statusAsk = { out: true, again: true }, plAsk = { out: true, again: false } })
+      still = step (LinkChecked Cmd) r.state
+      back = step (LinkChecked Cmd) (r.state { cmd = linked [] })
+      again = step (Reconnect Cmd) r.state
+    in
+      check "a connection that goes is opened again after a second and a half, and the page says so only if it is still down after eight" (not r.state.statusAsk.out && not r.state.plAsk.out && waits r == [ 8000, 1500 ] && isNothing r.state.error && isJust still.state.error && isNothing back.state.error && handed again == [ "connect cmd" ])
+  , let
+      r = step (Dropped Lib) ((play noStore [ ColumnsWanted ] lib0).state { albumBusy = true })
+    in
+      check "when the library connection goes nothing waits on it, and a fetch for the buttons is let go" (not r.state.browser.artist.pending && not r.state.albumBusy)
+  , let
+      quiet = step KeptAlive (host { cmd = linked [], lib = linked [ RFire ] })
+    in
+      check "a connection with nothing outstanding is pinged, and one that is waiting on a reply is not" (sent quiet == [ "ping" ] && length (filter isSendLib quiet.commands) == 0)
+  , let
+      r = step (ViewOpened Queue) (host { knownFor = "x" })
+      guest = step (ViewOpened Queue) (host { role = Guest })
+      lib = play warm [ ViewOpened Library ] (lib0 { view = Queue, catalogDown = true })
+    in
+      check "the Queue view reads the queue when it opens, a host's reads the playlists too, and the Library asks the catalog again" (r.state.view == Queue && has "playlistinfo" (sent r) && has "listplaylists" (sent r) && r.state.knownFor == "" && not (has "listplaylists" (sent guest)) && not lib.state.catalogDown && has "listplaylists" lib.cmd)
+  , let
+      r = step Resized (onQueue { farPx = 48.0 })
+    in
+      check "a window that changes size has every list measured again, and a far row's height taken again" (handed r == [ "lists", "near" ] && r.state.farPx == 0.0)
+  , let
+      r = step (FolderOpened "Jazz") lib0
+      back = play warm [ ModeSet Tags ] r.state
+    in
+      check "a folder opened is listed on the library connection, and going back to tags shows the columns" (r.state.mode == Folders && length (filter isSendLib r.commands) == 1 && back.state.mode == Tags && not (null back.lib))
+  -- ---- what the catalog knows of the queue (Facts) ----
+  , let
+      st = withCatalog onQueue
+      first = step (Answered RQueue (song 1 "a.flac" <> song 2 "b.flac")) st { queueAsk = { out: true, again: false } }
+      fewer = step (Answered RQueue (song 2 "b.flac")) first.state { queueAsk = { out: true, again: false } }
+      more = step (Answered RQueue (song 2 "b.flac" <> song 3 "c.flac")) fewer.state { queueAsk = { out: true, again: false } }
+    in
+      check "the catalog is asked about the queue's files when one is new, and not when consume has only taken one away" (take 1 (handed first) == [ "facts" ] && not (has "facts" (handed fewer)) && has "facts" (handed more))
+  , let
+      st = (withCatalog onQueue) { knownFor = "b.flac" }
+      old = step (FactsSaid "a.flac" (Just [])) st
+      silent = step (FactsSaid "b.flac" Nothing) st
+    in
+      check "an answer about files since changed is dropped, and a silence is asked again next time" (not old.changed && silent.state.knownFor == "")
+  -- ---- a long queue (Near) ----
+  , let
+      long = queued 300 onQueue
+      top = step (RowsSeen 0 15 48.0) long
+      r = step (RowsSeen 100 115 60.0) top.state
+      nudge = step (RowsSeen 104 119 60.0) r.state
+      far = step (RowsSeen 200 215 60.0) r.state
+      short = step (RowsSeen 2 5 48.0) (queued 8 onQueue)
+    in
+      check "in a long queue the rows drawn in full follow the screen, a few rows at a time, and a far row's height is taken once" (top.state.farPx == 48.0 && top.state.near == { first: 0, last: 80 } && r.state.near == { first: 60, last: 155 } && r.state.farPx == 48.0 && not nudge.changed && far.state.near == { first: 160, last: 255 } && far.state.farPx == 48.0 && not short.changed)
+  -- ---- the YouTube box (Youtube) ----
+  , let
+      none = step YtSubmitted (host { ytText = " https://youtu.be/x " })
+      ready = host { ytText = " https://youtu.be/x ", ytLink = Just { socket: unsafeCoerce unit, ready: true } }
+      r = step YtSubmitted ready
+      twice = step YtSubmitted r.state
+    in
+      check "a link goes to the helper once, trimmed, and with no helper the box says so" (null (handed none) && isJust none.state.ytNote && handed r == [ "helper: get https://youtu.be/x" ] && r.state.ytBusy && null (handed twice))
+  , let
+      busy = host { ytBusy = true, ytText = "x" }
+      r = run [ YtSaid "playlist 3\nfetching abc 1/3", YtSaid "added YouTube/one.flac", YtSaid "skip def too long", YtSaid "done 2/3" ] busy
+      failed = step (YtSaid "err not a link") busy
+    in
+      check "what the helper says is shown as it goes, and the field is freed when it is done" (not r.state.ytBusy && r.state.ytText == "" && r.state.ytNote == Just "Queued 2 of 3 from the playlist." && failed.state.ytNote == Just "Not queued: not a link" && not failed.state.ytBusy && failed.state.ytText == "x")
+  , let
+      r = step YtDown (host { ytBusy = true, ytLink = Just { socket: unsafeCoerce unit, ready: true } })
+      again = step HelperRetry r.state
+    in
+      check "a helper that goes frees the field, says the tracks still arrive, and is tried again after two seconds" (not r.state.ytBusy && isNothing r.state.ytLink && isJust r.state.ytNote && waits r == [ 2000 ] && handed again == [ "connect helper" ])
+  -- ---- the rooms (Rooms) ----
+  , let
+      r = step (ViewOpened Rooms) (housed { view = Queue })
+      away = did [ ViewOpened Queue ] inRooms
+    in
+      check "the Rooms view opens a socket to every declared room and closes them, and forgets what they said, when it is left" (handed r == [ "open kitchen", "open lab" ] && null away.state.rooms && away.state.view == Queue)
+  , let
+      fresh = housed { rooms = [ { name: "lab", socket: unsafeCoerce unit, serial: 2, ready: false, status: Nothing, note: Nothing } ] }
+      r = step (RoomUp "lab" 2) fresh
+      stale = step (RoomUp "lab" 1) fresh
+    in
+      check "a room whose socket opens is subscribed to; an event from a socket since replaced is ignored" (handed r == [ "lab: subscribe" ] && not stale.changed)
+  , let
+      r = step (RoomSaid "lab" 2 "status room=lab intent=following source=kitchen audience=- suspended=- path=stream") inRooms
+      refused = step (RoomSaid "lab" 2 "refused self") inRooms
+    in
+      check "a room's status line is its row, and a refusal is said in words" (map (map _.source) (map _.status (filter (\k -> k.name == "lab") r.state.rooms)) == [ Just (Just "kitchen") ] && noteOf "lab" refused.state == Just "A room cannot follow itself.")
+  , let
+      first = step (RoomSilenced "lab") inRooms
+      second' = step (RoomSilenced "lab") first.state
+      lapsed = step (RoomSilenced "lab") (step (RoomArmDue first.state.roomTick) first.state).state
+    in
+      check "a room is silenced on the second press, and the first lapses" (null (handed first) && handed second' == [ "lab: silence" ] && null (handed lapsed))
+  , let
+      st = (step (RoomSaid "lab" 2 "status room=lab intent=own source=- audience=lab suspended=- path=direct") inRooms).state
+      asked = step (RoomBrought "lab") st
+      joined = step (RoomSaid "lab" 2 "status room=lab intent=own source=- audience=lab,kitchen suspended=- path=stream") asked.state
+      notYet = step (RoomSaid "lab" 2 "status room=lab intent=own source=- audience=lab suspended=- path=stream") asked.state
+      never = step (BringDue "lab" "lab") asked.state
+    in
+      check "bringing a room's music here joins it first and silences it only once this room is hearing it; if it never joins, the other room is left playing" (handed asked == [ "kitchen: follow lab" ] && waits asked == [ 20000 ] && null (handed notYet) && isJust notYet.state.roomBring && handed joined == [ "lab: silence" ] && isNothing joined.state.roomBring && null (handed never) && isJust (noteOf "kitchen" never.state))
+  , let
+      r = step (RoomDown "lab" 2) inRooms
+      again = step (RoomRetry "lab" 2) r.state
+      left = step (RoomRetry "lab" 2) (r.state { view = Queue })
+      unreachable = step (RoomAsked "lab" "own") r.state
+    in
+      check "a room that goes is tried again after five seconds while the view is open, and a request of it says it was not sent" (waits r == [ 5000 ] && handed again == [ "open lab" ] && null (handed left) && null (handed unreachable) && isJust (noteOf "lab" unreachable.state))
+  , let
+      r = step RoomsEverywhere inRooms
+    in
+      check "everywhere asks every other room to follow this one" (handed r == [ "lab: follow kitchen" ])
   ]
 
 main :: Effect Unit

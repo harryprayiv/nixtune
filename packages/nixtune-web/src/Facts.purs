@@ -10,6 +10,7 @@
 -- | with no catalog or a catalog that has not analysed the recording.
 module Facts
   ( refresh
+  , said
   , factOf
   , forget
   ) where
@@ -17,14 +18,13 @@ module Facts
 import Prelude
 
 import Canon (Fact)
-import Canon as Canon
 import Data.Array as Array
 import Data.Array.NonEmpty as NonEmpty
 import Data.Maybe (Maybe(..))
 import Data.String (Pattern(..), joinWith, split)
-import Effect.Aff.Class (class MonadAff)
-import Halogen as H
-import Types (M, State, isStream)
+import Control.Monad.State (gets)
+import Flow (Command(..), Flow, change, emit)
+import Types (State, isStream)
 
 -- | The most files one request asks about: the catalog's largest reply.
 most :: Int
@@ -65,29 +65,34 @@ within some all = go 0 0
 -- | and so draws nothing again for an answer it already has. An answer
 -- | about a set of files that has since grown is dropped, because the
 -- | request for the new set is already out.
-refresh :: forall o m. MonadAff m => M o m Unit
+refresh :: Flow Unit
 refresh = do
-  st <- H.get
+  st <- gets _.state
   let
     files = wanted st
     sign = joinWith "\n" files
   case st.caps >>= _.catalogPath of
     Just path | not (Array.null files) && not (within files (split (Pattern "\n") st.knownFor)) -> do
-      H.modify_ _ { knownFor = sign }
-      void $ H.fork do
-        got <- H.liftAff (Canon.about path files)
-        now <- H.gets _.knownFor
-        when (now == sign) case got of
-          Just rows -> H.modify_ _ { known = Array.sortWith _.file rows }
-          -- Not answered: the same files are asked about again the
-          -- next time the queue is read.
-          Nothing -> H.modify_ _ { knownFor = "" }
+      change _ { knownFor = sign }
+      emit (AskAbout path files sign)
     _ -> pure unit
+
+-- | The catalog's answer about the files named by `sign`, or its
+-- | silence. An answer about a set of files that has since grown is
+-- | dropped, because the request for the new set is already out. Not
+-- | answered: the same files are asked about again the next time the
+-- | queue is read.
+said :: String -> Maybe (Array { file :: String, fact :: Fact }) -> Flow Unit
+said sign got = do
+  now <- gets _.state.knownFor
+  when (now == sign) case got of
+    Just rows -> change _ { known = Array.sortWith _.file rows }
+    Nothing -> change _ { knownFor = "" }
 
 -- | Forget what was asked, so the next `refresh` asks again: for when
 -- | the catalog may know more than it did (the view was opened again).
-forget :: forall o m. M o m Unit
-forget = H.modify_ _ { knownFor = "" }
+forget :: Flow Unit
+forget = change _ { knownFor = "" }
 
 -- | What the catalog said of one file. The rows are in order of file,
 -- | so this is a binary search: a queue of some hundreds of rows looks

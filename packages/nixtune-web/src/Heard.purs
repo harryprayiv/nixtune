@@ -17,13 +17,14 @@ module Heard
 import Prelude
 
 import Art (artUrl)
+import Facts as Facts
 import Browsing as Browsing
 import Control.Monad.State (gets)
 import Data.Array (drop, elem, filter, foldl, head, null, take, (:))
 import Data.Int (fromString, round, toNumber)
 import Data.Maybe (Maybe(..), fromMaybe, isJust, isNothing)
 import Data.String (joinWith)
-import Flow (Chore(..), Flow, Msg(..), askCurrent, askQueue, askStatus, browse, change, fault, hand, later, send, showMode)
+import Flow (Command(..), Flow, Msg(..), askCurrent, askQueue, askStatus, browse, change, emit, fault, later, send, showMode)
 import Mpd (PlayState(..))
 import Mpd as Mpd
 import Playlists as Playlists
@@ -137,7 +138,7 @@ answered req block = case req of
       Just t -> later (t.ms + 200) (TurnOver t.key)
       Nothing -> pure unit
     when again askCurrent
-    when (before.view == Queue) (hand AskFacts)
+    when (before.view == Queue) Facts.refresh
   -- A reply that something has overtaken is not shown: the read that
   -- follows it is already owed, and showing this one would put back a
   -- row the page has just removed until that read took it out again.
@@ -157,8 +158,8 @@ answered req block = case req of
     else do
       -- The tempo and key of whatever is queued now, and which rows of
       -- a queue of this length are on screen.
-      hand AskFacts
-      hand LookNear
+      Facts.refresh
+      emit MeasureQueue
   RStats -> do
     st <- gets _.state
     let
@@ -230,7 +231,7 @@ deckDown = do
   later 2000 DeckRetry
 
 deckRetry :: Flow Unit
-deckRetry = hand ConnectDeck
+deckRetry = emit ConnectDeck
 
 -- | A second has passed. The clock, the voices and the scan's counter
 -- | move in one change of the state, which is one drawing of the page.

@@ -23,12 +23,19 @@
 -- |   Saved     the saved playlists, their colours, rules and files
 -- |   Builder   the smart playlist builder
 -- |
--- | Not here yet: the YouTube box, the rooms, connections coming up and
--- | going down, what the catalog knows of the queue (Facts), which
--- | rows of a long queue are drawn (Near), and the drags that measure
--- | the page. Those are still in
--- | the handlers and are reached through `Hand`, a command that names a
--- | piece of work the handlers still own (Flow.Chore).
+-- |   Links     connections greeting and going, and what a view reads
+-- |             when it opens
+-- |   Facts     what the catalog knows of the queue's tracks
+-- |   Near      which rows of a long queue are drawn in full
+-- |   Youtube   the YouTube box
+-- |   Rooms     the rooms
+-- |
+-- | Not here, and not meant to be: what only a browser can do. Main
+-- | opens the sockets and reads replies off them (Net), reads the page
+-- | (where a list has scrolled to, how tall a row is), follows a drag as
+-- | the pointer moves, and keeps the layout in the browser's store.
+-- | Each of those either gives the core a message or runs one of its
+-- | commands.
 module Core
   ( module Flow
   , module Heard
@@ -42,10 +49,15 @@ import Builder as Builder
 import Control.Monad.State (execState, gets)
 import Data.Maybe (Maybe(..))
 import Deeds as Deeds
-import Flow (Chore(..), Command(..), Fetch, Flow, Msg(..), RuleFor(..), Step, change, fault)
+import Facts as Facts
+import Flow (Command(..), Fetch, Flow, Msg(..), RuleFor(..), Step, change, fault)
 import Heard (morphMs, voicesOf)
+import Links as Links
+import Near as Near
+import Rooms as Rooms
 import Saved as Saved
 import Sending as Sending
+import Youtube as Youtube
 import Heard (answered, deck, deckDown, deckRetry, deckUp, refused, second, told) as H
 import Types as T
 
@@ -170,3 +182,31 @@ rule = case _ of
   NoticeDue tick -> do
     now <- gets _.state.errorTick
     when (tick == now) (change _ { error = Nothing })
+  Greeted conn idle -> Links.greeted conn idle
+  Dropped conn -> Links.dropped conn
+  LinkChecked conn -> Links.linkChecked conn
+  Reconnect conn -> Links.reconnect conn
+  KeptAlive -> Links.keptAlive
+  ViewOpened v -> Links.viewOpened v
+  FolderOpened p -> Links.folderOpened p
+  ModeSet m -> Links.modeSet m
+  Resized -> Links.resized
+  FactsSaid sign got -> Facts.said sign got
+  RowsSeen first last height -> Near.rowsSeen first last height
+  YtTyped t -> Youtube.typed t
+  YtSubmitted -> Youtube.submitted
+  YtUp -> Youtube.up
+  YtDown -> Youtube.down
+  YtSaid raw -> Youtube.said raw
+  HelperRetry -> Youtube.retry
+  RoomUp name serial -> Rooms.up name serial
+  RoomDown name serial -> Rooms.down name serial
+  RoomRetry name serial -> Rooms.retry name serial
+  RoomSaid name serial raw -> Rooms.said name serial raw
+  RoomAsked name line -> Rooms.asked name line
+  RoomBrought origin -> Rooms.brought origin
+  BringDue origin source -> Rooms.bringDue origin source
+  RoomSilenced name -> Rooms.silenced name
+  RoomArmDue press -> Rooms.armDue press
+  RoomsEverywhere -> Rooms.everywhere
+  RoomsForgotten -> Rooms.forgotten

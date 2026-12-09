@@ -18,8 +18,10 @@
 -- | it always was.
 -- |
 -- | The rows on screen are found from where the rows are (a binary
--- | search of their boxes), not reckoned from a height, so rows of
--- | different heights are found as well as rows of one height.
+-- | search of their boxes, Main.measureQueue), not reckoned from a
+-- | height, so rows of different heights are found as well as rows of
+-- | one height. What is done about them is `rowsSeen`, a rule of the
+-- | core.
 module Near
   ( nearFrom
   , margin
@@ -29,20 +31,14 @@ module Near
   , windowFor
   , covers
   , isFar
-  , seen
+  , rowsSeen
   ) where
 
 import Prelude
 
+import Control.Monad.State (gets)
 import Data.Array (length)
-import Data.Foldable (for_)
-import Data.Maybe (Maybe(..))
-import Effect.Aff.Class (class MonadAff)
-import Effect.Class (liftEffect)
-import Halogen as H
-import Reorder (rowRef)
-import Types (M, QueuePane(..), Role(..), View(..), pageRef)
-import Web.DOM.Element as Element
+import Flow (Flow, change)
 
 -- | A queue of this many rows or fewer is drawn whole.
 nearFrom :: Int
@@ -81,61 +77,28 @@ covers w n top bottom = w.first <= max 0 (top - slack) && w.last >= min (n - 1) 
 isFar :: Window -> Int -> Int -> Boolean
 isFar w n i = n > nearFrom && (i < w.first || i > w.last)
 
--- | The first row of n whose box satisfies `ok`, given that every row
--- | after one that does also does; n when none does or a row is not on
--- | the page.
-firstWhere :: forall o m. MonadAff m => Int -> ({ top :: Number, bottom :: Number } -> Boolean) -> M o m Int
-firstWhere n ok = go 0 n
-  where
-  go lo hi
-    | lo >= hi = pure lo
-    | otherwise = do
-        let
-          mid = (lo + hi) / 2
-        el <- H.getRef (rowRef mid)
-        case el of
-          Nothing -> pure n
-          Just e -> do
-            r <- liftEffect (Element.getBoundingClientRect e)
-            if ok { top: r.top, bottom: r.bottom } then go lo mid else go (mid + 1) hi
-
--- | Look at which rows of the queue are on screen and, if the rows
--- | drawn in full no longer reach far enough past them, choose them
--- | again. Called when the page scrolls, when the queue has been read
--- | and when the window changes size. Does nothing, and costs one read
--- | of the state, unless the queue is on the page and is long.
-seen :: forall o m. MonadAff m => M o m Unit
-seen = do
-  st <- H.get
+-- | Which rows of the queue are on screen, first and last, and the
+-- | height of the first, as Main read them off the page (MeasureQueue).
+-- | If the rows drawn in full no longer reach far enough past them,
+-- | they are chosen again. Does nothing unless the queue is long.
+rowsSeen :: Int -> Int -> Number -> Flow Unit
+rowsSeen top below height = do
+  st <- gets _.state
   let
     n = length st.queue
-    shown = st.view == Queue && (st.role == Guest || st.pane == PaneQueue)
-  when (shown && n > nearFrom) do
-    page <- H.getRef pageRef
-    for_ page \p -> do
-      box <- liftEffect (Element.getBoundingClientRect p)
-      top <- firstWhere n (\r -> r.bottom >= box.top)
-      below <- firstWhere n (\r -> r.top > box.bottom)
+  when (n > nearFrom) do
+    let
       -- With the list scrolled off the page altogether (the forms above
       -- a queue on a small screen), the rows nearest the screen.
-      let
-        first = min (n - 1) top
-        last = max first (min (n - 1) below)
-      -- The height a place is given: that of the first row on screen,
-      -- when that row is drawn in full.
-      px <-
-        if isFar st.near n first then pure st.farPx
-        else do
-          el <- H.getRef (rowRef first)
-          case el of
-            Just e -> _.height <$> liftEffect (Element.getBoundingClientRect e)
-            Nothing -> pure st.farPx
-      let
-        moved = not (covers st.near n first last)
-        -- Taken once, and again after the window changes size
-        -- (Main, Measure): rows that wrap are of several heights, and a
-        -- height that followed whichever row is at the top would move
-        -- every place in the list as the page scrolled.
-        unmeasured = st.farPx == 0.0 && px > 0.0
-      when (moved || unmeasured) $
-        H.modify_ _ { near = if moved then windowFor n first last else st.near, farPx = if unmeasured then px else st.farPx }
+      first = min (n - 1) top
+      last = max first (min (n - 1) below)
+      moved = not (covers st.near n first last)
+      -- The height a place is given is that of the first row on screen,
+      -- when that row is drawn in full. It is taken once, and again
+      -- after the window changes size (Links.resized): rows that wrap
+      -- are of several heights, and a height that followed whichever
+      -- row is at the top would move every place in the list as the
+      -- page scrolled.
+      unmeasured = st.farPx == 0.0 && height > 0.0 && not (isFar st.near n first)
+    when (moved || unmeasured) $
+      change _ { near = if moved then windowFor n first last else st.near, farPx = if unmeasured then height else st.farPx }

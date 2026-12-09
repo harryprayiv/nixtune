@@ -20,15 +20,23 @@
 -- |
 -- | Not offered, because the coordinator's wire does not carry them yet:
 -- | moving a queue to another room, group volume, and calibration.
+-- |
+-- | Rules of the core (Flow says what a rule is written with). The
+-- | sockets themselves are opened and closed by Main (OpenRoom,
+-- | CloseRooms), and a line to a room is a command (ToRoom).
 module Rooms
-  ( open
-  , close
-  , opened
-  , closed
-  , received
-  , ask
-  , bring
-  , silence
+  ( shown
+  , hidden
+  , forgotten
+  , up
+  , down
+  , retry
+  , said
+  , asked
+  , brought
+  , bringDue
+  , silenced
+  , armDue
   , everywhere
   , here
   , linkOf
@@ -38,28 +46,16 @@ module Rooms
 
 import Prelude
 
-import Control.Monad.Except (runExcept)
+import Control.Monad.State (gets)
 import Data.Array as Array
-import Data.Either (hush)
 import Data.Foldable (for_, lookup)
+import Data.Int (round)
 import Data.Maybe (Maybe(..), fromMaybe, isNothing)
 import Data.String (Pattern(..), indexOf, split, trim)
 import Data.String as String
 import Data.Tuple (Tuple(..))
-import Effect.Aff (Milliseconds(..), delay)
-import Effect.Aff.Class (class MonadAff)
-import Effect.Class (liftEffect)
-import Foreign (readString)
-import Halogen as H
-import Halogen.Query.Event as HQE
-import Net (socketUrl)
-import Types (Action(..), M, RoomLink, RoomStatus, State, View(..), clearConfirmMs)
-import Web.HTML (window)
-import Web.HTML.Location as Location
-import Web.HTML.Window (location)
-import Web.Socket.Event.EventTypes as WSE
-import Web.Socket.Event.MessageEvent as ME
-import Web.Socket.WebSocket as WS
+import Flow (Command(..), Flow, Msg(..), change, emit, later, now)
+import Types (RoomLink, RoomStatus, State, View(..), clearConfirmMs)
 
 -- | This room's name, on a host built with multiroom.
 here :: State -> Maybe String
@@ -74,51 +70,24 @@ sourceOf :: RoomStatus -> String
 sourceOf s = if s.intent == "following" then fromMaybe s.room s.source else s.room
 
 -- | The view opened: one socket per declared room.
-open :: forall o m. MonadAff m => M o m Unit
-open = do
-  st <- H.get
+shown :: Flow Unit
+shown = do
+  st <- gets _.state
   for_ (st.caps >>= _.multiroom) \mr ->
-    for_ mr.peers \p -> when (isNothing (linkOf p.name st)) (connect p.name)
+    for_ mr.peers \p -> when (isNothing (linkOf p.name st)) (emit (OpenRoom p.name))
 
--- | The view closed: the sockets go, and so does whatever they said.
-close :: forall o m. MonadAff m => M o m Unit
-close = do
-  st <- H.get
-  for_ st.rooms \k -> liftEffect (WS.close k.socket)
-  H.modify_ _ { rooms = [], roomBring = Nothing, roomArmed = Nothing }
+-- | The view closed: the sockets go, and then whatever they said. In
+-- | that order, because the sockets to close are found in the state.
+hidden :: Flow Unit
+hidden = do
+  emit CloseRooms
+  now RoomsForgotten
 
--- | This room is reached at the address the page itself came from, so
--- | the panel works however the page was opened. The others are reached
--- | at the host and port they are declared with, which is how this
--- | room's own coordinator reaches them.
-connect :: forall o m. MonadAff m => String -> M o m Unit
-connect name = do
-  st <- H.modify \s -> s { sockets = s.sockets + 1 }
-  let
-    serial = st.sockets
-    peer = st.caps >>= _.multiroom >>= \mr -> Array.find (\p -> p.name == name) mr.peers
-  for_ peer \p -> do
-    url <-
-      if here st == Just name then liftEffect (socketUrl "/room")
-      else liftEffect do
-        proto <- window >>= location >>= Location.protocol
-        pure ((if proto == "https:" then "wss://" else "ws://") <> p.host <> ":" <> show p.port <> "/room")
-    socket <- liftEffect (WS.create url [])
-    let
-      target = WS.toEventTarget socket
-    void $ H.subscribe $ HQE.eventListener WSE.onOpen target (const (Just (RoomOpened name serial)))
-    void $ H.subscribe $ HQE.eventListener WSE.onClose target (const (Just (RoomClosed name serial)))
-    void $ H.subscribe $ HQE.eventListener WSE.onMessage target \ev -> do
-      me <- ME.fromEvent ev
-      s <- hush (runExcept (readString (ME.data_ me)))
-      pure (RoomChunk name serial s)
-    H.modify_ \s -> s
-      { rooms = Array.snoc (Array.filter (\k -> k.name /= name) s.rooms)
-          { name, socket, serial, ready: false, status: Nothing, note: Nothing }
-      }
+forgotten :: Flow Unit
+forgotten = change _ { rooms = [], roomBring = Nothing, roomArmed = Nothing }
 
-modifyRoom :: forall o m. String -> (RoomLink -> RoomLink) -> M o m Unit
-modifyRoom name f = H.modify_ \st -> st { rooms = map (\k -> if k.name == name then f k else k) st.rooms }
+changeRoom :: String -> (RoomLink -> RoomLink) -> Flow Unit
+changeRoom name f = change \st -> st { rooms = map (\k -> if k.name == name then f k else k) st.rooms }
 
 -- | The room's link, when the event came from the socket that link is
 -- | using and not from one that was replaced.
@@ -127,39 +96,42 @@ live name serial st = case linkOf name st of
   Just k | k.serial == serial -> Just k
   _ -> Nothing
 
-opened :: forall o m. MonadAff m => String -> Int -> M o m Unit
-opened name serial = do
-  st <- H.get
-  for_ (live name serial st) \k -> do
-    modifyRoom name _ { ready = true, note = Nothing }
-    liftEffect (WS.sendString k.socket "subscribe")
+up :: String -> Int -> Flow Unit
+up name serial = do
+  st <- gets _.state
+  for_ (live name serial st) \_ -> do
+    changeRoom name _ { ready = true, note = Nothing }
+    emit (ToRoom name "subscribe")
 
 -- | A room went away, or was never there. Its row says so, and it is
--- | tried again for as long as the view is open.
-closed :: forall o m. MonadAff m => String -> Int -> M o m Unit
-closed name serial = do
-  st <- H.get
+-- | tried again after five seconds for as long as the view is open.
+down :: String -> Int -> Flow Unit
+down name serial = do
+  st <- gets _.state
   for_ (live name serial st) \_ -> do
-    modifyRoom name _ { ready = false, status = Nothing }
-    H.liftAff (delay (Milliseconds 5000.0))
-    after <- H.get
-    when (after.view == Rooms && map _.serial (linkOf name after) == Just serial) (connect name)
+    changeRoom name _ { ready = false, status = Nothing }
+    later 5000 (RoomRetry name serial)
+
+retry :: String -> Int -> Flow Unit
+retry name serial = do
+  st <- gets _.state
+  when (st.view == Rooms && map _.serial (linkOf name st) == Just serial) (emit (OpenRoom name))
 
 -- | One message from a coordinator: a status, or the answer to the last
 -- | request made of it.
-received :: forall o m. MonadAff m => String -> Int -> String -> M o m Unit
-received name serial raw = do
-  st <- H.get
+said :: String -> Int -> String -> Flow Unit
+said name serial raw = do
+  st <- gets _.state
   for_ (live name serial st) \_ ->
     for_ (Array.filter (_ /= "") (map trim (split (Pattern "\n") raw))) \line ->
       case parseStatus line of
         Just status -> do
-          modifyRoom name _ { status = Just status }
+          changeRoom name _ { status = Just status }
           settleBring
         Nothing -> case String.split (Pattern " ") line of
-          [ "ok" ] -> modifyRoom name _ { note = Nothing }
-          [ "refused", why ] -> modifyRoom name _ { note = Just (refusal why) }
-          _ -> modifyRoom name _ { note = Just line }
+          [ "ok" ] -> changeRoom name _ { note = Nothing }
+          [ "refused", why ] -> changeRoom name _ { note = Just (refusal why) }
+          _ -> changeRoom name _ { note = Just line }
 
 -- | A status line: "status room=kitchen intent=own source=- ...". A dash
 -- | is an absent room or an empty list.
@@ -203,64 +175,69 @@ refusal = case _ of
   other -> "Refused: " <> other
 
 -- | One request to one room's coordinator.
-ask :: forall o m. MonadAff m => String -> String -> M o m Unit
-ask name line = do
-  st <- H.get
+asked :: String -> String -> Flow Unit
+asked name line = do
+  st <- gets _.state
   case linkOf name st of
     Just k | k.ready -> do
-      modifyRoom name _ { note = Nothing }
-      liftEffect (WS.sendString k.socket line)
-    _ -> modifyRoom name _ { note = Just "This room is not reachable, so nothing was sent." }
+      changeRoom name _ { note = Nothing }
+      emit (ToRoom name line)
+    _ -> changeRoom name _ { note = Just "This room is not reachable, so nothing was sent." }
 
 -- | Bring another room's music here: this room joins what that room is
 -- | listening to, and once this room is in the audience that room goes
 -- | silent. In that order, so the music is playing here before it stops
--- | there. If this room never joins, the other room is left as it was.
-bring :: forall o m. MonadAff m => String -> M o m Unit
-bring origin = do
-  st <- H.get
+-- | there. If this room has not joined after twenty seconds, the other
+-- | room is left as it was (bringDue).
+brought :: String -> Flow Unit
+brought origin = do
+  st <- gets _.state
   for_ (here st) \me -> for_ (linkOf origin st >>= _.status) \s -> do
     let
       source = sourceOf s
-    H.modify_ _ { roomBring = Just { origin, source } }
-    ask me ("follow " <> source)
-    void $ H.fork do
-      H.liftAff (delay (Milliseconds 20000.0))
-      waiting <- H.gets _.roomBring
-      when (waiting == Just { origin, source }) do
-        H.modify_ _ { roomBring = Nothing }
-        modifyRoom me _ { note = Just ("This room did not join " <> source <> " in time, so " <> origin <> " was left playing.") }
+    change _ { roomBring = Just { origin, source } }
+    asked me ("follow " <> source)
+    later 20000 (BringDue origin source)
+
+bringDue :: String -> String -> Flow Unit
+bringDue origin source = do
+  st <- gets _.state
+  when (st.roomBring == Just { origin, source }) do
+    change _ { roomBring = Nothing }
+    for_ (here st) \me ->
+      changeRoom me _ { note = Just ("This room did not join " <> source <> " in time, so " <> origin <> " was left playing.") }
 
 -- | A status arrived. If a bring is waiting and this room is now in the
 -- | source's audience, finish it.
-settleBring :: forall o m. MonadAff m => M o m Unit
+settleBring :: Flow Unit
 settleBring = do
-  st <- H.get
+  st <- gets _.state
   for_ st.roomBring \b -> for_ (here st) \me ->
     for_ (linkOf b.source st >>= _.status) \s ->
       when (Array.elem me s.audience) do
-        H.modify_ _ { roomBring = Nothing }
-        ask b.origin "silence"
+        change _ { roomBring = Nothing }
+        asked b.origin "silence"
 
 -- | Silence a room, in two presses, like every other press on this page
 -- | that stops music somebody may be listening to.
-silence :: forall o m. MonadAff m => String -> M o m Unit
-silence name = do
-  st <- H.get
+silenced :: String -> Flow Unit
+silenced name = do
+  st <- gets _.state
   if map _.room st.roomArmed == Just name then do
-    H.modify_ _ { roomArmed = Nothing }
-    ask name "silence"
+    change _ { roomArmed = Nothing }
+    asked name "silence"
   else do
     let
       press = st.roomTick + 1
-    H.modify_ _ { roomArmed = Just { room: name, press }, roomTick = press }
-    void $ H.fork do
-      H.liftAff (delay (Milliseconds clearConfirmMs))
-      H.modify_ \s -> if map _.press s.roomArmed == Just press then s { roomArmed = Nothing } else s
+    change _ { roomArmed = Just { room: name, press }, roomTick = press }
+    later (round clearConfirmMs) (RoomArmDue press)
+
+armDue :: Int -> Flow Unit
+armDue press = change \s -> if map _.press s.roomArmed == Just press then s { roomArmed = Nothing } else s
 
 -- | Every other room follows this one.
-everywhere :: forall o m. MonadAff m => M o m Unit
+everywhere :: Flow Unit
 everywhere = do
-  st <- H.get
+  st <- gets _.state
   for_ (here st) \me ->
-    for_ (Array.filter (\k -> k.name /= me) st.rooms) \k -> ask k.name ("follow " <> me)
+    for_ (Array.filter (\k -> k.name /= me) st.rooms) \k -> asked k.name ("follow " <> me)
