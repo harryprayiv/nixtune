@@ -65,10 +65,9 @@ import Data.Ord (abs)
 import Data.String (trim)
 import Data.String.Common (localeCompare)
 import Data.Tuple (Tuple(..), fst, snd)
-import Flow (Command(..), Flow, Msg(..), change, emit, later, send, soft, touchPlaylist)
+import Flow (Command(..), Flow, Msg(..), change, emit, later, linkOf, send, soft, touchPlaylist)
 import Marks (filesOf, hueIn, ruleOf, stickers)
 import Mpd as Mpd
-import Net (linkOf)
 import Playlists (armedFor, badName, editing, exists, savedOf)
 import Types (Conn(..), PlArm(..), QueuePane(..), Req(..), Role(..), clearConfirmMs, hueSticker, ruleSticker)
 

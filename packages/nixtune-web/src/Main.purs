@@ -90,7 +90,7 @@ import Browse (axisOrder, emptyBrowser)
 import Cache as Cache
 import Canon as Canon
 import Caps as Caps
-import Data.Array (length, snoc, uncons)
+import Data.Array (length, uncons)
 import Data.Array as Array
 import Control.Monad.Except (runExcept)
 import Data.Either (Either(..), hush)
@@ -117,7 +117,8 @@ import Core as Core
 import Near as Near
 import Layout as Layout
 import Lock as Lock
-import Net (connect, connectDeck, connectYoutube, deckSend, linkOf, liveLink, modifyLink, pushLine, reopen, send, sendList, setLink, socketUrl, takeBlock, takeLines)
+import Flow (linkOf)
+import Net (connect, connectDeck, connectYoutube, core, deckSend, drop, helperSend, liveWire, modifyLink, modifyWires, pushLine, reopen, send, sendBatch, sendList, socketUrl, takeBlock, takeLines, wireOf)
 import Nick (nicknameFor, roleFromPath)
 import Page (render)
 import Reorder (edgePull, rowMiddles, rowRef)
@@ -141,6 +142,7 @@ import Types
   , tracksRef
   , idleCommand
   , initial
+  , noWires
   , isQuiet
   )
 import Props as Props
@@ -167,8 +169,8 @@ main = HA.runHalogenAff do
 component :: forall q i o m. MonadAff m => H.Component q i o m
 component =
   H.mkComponent
-    { initialState: const initial
-    , render
+    { initialState: const { core: initial, wires: noWires }
+    , render: \w -> render w.core
     , eval: H.mkEval H.defaultEval { handleAction = handle, initialize = Just Init }
     }
 
@@ -176,7 +178,7 @@ component =
 -- | would change what is playing go no further (Lock).
 handle :: forall o m. MonadAff m => Action -> M o m Unit
 handle action = do
-  st <- H.get
+  st <- core
   unless (st.locked && Lock.blocks st action) (perform action)
 
 perform :: forall o m. MonadAff m => Action -> M o m Unit
@@ -209,9 +211,9 @@ perform = case _ of
   -- closes too, moments after its replacement is live, and that is not
   -- an outage and must not take the new socket down with it.
   Closed conn serial -> do
-    st <- H.get
-    when (isJust (liveLink conn serial st)) do
-      setLink conn Nothing
+    wires <- H.gets _.wires
+    when (isJust (liveWire conn serial wires)) do
+      drop conn
       drive (Core.Dropped conn)
   LinkCheck conn -> drive (Core.LinkChecked conn)
   -- The notice pressed away, or its time up. A timer for a notice that
@@ -226,8 +228,8 @@ perform = case _ of
   -- page ten thousand times, which is what made opening the Library take
   -- most of a minute against a player that answered in under a second.
   Chunk conn serial raw -> do
-    st <- H.get
-    for_ (liveLink conn serial st) \k -> do
+    wires <- H.gets _.wires
+    for_ (liveWire conn serial wires) \k -> do
       lines <- liftEffect (takeLines k raw)
       for_ lines \line ->
         if Mpd.isGreeting line || Mpd.isEnd line then finished conn line
@@ -270,13 +272,13 @@ perform = case _ of
   -- text selection; touch-action on a handle stops it being read as a
   -- scroll.
   GrabRow i ev -> do
-    st <- H.get
+    st <- core
     for_ (MouseEvent.fromEvent ev) \me -> when (isNothing st.drag && RowOps.shown st > 1) do
       liftEffect (preventDefault ev)
       mids <- rowMiddles (RowOps.shown st)
       scroll <- viewScroll
       drive (Core.RowGrabbed i (toNumber (MouseEvent.clientY me)) mids scroll)
-      held <- H.gets _.drag
+      held <- map _.drag core
       when (isJust held) do
         listen DragRow DropRow
         void (H.fork edgeScroll)
@@ -286,7 +288,7 @@ perform = case _ of
   -- where the row lands and what MPD is told is the core's.
   DropRow -> unlisten *> drive Core.RowLetGo
   GripKey pos ev -> do
-    rows <- H.gets RowOps.shown
+    rows <- map RowOps.shown core
     let
       to = case KE.key ev of
         "ArrowUp" -> Just (pos - 1)
@@ -306,7 +308,7 @@ perform = case _ of
   -- The press that ends a drag of the button is not a toggle.
   ToggleColumn axis -> drive (Core.ColumnToggled axis)
   GrabCol axis ev -> do
-    st <- H.get
+    st <- core
     for_ (MouseEvent.fromEvent ev) \me -> when (isNothing st.colDrag) do
       drive (Core.ColGrabbed axis (toNumber (MouseEvent.clientX me)))
       listen DragCol DropCol
@@ -316,7 +318,7 @@ perform = case _ of
   ToggleLossless -> drive Core.LosslessToggled
   ResetLibrary -> drive Core.LibraryReset
   GrabDivider divider ev -> do
-    st <- H.get
+    st <- core
     for_ (MouseEvent.fromEvent ev) \me -> when (isNothing st.resize) do
       liftEffect (preventDefault ev)
       box <- H.getRef case divider of
@@ -369,7 +371,7 @@ perform = case _ of
   -- An edge of a property's column, grabbed in the heading row: the
   -- width every heading has on the page at this moment goes with it.
   GrabProp key ev -> do
-    st <- H.get
+    st <- core
     for_ (MouseEvent.fromEvent ev) \me -> when (isNothing st.propDrag) do
       liftEffect (preventDefault ev)
       box <- H.getRef headRef
@@ -377,7 +379,7 @@ perform = case _ of
         cells <- liftEffect (ParentNode.children (Element.toParentNode el) >>= HTMLCollection.toArray)
         rects <- liftEffect (traverse Element.getBoundingClientRect cells)
         drive (Core.PropGrabbed key (toNumber (MouseEvent.clientX me)) (map _.width rects))
-        held <- H.gets _.propDrag
+        held <- map _.propDrag core
         when (isJust held) (listen DragProp DropProp)
   DragProp ev -> for_ (MouseEvent.fromEvent ev) \me ->
     drive (Core.PropDragged (toNumber (MouseEvent.clientX me)))
@@ -468,10 +470,10 @@ fault = drive <<< Core.Faulted
 -- | is the only place a message from the player reaches the state.
 drive :: forall o m. MonadAff m => Core.Msg -> M o m Unit
 drive msg = do
-  st <- H.get
+  st <- core
   let
     r = Core.step msg st
-  when r.changed (H.put r.state)
+  when r.changed (H.modify_ _ { core = r.state })
   for_ r.commands run
 
 -- | One command of the core's.
@@ -516,17 +518,7 @@ run = case _ of
   Core.AskRule path body what -> void $ H.fork do
     got <- H.liftAff (Canon.queryRaw path body)
     drive (Core.RuleSaid what got)
-  -- One command list, whose one reply answers the request. Written
-  -- straight to the socket, as a list has to be, and only when the
-  -- connection has greeted; the rule that asked has checked that too.
-  Core.SendBatch conn req ok lines -> do
-    st <- H.get
-    for_ (linkOf conn st) \k -> when k.ready do
-      liftEffect do
-        WS.sendString k.socket (if ok then "command_list_ok_begin" else "command_list_begin")
-        for_ lines (WS.sendString k.socket)
-        WS.sendString k.socket "command_list_end"
-      modifyLink conn \l -> l { asked = snoc l.asked req }
+  Core.SendBatch conn req ok lines -> sendBatch conn req ok lines
   Core.RollHues names -> do
     rolls <- liftEffect (traverse (\name -> { name, tries: _ } <$> traverse (\_ -> randomInt 0 359) (Array.range 1 12)) names)
     drive (Core.HuesRolled rolls)
@@ -536,25 +528,27 @@ run = case _ of
   Core.MeasureQueue -> measureQueue
   Core.Connect conn -> connect conn
   Core.ConnectDeck -> do
-    path <- H.gets (\st -> st.caps >>= _.volumePath)
+    path <- map (\st -> st.caps >>= _.volumePath) core
     for_ path connectDeck
   Core.ConnectHelper -> do
-    path <- H.gets (\st -> st.caps >>= _.youtubePath)
+    path <- map (\st -> st.caps >>= _.youtubePath) core
     for_ path connectYoutube
   Core.OpenRoom name -> openRoom name
   Core.CloseRooms -> do
-    rooms <- H.gets _.rooms
+    rooms <- H.gets _.wires.rooms
     for_ rooms \k -> liftEffect (WS.close k.socket)
-  Core.ToHelper line -> do
-    link <- H.gets _.ytLink
-    for_ link \k -> when k.ready (liftEffect (WS.sendString k.socket line))
+    modifyWires _ { rooms = [] }
+  Core.ToHelper line -> helperSend line
+  -- To the room's present socket, once it has opened.
   Core.ToRoom name line -> do
-    st <- H.get
-    for_ (Rooms.linkOf name st) \k -> when k.ready (liftEffect (WS.sendString k.socket line))
+    w <- H.get
+    for_ (Rooms.linkOf name w.core) \k -> when k.ready $
+      for_ (Array.find (\r -> r.name == name && r.serial == k.serial) w.wires.rooms) \r ->
+        liftEffect (WS.sendString r.socket line)
   Core.SaveLock on -> liftEffect (Lock.save on)
-  Core.SaveLayout -> H.gets _.browser >>= (liftEffect <<< Layout.save)
+  Core.SaveLayout -> map _.browser core >>= (liftEffect <<< Layout.save)
   Core.SaveTable -> do
-    st <- H.get
+    st <- core
     liftEffect (Layout.saveProps { shown: st.props, widths: st.propWidths })
 
 -- | Open a socket to one room's coordinator. This room is reached at
@@ -564,9 +558,10 @@ run = case _ of
 -- | reaches them.
 openRoom :: forall o m. MonadAff m => String -> M o m Unit
 openRoom name = do
-  st <- H.modify \s -> s { sockets = s.sockets + 1 }
+  w <- H.modify \w -> w { wires = w.wires { opened = w.wires.opened + 1 } }
   let
-    serial = st.sockets
+    st = w.core
+    serial = w.wires.opened
     peer = st.caps >>= _.multiroom >>= \mr -> Array.find (\p -> p.name == name) mr.peers
   for_ peer \p -> do
     url <-
@@ -583,9 +578,11 @@ openRoom name = do
       me <- ME.fromEvent ev
       text <- hush (runExcept (readString (ME.data_ me)))
       pure (RoomChunk name serial text)
-    H.modify_ \s -> s
-      { rooms = Array.snoc (Array.filter (\k -> k.name /= name) s.rooms)
-          { name, socket, serial, ready: false, status: Nothing, note: Nothing }
+    -- The room's row in the state and its socket in the wires, under
+    -- one serial.
+    H.modify_ \x -> x
+      { core = x.core { rooms = Array.snoc (Array.filter (\k -> k.name /= name) x.core.rooms) { name, serial, ready: false, status: Nothing, note: Nothing } }
+      , wires = x.wires { rooms = Array.snoc (Array.filter (\k -> k.name /= name) x.wires.rooms) { name, serial, socket } }
       }
 
 -- | Read which rows of the queue are on screen and tell the core
@@ -596,7 +593,7 @@ openRoom name = do
 -- | queue is on the page and is long.
 measureQueue :: forall o m. MonadAff m => M o m Unit
 measureQueue = do
-  st <- H.get
+  st <- core
   let
     n = length st.queue
     shown = st.view == Queue && (st.role == Guest || st.pane == PaneQueue)
@@ -639,14 +636,14 @@ listen moved ended = do
   move <- H.subscribe (HQE.eventListener (EventType "pointermove") target (Just <<< moved))
   up <- H.subscribe (HQE.eventListener (EventType "pointerup") target (const (Just ended)))
   off <- H.subscribe (HQE.eventListener (EventType "pointercancel") target (const (Just ended)))
-  H.modify_ _ { pointer = [ move, up, off ] }
+  modifyWires _ { pointer = [ move, up, off ] }
 
 -- | Stop listening: the drag is over.
 unlisten :: forall o m. MonadAff m => M o m Unit
 unlisten = do
-  subs <- H.gets _.pointer
+  subs <- H.gets _.wires.pointer
   for_ subs H.unsubscribe
-  H.modify_ _ { pointer = [] }
+  modifyWires _ { pointer = [] }
 
 -- | Where the scrolling view is scrolled to.
 viewScroll :: forall o m. MonadAff m => M o m Number
@@ -662,7 +659,7 @@ viewScroll = do
 edgeScroll :: forall o m. MonadAff m => M o m Unit
 edgeScroll = do
   H.liftAff (delay (Milliseconds 24.0))
-  st <- H.get
+  st <- core
   for_ st.drag \d -> do
     el <- H.getRef pageRef
     for_ el \e -> do
@@ -676,7 +673,7 @@ edgeScroll = do
         -- Written only when the view really moved, and only if the same
         -- drag is still under way.
         when (after /= d.scroll) do
-          now <- H.gets _.drag
+          now <- map _.drag core
           when (map (\x -> { y: x.startY, from: x.from }) now == Just { y: d.startY, from: d.from }) (drive (Core.DragScrolled after))
     edgeScroll
 
@@ -705,13 +702,15 @@ finished :: forall o m. MonadAff m => Conn -> String -> M o m Unit
 finished conn l
   | Mpd.isGreeting l = do
       modifyLink conn _ { ready = true }
-      held <- H.gets (maybe [] _.queued <<< linkOf conn)
+      held <- map (maybe [] _.queued <<< linkOf conn) core
       modifyLink conn _ { queued = [] }
       for_ held \h -> send conn h.req h.line
       drive (Core.Greeted conn (Array.null held))
   | otherwise = do
-      st <- H.get
-      block <- case linkOf conn st of
+      w <- H.get
+      let
+        st = w.core
+      block <- case wireOf conn w.wires of
         Just k -> liftEffect (takeBlock k)
         Nothing -> pure []
       case conn of

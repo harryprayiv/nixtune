@@ -28,8 +28,7 @@ import Data.Foldable (for_)
 import Data.Int (round)
 import Data.Maybe (Maybe(..), isJust, maybe)
 import Facts as Facts
-import Flow (Command(..), Flow, Msg(..), askCurrent, askQueue, askStatus, browse, change, emit, later, send)
-import Net (linkOf)
+import Flow (Command(..), Flow, Msg(..), askCurrent, askQueue, askStatus, browse, change, emit, later, linkOf, send)
 import Rooms as Rooms
 import Saved as Saved
 import Sending as Sending

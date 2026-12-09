@@ -27,9 +27,8 @@ import Canon as Canon
 import Control.Monad.State (gets)
 import Data.Array as Array
 import Data.Maybe (Maybe(..), isNothing, maybe)
-import Flow (Command(..), Fetch, Flow, change, emit, send, sendList, soft)
+import Flow (Command(..), Fetch, Flow, change, emit, linkOf, send, sendList, soft)
 import Mpd as Mpd
-import Net (linkOf)
 import Picks as Picks
 import Types (Conn(..), Dest(..), Req(..), albumFetchLimit)
 import Types as T

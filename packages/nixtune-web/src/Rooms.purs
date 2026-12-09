@@ -76,8 +76,8 @@ shown = do
   for_ (st.caps >>= _.multiroom) \mr ->
     for_ mr.peers \p -> when (isNothing (linkOf p.name st)) (emit (OpenRoom p.name))
 
--- | The view closed: the sockets go, and then whatever they said. In
--- | that order, because the sockets to close are found in the state.
+-- | The view closed: the sockets go, which is Main's to do since it
+-- | holds them, and then whatever they said.
 hidden :: Flow Unit
 hidden = do
   emit CloseRooms

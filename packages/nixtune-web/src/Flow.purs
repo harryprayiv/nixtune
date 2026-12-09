@@ -12,6 +12,11 @@
 -- | and asks for things to be done with `emit`. Nothing here can do
 -- | anything, which is what lets test/CoreSpec.purs try every rule with
 -- | no browser and no player.
+-- |
+-- | The state a rule is given holds no socket, no buffer and no
+-- | listener. Those are the component's wires (Types.Wires), which Main
+-- | and Net hold. What a rule knows of a connection is its Link: which
+-- | socket it is on, whether it has greeted, what is waiting on it.
 module Flow
   ( Msg(..)
   , Start
@@ -36,6 +41,8 @@ module Flow
   , askCurrent
   , askQueue
   , browse
+  , linkOf
+  , busy
   ) where
 
 import Prelude
@@ -50,7 +57,7 @@ import Data.Foldable (for_)
 import Data.Int (round)
 import Data.Maybe (Maybe(..))
 import Mpd as Mpd
-import Types (Ask, BarTab(..), BrowseMode, Conn(..), Dest, Divider, QueuePane, Req(..), Role, View, faultMs)
+import Types (Ask, BarTab(..), BrowseMode, Conn(..), Dest, Divider, Link, QueuePane, Req(..), Role, View, faultMs)
 import Types as T
 
 -- | What Main read before anything was drawn (Arranging.began).
@@ -530,3 +537,17 @@ fault why = do
   change \s -> s { error = Just why, errorTick = s.errorTick + 1 }
   tick <- gets _.state.errorTick
   later (round faultMs) (NoticeDue tick)
+
+-- | One of the three connections to MPD, as the state holds it.
+linkOf :: Conn -> T.State -> Maybe Link
+linkOf = case _ of
+  Cmd -> _.cmd
+  Idle -> _.idle
+  Lib -> _.lib
+
+-- | Is this connection waiting on anything. A click only has to cancel
+-- | when there is something to cancel.
+busy :: Conn -> T.State -> Boolean
+busy conn st = case linkOf conn st of
+  Just k -> not (null k.asked) || not (null k.queued)
+  Nothing -> false

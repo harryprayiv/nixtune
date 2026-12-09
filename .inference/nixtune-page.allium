@@ -3883,7 +3883,7 @@ deferred Nixtune.system             -- see: nixtune.allium
 --     Core   step: the rule for each message
 --   (and Browsing, P82; Sending, Saved and Builder, P83; Links,
 --   Facts, Near, Youtube and Rooms, P84; Arranging, P85. Chore and
---   `hand` went in P84.)
+--   `hand` went in P84. P86 took the sockets out of the state.)
 --   Main reads what a rule needs out of the browser's event (a
 --   pointer's height, whether shift was down, which arrow) and passes
 --   plain values on. A rule never holds an event.
@@ -4268,8 +4268,13 @@ deferred Nixtune.system             -- see: nixtune.allium
 --   MPD's queue as expected; a row held at the bottom edge of the
 --   view for two seconds was carried from place 0 to place 27, with 8
 --   rows below it on screen at the grab and every other row in order;
---   the transport, level, removal, Clear, playlist, dropped-bridge
---   and pretend-house checks of P84 pass again.
+--   the transport, level, removal, Clear, dropped-bridge and
+--   pretend-house checks of P84 pass again.
+--   CORRECTION (written at P86): this section first said the playlist
+--   check passed again. It had not run. Its page is served on a port
+--   that was not up, the script ended at a refused connection, and
+--   the output was misread. It was run against the P86 build, which
+--   holds all of P85, and passed there.
 --   SEEN, not caused by P85 (the P84 build does the same):
 --   - the first drawing of a 1080-row queue holds the page for 450 to
 --     670 ms (four loads, two of each build).
@@ -4281,6 +4286,67 @@ deferred Nixtune.system             -- see: nixtune.allium
 --   NOT tried: any drag by touch, a drag of a row of an open playlist,
 --   MoveProp and the widths' reset in a browser (CoreSpec tries their
 --   rules). Nothing on the Pi, blade or a phone.
+--
+-- P86  The state the core is given holds no socket, no buffer and
+--      no listener (2026-12-09). Step 1 of the redesign ends here.
+--   The component now holds two records (Types.Whole):
+--     core   Types.State. Core.step takes it and gives it back, and
+--            every view is drawn from it and from nothing else.
+--     wires  Types.Wires: the three sockets to MPD with their two
+--            buffers each (Wire), the deck's socket, the helper's,
+--            one per room, the document listeners of a drag, and the
+--            count of sockets opened.
+--
+--   rule ALinkAndItsWire
+--     a connection is a Link in the state (serial, ready, asked,
+--     queued) and a Wire in the wires (socket, serial, partial,
+--     block). Net sets and clears the two together (Net.setBoth), so
+--     one is there exactly when the other is.
+--   rule ARoomAndItsSocket
+--     a room's row in the state and its socket in the wires carry one
+--     serial. A line goes to a room only on the socket whose serial
+--     is the row's.
+--   rule TheCoreImportsNoSocket
+--     no module of the core imports Net or Web.Socket. Flow.linkOf
+--     and Flow.busy (were Net's) are what a rule reads a connection
+--     with. Only Main, Net and Types name a socket.
+--   Who writes the state outside Core.step, all of it bookkeeping of
+--   the transport: Net.connect, Net.drop and Net.reopen (a Link made
+--   or cleared), Net.send, Net.sendList and Net.sendBatch (a request
+--   joining `asked` or `queued`), Main.finished (`ready` on a
+--   greeting, `queued` emptied, the head of `asked` taken),
+--   Net.connectDeck and Net.connectYoutube (a connection there and
+--   not yet ready), Main.openRoom (a room's row).
+--   Removed: State.sockets (now Wires.opened) and State.pointer (now
+--   Wires.pointer); the socket fields of Link, RoomLink, State.deck
+--   and State.ytLink; from Net: linkOf and busy (moved to Flow),
+--   liveLink and setLink (now liveWire, drop and setBoth), and
+--   askStatus, askCurrent, askQueue, refreshAll and browse, which
+--   nothing had called since P81 to P84 made them rules. Net now
+--   exports by name. No file is removed, and nothing a listener can
+--   see changes.
+--   CoreSpec no longer imports Unsafe.Coerce: every fixture is plain
+--   data.
+--
+-- Verified, 2026-12-09 (P86)
+--   test/CoreSpec.purs, 141 cases, all pass under node 22, with no
+--   case changed but for the fixtures losing their stand-in sockets.
+--   Page compiles with no warnings. NOT built with Nix here.
+--   Every browser check of P84 and P85 was run again on this build
+--   and gave the same results: 40 s of the 1080-row queue followed
+--   with no stall after the first drawing; the rows drawn in full at
+--   1500 and 390 px and a row dragged three places; a row carried
+--   from place 0 to 27 by the edge; pause, play, next, seek, level,
+--   remove, remove ticked and Clear; the hold checks on long tracks;
+--   the playlist checks (eight, all pass); the library on the real
+--   MPD; a bridge killed for three and for ten seconds; the pretend
+--   house (rooms and the helper); filters, narrowing, scroll, notice
+--   and the smart builder against the pretend MPD and the catalog;
+--   the arrangement checks.
+--   The first drawing of the 1080-row queue held the page for 419,
+--   522 and 496 ms in three loads (P84 build beside it: 554, 806).
+--   NOT tried: the real coordinator or helper, touch, the Pi, blade,
+--   a phone.
 --
 -- Deku, looked at 2026-12-08 (github.com/mikesol/purescript-deku at
 -- 753e9eb, and the registry)

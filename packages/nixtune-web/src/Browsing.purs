@@ -73,9 +73,8 @@ import Data.Int (round, toNumber)
 import Data.Maybe (Maybe(..), fromMaybe, isJust, isNothing, maybe)
 import Data.String (trim)
 import Data.String.CodeUnits (toCharArray)
-import Flow (Command(..), Flow, Msg(..), change, emit, later, now, send)
+import Flow (Command(..), Flow, Msg(..), busy, change, emit, later, now, send)
 import Mpd as Mpd
-import Net (busy)
 import Picks as Picks
 import Types (BrowseMode(..), Conn(..), Req(..), searchMinChars, searchPauseMs)
 import Types as T

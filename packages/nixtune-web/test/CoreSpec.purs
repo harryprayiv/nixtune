@@ -19,7 +19,6 @@ import Browse (Axis(..), TagValue, columnOf)
 import Canon as Canon
 import Data.Tuple (Tuple(..))
 import Types (Divider(..), Link, BarTab(..), BrowseMode(..), Conn(..), Dest(..), QueuePane(..), Req(..), Role(..), State, View(..), VoiceState(..), initial)
-import Unsafe.Coerce (unsafeCoerce)
 
 -- | A case: its name, and whether it held.
 type Case = { name :: String, held :: Boolean }
@@ -256,10 +255,8 @@ shelved :: State
 shelved = (did [ Answered RSaved [ "playlist: Late", "Last-Modified: x", "playlist: Early", "Last-Modified: y" ], Answered RHues [ "playlist: Late", "sticker: nixtune.color=200" ] ] onQueue { plAsk = { out: true, again: false } }).state
 
 -- | A connection that has greeted, with these requests outstanding.
--- | The socket and the two buffers are stand-ins nothing here touches
--- | (see withDeck).
 linked :: Array Req -> Maybe Link
-linked asked = Just { socket: unsafeCoerce unit, serial: 1, ready: true, asked, queued: [], partial: unsafeCoerce unit, block: unsafeCoerce unit }
+linked asked = Just { serial: 1, ready: true, asked, queued: [] }
 
 isSendLib :: Command -> Boolean
 isSendLib = case _ of
@@ -286,7 +283,7 @@ housed = (withCatalog host) { caps = map (_ { multiroom = Just { room: "kitchen"
 inRooms :: State
 inRooms = housed { rooms = [ room "kitchen" 1, room "lab" 2 ] }
   where
-  room name serial = { name, socket: unsafeCoerce unit, serial, ready: true, status: Nothing, note: Nothing }
+  room name serial = { name, serial, ready: true, status: Nothing, note: Nothing }
 
 noteOf :: String -> State -> Maybe String
 noteOf name st = join (map _.note (head (filter (\k -> k.name == name) st.rooms)))
@@ -346,13 +343,9 @@ playing = host { status = host.status { state = Playing, elapsed = 10.0, duratio
 song :: Int -> String -> Array String
 song id file = [ "file: " <> file, "Title: " <> file, "Pos: 0", "Id: " <> show id ]
 
--- | A host whose deck is connected. The state still holds the deck's
--- | socket itself (Types.State.deck), which no test can make, so this
--- | one is a stand-in that nothing here ever touches: the core only
--- | reads `ready`. It goes when the state is split and the socket moves
--- | out of what the core sees.
+-- | A host whose deck is connected.
 withDeck :: State -> State
-withDeck st = st { deck = Just { socket: unsafeCoerce unit, ready: true } }
+withDeck st = st { deck = Just { ready: true } }
 
 -- | A host with no deck at all (the null output): no volumePath.
 -- | `initial` has no capabilities read yet, which is the same to the
@@ -695,7 +688,7 @@ cases =
     in
       check "a column's reply from before the last click is thrown away" (not stale.changed)
   , let
-      busyLib = loaded { lib = Just { socket: unsafeCoerce unit, serial: 1, ready: true, asked: [ RFire ], queued: [], partial: unsafeCoerce unit, block: unsafeCoerce unit } }
+      busyLib = loaded { lib = Just { serial: 1, ready: true, asked: [ RFire ], queued: [] } }
       r = play warm [ ValueChosen AxArtist "Miles Davis" false false ] busyLib
       idle = play warm [ ValueChosen AxArtist "Miles Davis" false false ] loaded
     in
@@ -876,7 +869,7 @@ cases =
     in
       check "the host gives a colour to a playlist that has none, the one of its tries furthest from those taken; a guest gives none" (host'.rolled == [ "Early" ] && null guest.rolled && rolled.cmd == [ "sticker set playlist \"Early\" nixtune.color 20" ])
   , let
-      ready = shelved { cmd = Just { socket: unsafeCoerce unit, serial: 1, ready: true, asked: [], queued: [], partial: unsafeCoerce unit, block: unsafeCoerce unit } }
+      ready = shelved { cmd = Just { serial: 1, ready: true, asked: [], queued: [] } }
       r = did [ Told [ "changed: sticker" ] ] ready
       down = did [ Told [ "changed: sticker" ] ] (shelved { members = [ Tuple "a.flac" [ "Late" ] ] })
     in
@@ -1015,7 +1008,7 @@ cases =
   -- ---- the YouTube box (Youtube) ----
   , let
       none = step YtSubmitted (host { ytText = " https://youtu.be/x " })
-      ready = host { ytText = " https://youtu.be/x ", ytLink = Just { socket: unsafeCoerce unit, ready: true } }
+      ready = host { ytText = " https://youtu.be/x ", ytLink = Just { ready: true } }
       r = step YtSubmitted ready
       twice = step YtSubmitted r.state
     in
@@ -1027,7 +1020,7 @@ cases =
     in
       check "what the helper says is shown as it goes, and the field is freed when it is done" (not r.state.ytBusy && r.state.ytText == "" && r.state.ytNote == Just "Queued 2 of 3 from the playlist." && failed.state.ytNote == Just "Not queued: not a link" && not failed.state.ytBusy && failed.state.ytText == "x")
   , let
-      r = step YtDown (host { ytBusy = true, ytLink = Just { socket: unsafeCoerce unit, ready: true } })
+      r = step YtDown (host { ytBusy = true, ytLink = Just { ready: true } })
       again = step HelperRetry r.state
     in
       check "a helper that goes frees the field, says the tracks still arrive, and is tried again after two seconds" (not r.state.ytBusy && isNothing r.state.ytLink && isJust r.state.ytNote && waits r == [ 2000 ] && handed again == [ "connect helper" ])
@@ -1038,7 +1031,7 @@ cases =
     in
       check "the Rooms view opens a socket to every declared room and closes them, and forgets what they said, when it is left" (handed r == [ "open kitchen", "open lab" ] && null away.state.rooms && away.state.view == Queue)
   , let
-      fresh = housed { rooms = [ { name: "lab", socket: unsafeCoerce unit, serial: 2, ready: false, status: Nothing, note: Nothing } ] }
+      fresh = housed { rooms = [ { name: "lab", serial: 2, ready: false, status: Nothing, note: Nothing } ] }
       r = step (RoomUp "lab" 2) fresh
       stale = step (RoomUp "lab" 1) fresh
     in

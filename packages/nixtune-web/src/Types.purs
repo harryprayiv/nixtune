@@ -199,11 +199,11 @@ type RoomStatus =
   , focus :: Maybe String
   }
 
--- | One room's coordinator, as the Rooms view holds it: the socket, the
--- | last status it pushed, and the last thing it said to a request.
+-- | One room's coordinator, as the Rooms view holds it: which socket it
+-- | is on (the socket is in Wires), the last status it pushed, and the
+-- | last thing it said to a request.
 type RoomLink =
   { name :: String
-  , socket :: WebSocket
   , serial :: Int
   , ready :: Boolean
   , status :: Maybe RoomStatus
@@ -295,8 +295,9 @@ data Req
   | RQuietly
   | RFire
 
--- | One connection: its socket, whether MPD has greeted on it, and two
--- | buffers.
+-- | One connection to MPD, as the page knows it: which socket it is on,
+-- | whether MPD has greeted on it, and what is waiting on it. The socket
+-- | itself and its two buffers are a Wire, which only Main and Net hold.
 -- |
 -- | `asked` is this connection's own queue of outstanding requests, in
 -- | the order they were sent, so a reply is read against the right one.
@@ -306,13 +307,6 @@ data Req
 -- | before another is ready; without this it was dropped silently, and
 -- | the column it was for simply never loaded.
 -- |
--- | `partial` is the unfinished tail of the last message, because websocat
--- | frames by TCP read and not by line, and `block` is the reply being
--- | collected. Both are Refs rather than fields of this record, and Net
--- | says at length why: Halogen renders the page on every state update,
--- | and a reply of ten thousand lines collected through the state is ten
--- | thousand renders of the whole page.
--- |
 -- | `serial` is which socket this is. A socket the page drops on purpose
 -- | to cancel stale work goes on firing its close and message events
 -- | after its replacement is live; every event carries the serial of the
@@ -320,14 +314,48 @@ data Req
 -- | connection is ignored rather than mistaken for the player going
 -- | away.
 type Link =
-  { socket :: WebSocket
-  , serial :: Int
+  { serial :: Int
   , ready :: Boolean
   , asked :: Array Req
   , queued :: Array { req :: Req, line :: String }
+  }
+
+-- | A connection's socket and its two buffers. `partial` is the
+-- | unfinished tail of the last message, because websocat frames by TCP
+-- | read and not by line, and `block` is the reply being collected.
+-- | Both are Refs, and Net says at length why: Halogen renders the page
+-- | on every state update, and a reply of ten thousand lines collected
+-- | through the state is ten thousand renders of the whole page.
+type Wire =
+  { socket :: WebSocket
+  , serial :: Int
   , partial :: Ref String
   , block :: Ref String
   }
+
+-- | What only the browser can hold, and so what only Main and Net
+-- | touch: the sockets, and the document listeners that run for the
+-- | length of whichever drag is under way. No rule of the core is given
+-- | any of it. A connection's Wire is there exactly when its Link is.
+-- |
+-- |   opened   how many sockets have been opened, which names the next
+type Wires =
+  { cmd :: Maybe Wire
+  , idle :: Maybe Wire
+  , lib :: Maybe Wire
+  , deck :: Maybe WebSocket
+  , helper :: Maybe WebSocket
+  , rooms :: Array { name :: String, serial :: Int, socket :: WebSocket }
+  , pointer :: Array H.SubscriptionId
+  , opened :: Int
+  }
+
+noWires :: Wires
+noWires = { cmd: Nothing, idle: Nothing, lib: Nothing, deck: Nothing, helper: Nothing, rooms: [], pointer: [], opened: 0 }
+
+-- | What the component holds: the page's state, which the core's step
+-- | takes and gives back and every view is drawn from, and the wires.
+type Whole = { core :: State, wires :: Wires }
 
 -- | A queue row being dragged.
 -- |
@@ -362,8 +390,6 @@ type State =
   , cmd :: Maybe Link
   , idle :: Maybe Link
   , lib :: Maybe Link
-  -- How many sockets have been opened, which names the next one.
-  , sockets :: Int
   , status :: Status
   , current :: Maybe Song
   , queue :: Array Song
@@ -405,10 +431,10 @@ type State =
   -- means the field shows the live level; a report from MPD arriving
   -- mid-keystroke must not overwrite what is being typed.
   , volText :: Maybe String
-  -- The socket to nixtune-deck, when the host has one, and the level it
+  -- The connection to nixtune-deck, when the host has one, and the level it
   -- last reported. Null in capabilities.json (the null output) means
   -- there is no deck: levels go to MPD as setvol and cuts go as they are.
-  , deck :: Maybe { socket :: WebSocket, ready :: Boolean }
+  , deck :: Maybe { ready :: Boolean }
   , deckLevel :: Maybe DeckLevel
   -- Where the seek bar is being held. While this is set the one-second
   -- tick leaves elapsed alone, so the thumb does not fight the clock.
@@ -418,11 +444,11 @@ type State =
   -- the page walks the list as each one fails to load and shows nothing
   -- once the list runs out.
   , artTry :: Int
-  -- The YouTube helper's socket, when the host has one; what is in the
+  -- The YouTube helper's connection, when the host has one; what is in the
   -- link field; whether a request is under way; which video of how many
   -- the helper is on, which is one of one for a video link; and the last
   -- thing the helper said, shown under the field.
-  , ytLink :: Maybe { socket :: WebSocket, ready :: Boolean }
+  , ytLink :: Maybe { ready :: Boolean }
   , ytText :: String
   , ytBusy :: Boolean
   , ytCount :: { at :: Int, total :: Int }
@@ -435,10 +461,6 @@ type State =
   -- The queue row under the finger, while one is being dragged. In an
   -- open playlist the same drag moves that playlist's rows.
   , drag :: Maybe Drag
-  -- The document listeners that run for the length of whichever drag
-  -- is under way (a row, a column's button, a divider, a column's
-  -- edge). Main's alone: it starts them and ends them.
-  , pointer :: Array H.SubscriptionId
   -- The host's Queue view: which pane is up, the playlists saved on the
   -- player, the tracks of the open one, the save-as and rename fields,
   -- a replace or delete waiting for its second press (numbered like
@@ -593,7 +615,6 @@ initial =
   , cmd: Nothing
   , idle: Nothing
   , lib: Nothing
-  , sockets: 0
   , status: Mpd.emptyStatus
   , current: Nothing
   , queue: []
@@ -625,7 +646,6 @@ initial =
   , clearArmed: Nothing
   , clearTick: 0
   , drag: Nothing
-  , pointer: []
   , pane: PaneQueue
   , saved: []
   , plSongs: []
@@ -883,7 +903,7 @@ data Action
   | RoomEverywhere
 
 -- | The monad every handler and helper runs in.
-type M o m = H.HalogenM State Action () o m
+type M o m = H.HalogenM Whole Action () o m
 
 -- | What the idle connection waits for. With a deck the page does not
 -- | wait for "mixer": the deck moves the card every 10 ms of every fade,
