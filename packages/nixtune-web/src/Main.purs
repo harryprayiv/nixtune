@@ -14,7 +14,7 @@
 -- | audible (a skip, a pause, a seek, a new queue) go there and not to
 -- | MPD: the deck crossfades into the new sound in equal power, or fades
 -- | to silence for a pause, and it holds Kissaten mode, its crossfade and
--- | its glide for every page (Net.softly, nix/module/volume.nix). It also
+-- | its glide for every page (Flow.soft, nix/module/volume.nix). It also
 -- | says what the room hears, sound by sound (Types.Voice), which is what
 -- | draws the queue's playheads and times the player's change of track.
 -- |
@@ -37,7 +37,6 @@
 -- |
 -- |   Types.purs    the state, the actions, the constants
 -- |   Browse.purs   the tag browser as data, and its arithmetic
--- |   Tags.purs     the tag browser's behaviour
 -- |   Net.purs      the sockets and the requests
 -- |   Core.purs     what the page does, as a function of a message and
 -- |                 the state: Flow (what a rule is written with), Heard
@@ -51,7 +50,7 @@
 -- |   Library.purs  the Library view: search, tag browser, folders
 -- |   Filter.purs   MPD filter expressions and their escaping
 -- |   Youtube.purs  queueing a track from a YouTube link
--- |   Playlists.purs      saved playlists: the commands
+-- |   Playlists.purs      saved playlists: what can be told of them
 -- |   PlaylistView.purs   saved playlists: the Queue view's panes
 -- |   Player.purs   the bar under every host view: what is playing, the
 -- |                 transport, the switches, the level
@@ -67,7 +66,6 @@
 -- |   Marks.purs    each playlist's colour, rule and files
 -- |   Lock.purs     the lock on what is playing
 -- |   Rule.purs     a smart playlist's rule, as data
--- |   Smart.purs    smart playlists: run a rule, save it as a playlist
 -- |   SmartView.purs      the smart playlist builder
 -- |   Rooms.purs          multiroom: the coordinators' sockets and requests
 -- |   RoomsView.purs      multiroom: the Rooms view
@@ -85,7 +83,7 @@ module Main (main) where
 
 import Prelude
 
-import Browse (axisOrder, emptyBrowser, minShare, shiftWidths, shownAxes)
+import Browse (Browser, axisOrder, emptyBrowser, minShare, shiftWidths, shownAxes)
 import Cache as Cache
 import Canon as Canon
 import Caps as Caps
@@ -97,11 +95,12 @@ import Data.Int (toNumber)
 import Data.Maybe (Maybe(..), fromMaybe, isJust, isNothing, maybe)
 import Data.String (trim)
 import Data.String as String
-import Data.Traversable (traverse)
+import Data.Traversable (sequence, traverse)
 import Effect (Effect)
 import Effect.Aff (Milliseconds(..), delay)
 import Effect.Aff.Class (class MonadAff)
 import Effect.Class (liftEffect)
+import Effect.Random (randomInt)
 import Effect.Timer (setInterval)
 import Halogen as H
 import Halogen.Aff as HA
@@ -114,15 +113,12 @@ import Facts as Facts
 import Near as Near
 import Layout as Layout
 import Lock as Lock
-import Marks as Marks
 import Net (askQueue, askStatus, browse, connect, connectDeck, connectYoutube, deckSend, linkOf, liveLink, modifyLink, pushLine, refreshAll, reopen, send, sendList, setLink, takeBlock, takeLines)
 import Nick (nicknameFor, roleFromPath)
 import Page (render)
 import Reorder (dragTarget, edgePull, rowMiddles)
 import Rooms as Rooms
 import RowOps as RowOps
-import Smart as Smart
-import Tags as Tags
 import Types
   ( Action(..)
   , BrowseMode(..)
@@ -135,7 +131,6 @@ import Types
   , View(..)
   , browserRef
   , colSwapPx
-  , faultMs
   , columnsRef
   , headRef
   , keepaliveMs
@@ -148,13 +143,11 @@ import Types
   , idleCommand
   , initial
   , isQuiet
-  , smartPauseMs
   , stickerFind
   , stretchFloor
   , vetoFind
   )
 import Youtube as Youtube
-import Playlists as Playlists
 import Props as Props
 import Web.DOM.Element as Element
 import Web.DOM.HTMLCollection as HTMLCollection
@@ -164,6 +157,7 @@ import Web.HTML (window)
 import Web.HTML.HTMLDocument as HTMLDocument
 import Web.HTML.Window (document, innerHeight)
 import Web.HTML.Window as Window
+import Web.Socket.WebSocket as WS
 import Web.UIEvent.KeyboardEvent as KE
 import Web.UIEvent.MouseEvent as MouseEvent
 
@@ -231,7 +225,7 @@ perform = case _ of
       setLink conn Nothing
       when (conn == Lib) do
         drive Core.LibraryDropped
-        Tags.albumFailed
+        drive Core.FetchFailed
       -- Replies to what was outstanding will never come.
       when (conn == Cmd) (H.modify_ _ { statusAsk = quietAsk, currentAsk = quietAsk, queueAsk = quietAsk, plAsk = quietAsk })
       -- Nothing is said yet. A phone that was asleep, a wifi roam and a
@@ -250,10 +244,8 @@ perform = case _ of
       standing "The player is not answering. Still trying."
   -- The notice pressed away, or its time up. A timer for a notice that
   -- a later one has replaced does nothing.
-  DismissError -> H.modify_ _ { error = Nothing }
-  ErrorExpire tick -> do
-    now <- H.gets _.errorTick
-    when (tick == now) (H.modify_ _ { error = Nothing })
+  DismissError -> drive Core.NoticeDismissed
+  ErrorExpire tick -> drive (Core.NoticeDue tick)
   -- A ping on each connection that has nothing outstanding, so MPD's
   -- connection_timeout never finds one silent (Types.keepaliveMs). The
   -- idle connection is exempt on MPD's side and is left alone.
@@ -297,7 +289,7 @@ perform = case _ of
       send Cmd RStickers stickerFind
       send Cmd RVetoes vetoFind
       st <- H.get
-      when (st.role == Host) Playlists.refresh
+      when (st.role == Host) (drive Core.PlaylistsWanted)
     when (v == Library) do
       -- A catalog that did not answer is asked again from here on.
       st <- H.modify _ { catalogDown = false }
@@ -305,7 +297,7 @@ perform = case _ of
         Folders -> browse st.path
         Tags -> drive Core.TagsShown
       -- The "Add to" select lists the saved playlists.
-      when (st.role == Host) Playlists.refresh
+      when (st.role == Host) (drive Core.PlaylistsWanted)
   -- The rows of a long queue are a different height in a window of a
   -- different width, so the height of a place is taken again (Near).
   Measure -> do
@@ -431,10 +423,10 @@ perform = case _ of
           Array.updateAt j d.axis order >>= Array.updateAt at other
         moved = d.moved || dx > 6.0 || dx < -6.0
       if dx > colSwapPx && at < Array.length order - 1 then do
-        Tags.modifyBrowser _ { order = swapWith (at + 1) }
+        modifyBrowser _ { order = swapWith (at + 1) }
         H.modify_ _ { colDrag = Just d { start = d.start + colSwapPx, dx = dx - colSwapPx, moved = true } }
       else if dx < negate colSwapPx && at > 0 then do
-        Tags.modifyBrowser _ { order = swapWith (at - 1) }
+        modifyBrowser _ { order = swapWith (at - 1) }
         H.modify_ _ { colDrag = Just d { start = d.start - colSwapPx, dx = dx + colSwapPx, moved = true } }
       else H.modify_ _ { colDrag = Just d { dx = dx, moved = moved } }
   DropCol -> do
@@ -480,11 +472,11 @@ perform = case _ of
       BetweenColumns left right -> do
         let
           share = (toNumber (MouseEvent.clientX me) - r.start) / r.extent
-        Tags.modifyBrowser \br -> br { widths = shiftWidths left right share (shownAxes br) r.widths }
+        modifyBrowser \br -> br { widths = shiftWidths left right share (shownAxes br) r.widths }
       UnderColumns -> do
         let
           share = (toNumber (MouseEvent.clientY me) - r.start) / r.extent
-        Tags.modifyBrowser _ { split = clamp minShare (1.0 - minShare) (r.split + share) }
+        modifyBrowser _ { split = clamp minShare (1.0 - minShare) (r.split + share) }
         -- The lists changed height, so what each has to draw changed.
         measureLists
   DropDivider -> do
@@ -599,8 +591,8 @@ perform = case _ of
       -- The browser sends a click after the release; by now it has.
       H.liftAff (delay (Milliseconds 80.0))
       H.modify_ _ { propMoved = false }
-  AddFilter -> Tags.filterCommand false
-  PlayFilter -> Tags.filterCommand true
+  AddFilter -> drive (Core.SendPressed false)
+  PlayFilter -> drive (Core.SendPressed true)
   -- One browser, one vote, per track. The tally is an MPD sticker on the
   -- track's URI, so every page sees the same number without anything on
   -- the player keeping score. Whoever casts the deciding vote is the one
@@ -629,42 +621,38 @@ perform = case _ of
   YtChunk raw -> Youtube.received raw
   YtText t -> H.modify_ _ { ytText = t }
   YtSubmit ev -> Youtube.submit ev
-  SetPane p -> Playlists.setPane p
-  PlNameText t -> H.modify_ _ { plName = t, plArmed = Nothing }
-  SaveQueue ev -> Playlists.saveQueue ev
-  PlayPlaylist n -> Playlists.play n
-  AddPlaylist n -> Playlists.append n
-  AppendQueueTo n -> Playlists.appendQueue n
-  DeletePlaylist n -> Playlists.delete n
-  RenameText t -> H.modify_ _ { plRename = t }
-  RenamePlaylist ev -> Playlists.rename ev
-  PlRemove i -> drive Core.TicksCleared *> Playlists.remove i
-  PlPlayFrom name row -> Playlists.playFrom name row
+  -- The saved playlists (Saved). A form submitted is stopped here,
+  -- because only the event can stop it.
+  SetPane p -> drive (Core.PaneSet p)
+  PlNameText t -> drive (Core.SaveNameTyped t)
+  SaveQueue ev -> liftEffect (preventDefault ev) *> drive Core.QueueSaved
+  PlayPlaylist n -> drive (Core.PlaylistPlayed n)
+  AddPlaylist n -> drive (Core.PlaylistAdded n)
+  AppendQueueTo n -> drive (Core.QueueAppendedTo n)
+  DeletePlaylist n -> drive (Core.PlaylistDeleted n)
+  RenameText t -> drive (Core.RenameTyped t)
+  RenamePlaylist ev -> liftEffect (preventDefault ev) *> drive Core.PlaylistRenamed
+  PlRemove i -> drive (Core.PlaylistRowRemoved i)
+  PlPlayFrom name row -> drive (Core.PlaylistPlayedFrom name row)
   PickRow row ev -> drive (Core.RowTicked row (MouseEvent.shiftKey ev))
   PickAllRows -> drive Core.AllTicked
   ClearRows -> drive Core.TicksCleared
   RemovePicked -> drive Core.TickedRemoved
   MovePicked code -> drive (Core.TickedMoved code)
   ToggleLock -> drive Core.LockToggled
-  -- A change to the rule, and then what it finds once the changes
-  -- pause. The file a rule is like is set from a row and runs at once
-  -- (Smart.set), so it is not waited on.
-  SmartSet field v -> do
-    Smart.set field v
-    unless (field == "like" && v /= "") smartSoon
-  SmartFlip field -> Smart.flip field *> smartSoon
-  SmartKey k -> Smart.key k *> smartSoon
-  SmartShape id -> Smart.shape id *> smartSoon
-  SmartKeysClear -> Smart.clearKeys *> smartSoon
-  SmartPaused tick -> do
-    now <- H.gets _.smartTick
-    when (tick == now) Smart.run
-  SmartRun -> Smart.run
-  SmartName v -> H.modify_ _ { smartName = v, plArmed = Nothing }
-  SmartSave ev -> Smart.save ev
-  SmartQueue play -> Smart.toQueue play
-  SmartOpen name -> Smart.open name
-  SmartRebuild name -> Smart.rebuild name
+  -- The smart playlist builder (Builder).
+  SmartSet field v -> drive (Core.RuleSet field v)
+  SmartFlip field -> drive (Core.RuleFlipped field)
+  SmartKey k -> drive (Core.KeyPressed k)
+  SmartShape id -> drive (Core.ShapeLaid id)
+  SmartKeysClear -> drive Core.KeysCleared
+  SmartPaused tick -> drive (Core.RulePaused tick)
+  SmartRun -> drive Core.RuleRun
+  SmartName v -> drive (Core.RuleNamed v)
+  SmartSave ev -> liftEffect (preventDefault ev) *> drive Core.RuleSaved
+  SmartQueue play -> drive (Core.RuleQueued play)
+  SmartOpen name -> drive (Core.RuleOpened name)
+  SmartRebuild name -> drive (Core.RuleRebuilt name)
   -- Previous or next held down scrubs, and a short press skips (Deeds).
   HoldStart dir -> drive (Core.HoldBegan dir)
   HoldEnd -> drive Core.HoldEnded
@@ -679,37 +667,20 @@ perform = case _ of
   RoomBring origin -> Rooms.bring origin
   RoomSilence name -> Rooms.silence name
   RoomEverywhere -> Rooms.everywhere
--- | Say that one request was refused or failed, at the foot of the
--- | page, for faultMs.
--- |
--- | The notice used to stay until the page was loaded again. Nothing
--- | took it away but a new connection's greeting, so one refused command
--- | left its complaint over a player that had gone on working, and the
--- | only way to be rid of it was to reload. It now goes by itself, and a
--- | press on it takes it away at once (DismissError).
+-- | The tag browser's layout, changed by a drag (the widths, the
+-- | split, the order). Not a rule of the core: a drag reads the page as
+-- | it goes.
+modifyBrowser :: forall o m. (Browser -> Browser) -> M o m Unit
+modifyBrowser f = H.modify_ \st -> st { browser = f st.browser }
+
+-- | Say that one request was refused or failed (Flow.fault).
 fault :: forall o m. MonadAff m => String -> M o m Unit
-fault why = do
-  st <- H.modify \s -> s { error = Just why, errorTick = s.errorTick + 1 }
-  let
-    tick = st.errorTick
-  void $ H.fork do
-    H.liftAff (delay (Milliseconds faultMs))
-    handle (ErrorExpire tick)
+fault = drive <<< Core.Faulted
 
 -- | Say something that is so until it stops being so: the player is not
--- | answering. It is taken away by the greeting of the connection that
--- | comes back (finished), not by a timer.
-standing :: forall o m. String -> M o m Unit
-standing why = H.modify_ \s -> s { error = Just why, errorTick = s.errorTick + 1 }
-
--- | Ask what the smart playlist's rule finds, once it has gone
--- | smartPauseMs without another change.
-smartSoon :: forall o m. MonadAff m => M o m Unit
-smartSoon = do
-  tick <- H.gets _.smartTick
-  void $ H.fork do
-    H.liftAff (delay (Milliseconds smartPauseMs))
-    handle (SmartPaused tick)
+-- | answering.
+standing :: forall o m. MonadAff m => String -> M o m Unit
+standing = drive <<< Core.Standing
 
 -- | Carry out one step of the core: write the state it gives, once, which
 -- | is one drawing of the page, and then run its commands in order. This
@@ -755,18 +726,36 @@ run = case _ of
   Core.AskCatalog path wanted w -> void $ H.fork do
     got <- H.liftAff (Canon.query path wanted)
     drive (Core.CatalogSaid w got)
+  Core.AskCatalogRuns path wanted w -> void $ H.fork do
+    pages <- traverse (H.liftAff <<< Canon.query path) wanted
+    drive (Core.CatalogTracks w (sequence pages))
+  Core.AskReleases path w songs -> void $ H.fork do
+    answer <- H.liftAff (Canon.ask (Just path) (map _.file songs))
+    drive (Core.ReleasesSaid w songs answer)
+  Core.AskRule path body what -> void $ H.fork do
+    got <- H.liftAff (Canon.queryRaw path body)
+    drive (Core.RuleSaid what got)
+  -- One command list, whose one reply answers the request. Written
+  -- straight to the socket, as a list has to be, and only when the
+  -- connection has greeted; the rule that asked has checked that too.
+  Core.SendBatch conn req ok lines -> do
+    st <- H.get
+    for_ (linkOf conn st) \k -> when k.ready do
+      liftEffect do
+        WS.sendString k.socket (if ok then "command_list_ok_begin" else "command_list_begin")
+        for_ lines (WS.sendString k.socket)
+        WS.sendString k.socket "command_list_end"
+      modifyLink conn \l -> l { asked = snoc l.asked req }
+  Core.RollHues names -> do
+    rolls <- liftEffect (traverse (\name -> { name, tries: _ } <$> traverse (\_ -> randomInt 0 359) (Array.range 1 12)) names)
+    drive (Core.HuesRolled rolls)
   Core.Hand chore -> case chore of
     Core.AskFacts -> Facts.refresh
     Core.LookNear -> Near.seen
-    Core.RefreshPlaylists -> Playlists.refresh
-    Core.RefreshMarks -> Marks.refresh
-    Core.Fault text -> fault text
     Core.SaveLock on -> liftEffect (Lock.save on)
     Core.ConnectDeck -> do
       path <- H.gets (\st -> st.caps >>= _.volumePath)
       for_ path connectDeck
-    Core.Reply req block -> reply req block
-    Core.Refusal req -> failed req
 
 -- | Write the library's layout to the browser's store.
 saveLayout :: forall o m. MonadAff m => M o m Unit
@@ -851,7 +840,7 @@ finished conn l
             askQueue
             send Cmd RStickers stickerFind
             send Cmd RVetoes vetoFind
-          when (st.role == Host && (st.view == Queue || st.view == Library)) Playlists.refresh
+          when (st.role == Host && (st.view == Queue || st.view == Library)) (drive Core.PlaylistsWanted)
         Idle -> send Idle RFire (idleCommand (withDeck st0))
         -- The library connection asks for nothing until a view wants
         -- something from it, and a socket opened to cancel stale work
@@ -881,31 +870,7 @@ finished conn l
             when (Mpd.isError l && not (isQuiet req)) (fault l)
             drive (if Mpd.isError l then Core.Refused req else Core.Answered req block)
 
--- | A refusal of a request that belongs to a part of the page the core
--- | does not hold yet (Core.Refusal).
-failed :: forall o m. MonadAff m => Req -> M o m Unit
-failed = case _ of
-  RSaved -> Playlists.settle
-  RPlaylistSongs _ -> Playlists.settle
-  RAlbum _ -> Tags.albumFailed
-  -- A player that keeps no stickers on playlists (MPD before 0.24).
-  RHues -> Marks.huesRefused
-  _ -> pure unit
-
 -- | Whether this host has a deck: a sound output whose level and
 -- | transitions nixtune-deck owns.
 withDeck :: State -> Boolean
 withDeck st = isJust (st.caps >>= _.volumePath)
-
--- | A reply that belongs to a part of the page the core does not hold
--- | yet (Core.Reply): the library's columns, the playlists and their
--- | marks.
-reply :: forall o m. MonadAff m => Req -> Array String -> M o m Unit
-reply req block = case req of
-  RSaved -> Playlists.savedReply block
-  RPlaylistSongs n -> Playlists.songsReply n block
-  RAlbum w -> Tags.albumReply w block
-  RHues -> Marks.huesReply block
-  RRules -> Marks.rulesReply block
-  RFiles names -> Marks.filesReply names block
-  _ -> pure unit

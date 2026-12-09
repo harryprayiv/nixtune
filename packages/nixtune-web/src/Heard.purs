@@ -23,11 +23,13 @@ import Data.Array (drop, elem, filter, foldl, head, null, take, (:))
 import Data.Int (fromString, round, toNumber)
 import Data.Maybe (Maybe(..), fromMaybe, isJust, isNothing)
 import Data.String (joinWith)
-import Flow (Chore(..), Flow, Msg(..), askCurrent, askQueue, askStatus, browse, change, hand, later, send, showMode)
+import Flow (Chore(..), Flow, Msg(..), askCurrent, askQueue, askStatus, browse, change, fault, hand, later, send, showMode)
 import Mpd (PlayState(..))
 import Mpd as Mpd
 import Playlists as Playlists
 import RowOps as RowOps
+import Saved as Saved
+import Sending as Sending
 import Types (BrowseMode(..), Conn(..), Req(..), Role(..), View(..), Voice, VoiceState(..), arrived, morphDefaultMs, quietAsk, stickerFind, vetoFind)
 import Types as T
 
@@ -51,11 +53,11 @@ told block = do
   when (has "playlist" && onQueue) (send Cmd RVetoes vetoFind)
   -- A playlist's colour or rule is a sticker, and another page may have
   -- just set one.
-  when (has "sticker" && shelves) (hand RefreshMarks)
+  when (has "sticker" && shelves) Saved.marksWanted
   -- Every stored playlist command raises this, from this page or any
   -- other, so the saved list and the open playlist are only ever what
   -- MPD has on disk.
-  when (has "stored_playlist" && shelves) (hand RefreshPlaylists)
+  when (has "stored_playlist" && shelves) Saved.refresh
   when (has "database" || has "update") do
     -- Only the folder tree is refreshed here. The tag columns follow the
     -- database stamp that this `stats` carries, so reloading them here
@@ -72,7 +74,12 @@ refused = case _ of
   RStatus -> change _ { statusAsk = quietAsk }
   RCurrent -> change _ { currentAsk = quietAsk }
   RQueue -> change _ { queueAsk = quietAsk }
-  req -> hand (Refusal req)
+  RSaved -> Saved.settle
+  RPlaylistSongs _ -> Saved.settle
+  RAlbum _ -> Sending.fetchFailed
+  -- A player that keeps no stickers on playlists (MPD before 0.24).
+  RHues -> Saved.huesRefused
+  _ -> pure unit
 
 -- | A command connection's reply, read against what was asked.
 answered :: Req -> Array String -> Flow Unit
@@ -172,7 +179,12 @@ answered req block = case req of
   RTracks w -> Browsing.tracks w block
   -- An OK is the answer; the reply's rows do not matter.
   RProbe -> Browsing.regexFound
-  _ -> hand (Reply req block)
+  RSaved -> Saved.savedReply block
+  RPlaylistSongs n -> Saved.songsReply n block
+  RAlbum w -> Sending.albumReply w block
+  RHues -> Saved.huesReply block
+  RRules -> Saved.rulesReply block
+  RFiles names -> Saved.filesReply names block
 
 -- | A line from the deck: its settings, what the room hears, the level,
 -- | or a cut that could not be run.
@@ -202,7 +214,7 @@ deck = case _ of
       _, _ -> pure unit
   -- A cut MPD refused, or one the deck could not run. MPD's own refusal
   -- reads as it would have on the command connection.
-  ws | head ws == Just "err" -> hand (Fault (joinWith " " (drop 1 ws)))
+  ws | head ws == Just "err" -> fault (joinWith " " (drop 1 ws))
   _ -> pure unit
 
 -- | The deck's socket opened. The deck says its settings and the level

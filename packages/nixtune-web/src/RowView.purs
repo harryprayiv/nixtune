@@ -184,7 +184,7 @@ bulk st total queue =
             else
               -- With one row ticked, and a catalog to ask: the smart
               -- playlist builder, opened on tracks that mix with it
-              -- (Smart.set, Rule.alike).
+              -- (Builder.ruleSet, Rule.alike).
               ( case like of
                   Just file -> [ act "Similar" "Find tracks in a key and at a tempo that mix with this one" (SmartSet "like" file) ]
                   Nothing -> []

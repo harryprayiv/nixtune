@@ -44,7 +44,7 @@
 -- |
 -- | NOTHING HERE CUTS. Play, pause, previous, next and a seek are sent as
 -- | Transport, SkipClick and CommitSeek, which Main passes through
--- | Net.softly to the deck, which crossfades them (or fades a pause to
+-- | Flow.soft to the deck, which crossfades them (or fades a pause to
 -- | silence). The switches are sent as Command, bare, because none of
 -- | them changes what is audible at the moment it is pressed.
 -- |

@@ -129,37 +129,6 @@ deckSend line = do
   st <- H.get
   for_ st.deck \k -> when k.ready (liftEffect (WS.sendString k.socket line))
 
--- ---------------------------------------------------------------------
--- Nothing starts or stops at full level
---
--- MPD cuts. A skip, a pause, a seek and a new queue each end the sound
--- mid-waveform and begin the next at full level, and it has no fade for
--- any of them. So a command that changes what is audible is not sent to
--- MPD by the page at all. It goes to the deck as a cut, and the deck
--- fades the level down, runs the commands on its own connection to MPD,
--- waits until MPD is seen playing the new sound, and fades back up. The
--- page runs no timer for any of it. Three skips in a second are one
--- silence, run in the order they were pressed.
---
--- A host with no deck (the null output) has nothing to fade and gets the
--- commands as they are. So does a page whose connection to the deck is
--- down, for the second it takes systemd to restart it: a cut at level is
--- the lesser evil beside a button that does nothing.
-
--- | Send commands that change what is audible.
-softly :: forall o m. MonadAff m => Array String -> M o m Unit
-softly lines = unless (Array.null lines) do
-  st <- H.get
-  case st.deck of
-    -- One message per line. websocat makes each message one line on the
-    -- deck's side and turns a newline inside a message into a space, so
-    -- a cut sent as one message would arrive as one line. The deck
-    -- counts the lines after `cut K`, and a socket delivers in order.
-    Just k | k.ready -> liftEffect do
-      WS.sendString k.socket ("cut " <> show (Array.length lines))
-      Array.foldM (\_ l -> WS.sendString k.socket l) unit lines
-    _ -> sendList Cmd lines
-
 -- | The YouTube helper's socket. The helper says when a fetch starts,
 -- | when the track is in the queue, and why when it is not.
 connectYoutube :: forall o m. MonadAff m => String -> M o m Unit

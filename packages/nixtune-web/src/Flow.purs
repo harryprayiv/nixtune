@@ -14,6 +14,8 @@
 -- | no browser and no player.
 module Flow
   ( Msg(..)
+  , Fetch
+  , RuleFor(..)
   , Command(..)
   , Chore(..)
   , Step
@@ -30,6 +32,7 @@ module Flow
   , touchQueue
   , touchPlaylist
   , showMode
+  , fault
   , askStatus
   , askCurrent
   , askQueue
@@ -43,9 +46,10 @@ import Browse (Axis, TagValue)
 import Canon as Canon
 import Data.Array (length, null, snoc)
 import Data.Foldable (for_)
+import Data.Int (round)
 import Data.Maybe (Maybe(..))
 import Mpd as Mpd
-import Types (Ask, BarTab(..), Conn(..), Req(..))
+import Types (Ask, BarTab(..), Conn(..), Dest, QueuePane, Req(..), faultMs)
 import Types as T
 
 -- | Something that happened: the player or the deck said something, a
@@ -175,6 +179,84 @@ data Msg
   | CatalogSaid { gen :: Int, from :: Int, want :: Int } (Maybe Canon.Page)
   -- The library connection went away: nothing it owed will come.
   | LibraryDropped
+  -- ---- sending the library's tracks somewhere (Sending) ----
+  -- Add or Play above the track list (true is Play).
+  | SendPressed Boolean
+  -- The tracks a press was waiting for, from the catalog, or its
+  -- silence; which releases those tracks are; a fetch that will never
+  -- be answered.
+  | CatalogTracks Fetch (Maybe (Array Canon.Page))
+  | ReleasesSaid { dest :: Dest, play :: Boolean } (Array Mpd.Song) Canon.Answer
+  | FetchFailed
+  -- ---- the saved playlists and what they carry (Saved) ----
+  -- Another pane of the Queue view.
+  | PaneSet QueuePane
+  -- The saved list and the open playlist are wanted again.
+  | PlaylistsWanted
+  -- The save-as field typed in and submitted; the rename field typed
+  -- in and submitted.
+  | SaveNameTyped String
+  | QueueSaved
+  | RenameTyped String
+  | PlaylistRenamed
+  -- A playlist played, added to the queue, the queue added to it,
+  -- deleted; a row of the open one removed; the open one played from
+  -- a row.
+  | PlaylistPlayed String
+  | PlaylistAdded String
+  | QueueAppendedTo String
+  | PlaylistDeleted String
+  | PlaylistRowRemoved Int
+  | PlaylistPlayedFrom String Int
+  -- The wait for a confirming press is over.
+  | ArmDue Int
+  -- A dozen hues at random for each playlist that has no colour.
+  | HuesRolled (Array { name :: String, tries :: Array Int })
+  -- ---- the smart playlist builder (Builder) ----
+  -- A field of the rule set; a switch flipped; a key pressed on the
+  -- wheel; a pattern laid; no key.
+  | RuleSet String String
+  | RuleFlipped String
+  | KeyPressed String
+  | ShapeLaid String
+  | KeysCleared
+  -- The pause after a change is over; run it now.
+  | RulePaused Int
+  | RuleRun
+  -- The builder's save field typed in and submitted; what the rule
+  -- finds sent to the queue (true plays it); a playlist's rule opened;
+  -- a playlist made again from its rule.
+  | RuleNamed String
+  | RuleSaved
+  | RuleQueued Boolean
+  | RuleOpened String
+  | RuleRebuilt String
+  -- What the catalog says a rule finds, or its silence.
+  | RuleSaid RuleFor (Maybe Canon.Page)
+  -- ---- notices ----
+  -- Something was refused or failed; something is so until it stops
+  -- being so; the notice pressed away; its time is up.
+  | Faulted String
+  | Standing String
+  | NoticeDismissed
+  | NoticeDue Int
+
+-- | A press that is waiting for tracks: whether it plays, where they
+-- | go, which list they are of, and whether Kissaten mode orders them.
+type Fetch = { play :: Boolean, dest :: Dest, gen :: Int, albums :: Boolean }
+
+-- | What a rule's answer from the catalog is for.
+data RuleFor
+  -- The start of what it finds, shown in the builder; for the rule as
+  -- it was at this count of changes.
+  = ForPreview Int
+  -- Saved as a playlist: over one of that name or not, the name, and
+  -- the rule as the text kept on the playlist.
+  | ForSave Boolean String String
+  -- Onto the queue, or in place of it and played.
+  | ForQueue Boolean
+  -- A playlist made again from its rule.
+  | ForRebuild String
 
 -- | Something for Main.drive to do, after the state is written.
 data Command
@@ -206,6 +288,18 @@ data Command
   | MeasureLists
   -- Ask the catalog for a window of the track list (CatalogSaid).
   | AskCatalog String Canon.Wanted { gen :: Int, from :: Int, want :: Int }
+  -- Several lines to MPD as one command list with one reply, which
+  -- answers the request; with true, as a list whose parts each end in
+  -- list_OK.
+  | SendBatch Conn Req Boolean (Array String)
+  -- Ask the catalog for several windows, one after another
+  -- (CatalogTracks); which releases some files are (ReleasesSaid);
+  -- what a rule finds (RuleSaid).
+  | AskCatalogRuns String (Array Canon.Wanted) Fetch
+  | AskReleases String { dest :: Dest, play :: Boolean } (Array Mpd.Song)
+  | AskRule String String RuleFor
+  -- A dozen random hues for each of these playlists (HuesRolled).
+  | RollHues (Array String)
   -- Work the Halogen handlers still own.
   | Hand Chore
 
@@ -216,19 +310,10 @@ data Chore
   = AskFacts
   -- Look at which rows of a long queue are on screen (Near.seen).
   | LookNear
-  -- The saved playlists, and what they carry besides their tracks.
-  | RefreshPlaylists
-  | RefreshMarks
-  -- A notice for the listener.
-  | Fault String
   -- Keep the lock between visits (the browser's store).
   | SaveLock Boolean
   -- Open the deck's socket again.
   | ConnectDeck
-  -- A reply or a refusal that belongs to a part of the page not moved
-  -- here yet: the library's columns, the playlists and their marks.
-  | Reply Req (Array String)
-  | Refusal Req
 
 -- | The next state, whether it differs from the last, and what to do.
 -- | `changed` is false when the message altered nothing, so Main.drive
@@ -267,7 +352,13 @@ hand = emit <<< Hand
 -- | next at full level. So these do not go to MPD from the page. They go
 -- | to the deck as a cut, which fades the level down, runs them on its
 -- | own connection to MPD, waits until MPD is seen playing the new
--- | sound, and fades back up. One message a line, after `cut K`: the
+-- | sound, and fades back up. The page runs no timer for any of it.
+-- | Three skips in a second are one silence, run in the order they
+-- | were pressed.
+-- |
+-- | One message a line, after `cut K`. websocat makes each message one
+-- | line on the deck's side and turns a newline inside a message into a
+-- | space, so a cut sent as one message would arrive as one line. The
 -- | deck counts the lines, and a socket delivers in order.
 -- |
 -- | A host with no deck (the null output) has nothing to fade and gets
@@ -328,3 +419,17 @@ askQueue = ask _.queueAsk (\a st -> st { queueAsk = a }) RQueue "playlistinfo"
 
 browse :: String -> Flow Unit
 browse p = send Lib (RBrowse p) ("lsinfo " <> Mpd.quote p)
+
+-- | Say that one request was refused or failed, at the foot of the
+-- | page, for faultMs.
+-- |
+-- | The notice used to stay until the page was loaded again. Nothing
+-- | took it away but a new connection's greeting, so one refused command
+-- | left its complaint over a player that had gone on working, and the
+-- | only way to be rid of it was to reload. It now goes by itself, and a
+-- | press on it takes it away at once.
+fault :: String -> Flow Unit
+fault why = do
+  change \s -> s { error = Just why, errorTick = s.errorTick + 1 }
+  tick <- gets _.state.errorTick
+  later (round faultMs) (NoticeDue tick)

@@ -19,7 +19,7 @@
 -- | The Library's track list is the catalog's too (`query`): one row
 -- | for each sound, in whatever order a heading asks for, with more
 -- | about each file than MPD's listing carries (`Fact`). With no
--- | catalog, or a silent one, the list is MPD's own (Tags.loadTracks).
+-- | catalog, or a silent one, the list is MPD's own (Browsing.loadTracks).
 module Canon
   ( Answer(..)
   , Ids

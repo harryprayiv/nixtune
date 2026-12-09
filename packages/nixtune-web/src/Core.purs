@@ -19,11 +19,14 @@
 -- |   Deeds   what the listener does: the transport, the level, the seek
 -- |           bar, a held skip button, rows of the queue and a playlist
 -- |   Browsing  the library: its columns, its track list, its search
+-- |   Sending   the library's tracks sent to the queue or a playlist
+-- |   Saved     the saved playlists, their colours, rules and files
+-- |   Builder   the smart playlist builder
 -- |
--- | Not here yet: sending the library's tracks to the queue or a
--- | playlist, the playlists' own buttons and their marks, the smart
--- | builder, the YouTube box, the rooms, and connections coming up and
--- | going down. Those are still in
+-- | Not here yet: the YouTube box, the rooms, connections coming up and
+-- | going down, what the catalog knows of the queue (Facts), which
+-- | rows of a long queue are drawn (Near), and the drags that measure
+-- | the page. Those are still in
 -- | the handlers and are reached through `Hand`, a command that names a
 -- | piece of work the handlers still own (Flow.Chore).
 module Core
@@ -35,10 +38,14 @@ module Core
 import Prelude
 
 import Browsing as Browsing
-import Control.Monad.State (execState)
+import Builder as Builder
+import Control.Monad.State (execState, gets)
+import Data.Maybe (Maybe(..))
 import Deeds as Deeds
-import Flow (Chore(..), Command(..), Flow, Msg(..), Step)
+import Flow (Chore(..), Command(..), Fetch, Flow, Msg(..), RuleFor(..), Step, change, fault)
 import Heard (morphMs, voicesOf)
+import Saved as Saved
+import Sending as Sending
 import Heard (answered, deck, deckDown, deckRetry, deckUp, refused, second, told) as H
 import Types as T
 
@@ -123,3 +130,43 @@ rule = case _ of
   StoreSaid axis hit -> Browsing.storeSaid axis hit
   CatalogSaid w got -> Browsing.catalogSaid w got
   LibraryDropped -> Browsing.libraryDropped
+  SendPressed play -> Sending.sendPressed play
+  CatalogTracks w got -> Sending.catalogTracks w got
+  ReleasesSaid w songs answer -> Sending.releasesSaid w songs answer
+  FetchFailed -> Sending.fetchFailed
+  PaneSet p -> Saved.paneSet p
+  PlaylistsWanted -> Saved.refresh
+  SaveNameTyped t -> Saved.saveNameTyped t
+  QueueSaved -> Saved.queueSaved
+  RenameTyped t -> Saved.renameTyped t
+  PlaylistRenamed -> Saved.renamed
+  PlaylistPlayed n -> Saved.played n
+  PlaylistAdded n -> Saved.added n
+  QueueAppendedTo n -> Saved.queueAppendedTo n
+  PlaylistDeleted n -> Saved.deleted n
+  PlaylistRowRemoved i -> Saved.rowRemoved i
+  PlaylistPlayedFrom n row -> Saved.playedFrom n row
+  ArmDue press -> Saved.armDue press
+  HuesRolled rolls -> Saved.huesRolled rolls
+  RuleSet field v -> Builder.ruleSet field v
+  RuleFlipped field -> Builder.ruleFlipped field
+  KeyPressed k -> Builder.keyPressed k
+  ShapeLaid id -> Builder.shapeLaid id
+  KeysCleared -> Builder.keysCleared
+  RulePaused tick -> Builder.rulePaused tick
+  RuleRun -> Builder.ruleRun
+  RuleNamed v -> Builder.ruleNamed v
+  RuleSaved -> Builder.ruleSaved
+  RuleQueued play -> Builder.ruleQueued play
+  RuleOpened n -> Builder.ruleOpened n
+  RuleRebuilt n -> Builder.ruleRebuilt n
+  RuleSaid what got -> Builder.ruleSaid what got
+  Faulted why -> fault why
+  -- So until it stops being so: taken away by the greeting of the
+  -- connection that comes back (Main.finished), not by a timer.
+  Standing why -> change \s -> s { error = Just why, errorTick = s.errorTick + 1 }
+  NoticeDismissed -> change _ { error = Nothing }
+  -- A timer for a notice that a later one has replaced does nothing.
+  NoticeDue tick -> do
+    now <- gets _.state.errorTick
+    when (tick == now) (change _ { error = Nothing })

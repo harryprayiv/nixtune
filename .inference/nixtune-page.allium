@@ -3881,7 +3881,7 @@ deferred Nixtune.system             -- see: nixtune.allium
 --     Heard  P80's rules: what the player and the deck say
 --     Deeds  what the listener does
 --     Core   step: the rule for each message
---   (and Browsing, P82)
+--   (and Browsing, P82; Sending, Saved and Builder, P83)
 --   Main reads what a rule needs out of the browser's event (a
 --   pointer's height, whether shift was down, which arrow) and passes
 --   plain values on. A rule never holds an event.
@@ -4018,6 +4018,83 @@ deferred Nixtune.system             -- see: nixtune.allium
 --   NOT tried: a slow or failing catalog in a browser (CoreSpec tries
 --   the rule), a rescan in progress, anything on the Pi, blade or a
 --   phone.
+--
+-- P83  Sending tracks, the saved playlists, the smart builder and
+--      notices go through the same function (2026-12-09)
+--     Sending  Add and Play above the track list (was Tags.purs)
+--     Saved    the saved playlists; their colours, rules and files
+--              (was Playlists.purs and Marks.purs)
+--     Builder  the smart playlist builder (was Smart.purs)
+--   and Flow.fault, with Faulted, Standing, NoticeDismissed and
+--   NoticeDue, is the notice at the foot of the page.
+--
+--   rule APressThatWaitsIsTwoRules
+--     a press that needs tracks it does not hold asked the catalog or
+--     MPD in the middle of its handler and went on when the answer
+--     came. It is now a rule that asks and ends (AskCatalogRuns,
+--     AskReleases, AskRule, or an RAlbum request) and a rule for the
+--     answer (CatalogTracks, ReleasesSaid, RuleSaid, the RAlbum
+--     reply). `albumBusy` and `smartBusy` hold the buttons between,
+--     as they did.
+--   rule ARuleCannotRollADie
+--     the dozen random hues a new playlist's colour is chosen from are
+--     asked for (RollHues) and come back as a message (HuesRolled).
+--   rule AnAnswerSaysWhatItWasFor
+--     the catalog's answer to a rule carries what it was asked for
+--     (Flow.RuleFor): the preview at a count of changes, a save with
+--     the rule as it stood at the press, the queue, or a playlist made
+--     again. A preview for a count that is no longer the count is
+--     dropped.
+--   Moved, with behaviour unchanged: Add and Play for a whole filter,
+--   for picked rows, for a playlist, in Kissaten mode, and from the
+--   catalog's list, with their limits and their notes; the saved list
+--   and the open playlist read one pair at a time; save, replace,
+--   play, add, append, delete, rename, a row removed; the two-press
+--   arm and its lapse; colours, rules and files; every button of the
+--   builder; the notice and its nine seconds.
+--   Chores Reply, Refusal, RefreshPlaylists, RefreshMarks and Fault
+--   are gone. What is left of Chore is AskFacts, LookNear, SaveLock
+--   and ConnectDeck.
+--   Removed, because the core holds what they did: Tags.purs and
+--   Smart.purs (the modules); from Playlists.purs everything but
+--   editing, moved, badName, exists, armedFor and the new savedOf;
+--   from Marks.purs everything but stickers, hueOf, tone, marksOf,
+--   ruleOf and the new hueIn and filesOf; Net.softly; Main.reply,
+--   Main.failed, Main.smartSoon. Comments in Library, Browse, Canon,
+--   Types, Reorder, RowView and Player that named the old functions
+--   name the new ones.
+--   STILL in the handlers: the YouTube box, the rooms, connections
+--   coming up and going down, what the catalog knows of the queue
+--   (Facts), which rows of a long queue are drawn (Near), the drags
+--   that measure the page (a queue row, a column's button, a divider,
+--   a table column), the layout kept in the browser. Main writes the
+--   state in 29 places, from 91 at b47c68f.
+--
+-- Verified, 2026-12-09 (P83)
+--   test/CoreSpec.purs, 109 cases (28 of P83), all pass under node 22.
+--   Three faults put in on purpose (a stale playlist read shown;
+--   tracks for a replaced list added anyway; an answer to a changed
+--   rule shown) failed one case each. Page compiles with no warnings.
+--   NOT built with Nix here.
+--   In headless Chromium against the real MPD 0.23 with no catalog:
+--   the queue saved under a new name was a playlist on the player
+--   with the queue's five tracks and was listed; the same name again
+--   armed Replace and wrote nothing; a row removed from the open
+--   playlist went from the page and from the player; the playlist's
+--   tracks went onto the end of the queue; delete took two presses;
+--   Add above the track list added the seven tracks the artist
+--   narrowed to; with one track picked it added that one. MPD 0.23
+--   refuses stickers on playlists, so colours there are worked out
+--   from names (Saved.huesRefused) and no colour was rolled.
+--   Against the pretend MPD and the catalog: the smart builder
+--   counted as rules changed (a switch, a key, Blend and Lift around
+--   8A, a tempo range), a notice expired after nine seconds and was
+--   dismissed by a press, and the filter checks of P82 gave the same
+--   results. The queue's checks of P81 pass again.
+--   NOT tried in a browser: Kissaten mode's album order, a send from
+--   the catalog's list, a rule saved or made again, a rename, colours
+--   on an MPD that keeps them (0.24). CoreSpec tries the rule of each.
+--   Nothing on the Pi, blade or a phone.
 --
 -- Deku, looked at 2026-12-08 (github.com/mikesol/purescript-deku at
 -- 753e9eb, and the registry)

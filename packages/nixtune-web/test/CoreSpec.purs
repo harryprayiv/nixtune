@@ -7,7 +7,7 @@ module CoreSpec (main) where
 
 import Prelude
 
-import Core (Chore(..), Command(..), Msg(..), Step, step)
+import Core (Chore(..), Command(..), Msg(..), RuleFor(..), Step, step)
 import Data.Array (catMaybes, filter, foldl, head, index, length, null, range, snoc, take, uncons)
 import Data.Maybe (Maybe(..), fromMaybe, isJust, isNothing)
 import Data.String (Pattern(..), contains, joinWith, split)
@@ -17,6 +17,7 @@ import Mpd (PlayState(..))
 import Mpd as Mpd
 import Browse (Axis(..), TagValue, columnOf)
 import Canon as Canon
+import Data.Tuple (Tuple(..))
 import Types (BarTab(..), BrowseMode(..), Conn(..), Dest(..), QueuePane(..), Req(..), Role(..), State, View(..), VoiceState(..), initial)
 import Unsafe.Coerce (unsafeCoerce)
 
@@ -44,13 +45,8 @@ handed r = catMaybes (map name r.commands)
   name = case _ of
     Hand AskFacts -> Just "facts"
     Hand LookNear -> Just "near"
-    Hand RefreshPlaylists -> Just "playlists"
-    Hand RefreshMarks -> Just "marks"
-    Hand (Fault t) -> Just ("fault " <> t)
     Hand (SaveLock on) -> Just (if on then "lock on" else "lock off")
     Hand ConnectDeck -> Just "connect deck"
-    Hand (Reply _ _) -> Just "reply"
-    Hand (Refusal _) -> Just "refusal"
     _ -> Nothing
 
 -- | The delays a step starts, each with the morph it ends, if it ends one.
@@ -129,10 +125,21 @@ type Played =
   , catalog :: Array { gen :: Int, from :: Int, want :: Int }
   , placed :: Array String
   , stored :: Array String
+  -- Lines on the command connection, one at a time and as lists; lines
+  -- to the deck; command lists with one reply; what was asked of the
+  -- catalog besides the list; playlists a hue was rolled for.
+  , cmd :: Array String
+  , lists :: Array (Array String)
+  , deck :: Array String
+  , batches :: Array (Array String)
+  , runs :: Int
+  , releases :: Int
+  , rules :: Array RuleFor
+  , rolled :: Array String
   }
 
 play :: (String -> Maybe (Array TagValue)) -> Array Msg -> State -> Played
-play store msgs st0 = go (map Now msgs) { state: st0, lib: [], reopened: 0, catalog: [], placed: [], stored: [] }
+play store msgs st0 = go (map Now msgs) { state: st0, lib: [], reopened: 0, catalog: [], placed: [], stored: [], cmd: [], lists: [], deck: [], batches: [], runs: 0, releases: 0, rules: [], rolled: [] }
   where
   go cmds acc = case uncons cmds of
     Nothing -> acc
@@ -149,6 +156,14 @@ play store msgs st0 = go (map Now msgs) { state: st0, lib: [], reopened: 0, cata
       PlaceColumn axis top -> go tail acc { placed = snoc acc.placed (nameOf axis <> " " <> show top) }
       PlaceTracks top -> go tail acc { placed = snoc acc.placed ("list " <> show top) }
       WriteStore tag _ _ -> go tail acc { stored = snoc acc.stored tag }
+      Send Cmd _ l -> go tail acc { cmd = snoc acc.cmd l }
+      SendList Cmd ls -> go tail acc { lists = snoc acc.lists ls }
+      ToDeck l -> go tail acc { deck = snoc acc.deck l }
+      SendBatch _ _ _ ls -> go tail acc { batches = snoc acc.batches ls }
+      AskCatalogRuns _ _ _ -> go tail acc { runs = acc.runs + 1 }
+      AskReleases _ _ _ -> go tail acc { releases = acc.releases + 1 }
+      AskRule _ _ what -> go tail acc { rules = snoc acc.rules what }
+      RollHues names -> go tail acc { rolled = acc.rolled <> names }
       _ -> go tail acc
   nameOf = case _ of
     AxGenre -> "genre"
@@ -199,6 +214,38 @@ has needle = not <<< null <<< filter (contains (Pattern needle))
 
 words :: String -> Array String
 words = split (Pattern " ")
+
+-- | A message carried out with nothing in the browser's store.
+did :: Array Msg -> State -> Played
+did = play noStore
+
+-- | One artist chosen, MPD's list counted at two tracks and both held.
+twoHeld :: State
+twoHeld = c.state
+  where
+  a = play warm [ ValueChosen AxArtist "Miles Davis" false false ] loaded
+  gen = a.state.browser.tracks.gen
+  b = play warm [ Answered (RTrackCount gen) [ "songs: 2" ] ] a.state
+  c = play warm [ Answered (RTracks { gen, from: 0, want: 2 }) (song 1 "so-what.flac" <> song 2 "blue-in-green.flac") ] b.state
+
+-- | The same list as the catalog's, of 300 tracks, none of them held.
+fromCatalog :: State
+fromCatalog = b.state
+  where
+  a = play warm [ ValueChosen AxArtist "Miles Davis" false false ] (withCatalog loaded)
+  b = play warm [ CatalogSaid { gen: a.state.browser.tracks.gen, from: 0, want: 200 } (Just (page 300)) ] a.state
+
+pageOf :: Array String -> Canon.Page
+pageOf names = { total: length names, songs: Mpd.parseSongs (join (map (\n -> [ "file: " <> n ]) names)), facts: [] }
+
+-- | Two saved playlists, and a host that keeps stickers on them.
+shelved :: State
+shelved = (did [ Answered RSaved [ "playlist: Late", "Last-Modified: x", "playlist: Early", "Last-Modified: y" ], Answered RHues [ "playlist: Late", "sticker: nixtune.color=200" ] ] onQueue { plAsk = { out: true, again: false } }).state
+
+isPreview :: RuleFor -> Boolean
+isPreview = case _ of
+  ForPreview _ -> true
+  _ -> false
 
 -- | A host that names a catalog. Only catalogPath matters to the core.
 withCatalog :: State -> State
@@ -379,7 +426,7 @@ cases =
   , let
       r = step (Deck [ "err", "ACK", "no", "such", "song" ]) host
     in
-      check "a cut the deck could not run is a notice" (handed r == [ "fault ACK no such song" ] && not r.changed)
+      check "a cut the deck could not run is a notice that goes by itself" (r.state.error == Just "ACK no such song" && waits r == [ 9000 ] && isNothing (step (NoticeDue r.state.errorTick) r.state).state.error)
   , let
       r = step (Deck [ "something", "new" ]) host
     in
@@ -401,7 +448,7 @@ cases =
       r = step (Told [ "changed: stored_playlist", "changed: sticker" ]) onQueue
       guest = step (Told [ "changed: stored_playlist", "changed: sticker" ]) (onQueue { role = Guest })
     in
-      check "saved playlists and their marks are a host's, not a guest's" (handed r == [ "marks", "playlists" ] && null (handed guest))
+      check "saved playlists and their marks are a host's, not a guest's" (has "sticker find playlist" (sent r) && has "listplaylists" (sent r) && not (has "sticker find playlist" (sent guest)) && not (has "listplaylists" (sent guest)))
   -- ---- what the listener does (Deeds) ----
   , let
       r = step (Transported "pause") (withDeck playing)
@@ -682,6 +729,169 @@ cases =
       r = play warm [ LibraryDropped ] (play noStore [ ColumnsWanted ] lib0).state
     in
       check "when the library connection goes, nothing is waited for" (not r.state.browser.artist.pending && not r.state.browser.album.pending && null r.state.browser.tracks.out)
+  -- ---- sending the library's tracks (Sending) ----
+  , let
+      add = did [ SendPressed false ] twoHeld
+      playIt = did [ SendPressed true ] (withDeck twoHeld)
+    in
+      check "with nothing picked, Add is one findadd of the filter and Play is one cut of three lines" (length add.cmd == 1 && has "findadd" add.cmd && has "Miles Davis" add.cmd && take 2 playIt.deck == [ "cut 3", "clear" ] && isJust add.state.libNote)
+  , let
+      r = did [ SendPressed false ] loaded
+    in
+      check "with nothing picked and nothing narrowing, the buttons do nothing: that is the whole library" (null r.cmd && null r.lists && null r.lib)
+  , let
+      r = did [ TrackChosen 1 false false, SendPressed false ] twoHeld
+    in
+      check "a picked row the page holds goes by its file" (r.lists == [ [ "add \"blue-in-green.flac\"" ] ] && null r.cmd)
+  , let
+      r = did [ SendPressed false ] (twoHeld { dest = ToPlaylist "Late" })
+    in
+      check "a whole filter to a playlist is one searchaddpl" (length r.cmd == 1 && has "searchaddpl \"Late\"" r.cmd)
+  , let
+      asked = did [ SendPressed false ] (twoHeld { albumMode = true })
+      again = did [ SendPressed false ] asked.state
+      gen = asked.state.browser.tracks.gen
+      back = did [ Answered (RAlbum { play: false, dest: ToQueue, gen, albums: true }) (song 1 "so-what.flac" <> song 2 "blue-in-green.flac") ] asked.state
+    in
+      check "in Kissaten mode the tracks are fetched first and the buttons held; they are then sent in album order and it says so" (has "find" asked.lib && asked.state.albumBusy && null asked.cmd && null again.lib && not back.state.albumBusy && length (join back.lists) + length back.cmd == 2 && map (contains (Pattern "in playing order")) back.state.libNote == Just true)
+  , let
+      asked = did [ SendPressed false ] (twoHeld { albumMode = true })
+      late = did [ Answered (RAlbum { play: false, dest: ToQueue, gen: asked.state.browser.tracks.gen - 1, albums: true }) (song 1 "so-what.flac") ] asked.state
+      failed = did [ FetchFailed ] asked.state
+    in
+      check "tracks that come back for a list since replaced are not added, and a fetch that fails lets go of the buttons" (null late.cmd && null late.lists && not late.state.albumBusy && not failed.state.albumBusy && isJust failed.state.libNote)
+  , let
+      asked = did [ SendPressed false ] fromCatalog
+      w = { play: false, dest: ToQueue, gen: asked.state.browser.tracks.gen, albums: false }
+      back = did [ CatalogTracks w (Just [ pageOf [ "a.flac", "b.flac" ] ]) ] asked.state
+      silent = did [ CatalogTracks w Nothing ] asked.state
+    in
+      check "the catalog's list is sent by file, in its order, once the catalog has given the tracks; its silence adds nothing" (asked.runs == 1 && null asked.cmd && asked.state.albumBusy && back.lists == [ [ "add \"a.flac\"", "add \"b.flac\"" ] ] && null silent.lists && not silent.state.albumBusy)
+  , let
+      big = fromCatalog { browser = fromCatalog.browser { tracks = fromCatalog.browser.tracks { total = 5000 } }, albumMode = true }
+      r = did [ SendPressed false ] big
+      plain = did [ SendPressed false ] (big { albumMode = false })
+    in
+      check "more than the limit is refused in Kissaten mode with the reason, and otherwise goes to MPD as the filter" (r.runs == 0 && null r.cmd && map (contains (Pattern "at most 4000")) r.state.libNote == Just true && has "findadd" plain.cmd)
+  , let
+      asked = did [ TrackChosen 0 false false, SendPressed true ] (withCatalog twoHeld { albumMode = true })
+      back = did [ ReleasesSaid { dest: ToQueue, play: true } (Mpd.parseSongs (song 1 "so-what.flac")) Canon.Silent ] asked.state
+    in
+      check "on a host with a catalog, Kissaten mode asks which releases the tracks are, and goes by tags if it is not told" (asked.releases == 1 && asked.state.albumBusy && not back.state.albumBusy && map (contains (Pattern "did not answer")) back.state.libNote == Just true && length back.lists == 1)
+  -- ---- the saved playlists (Saved) ----
+  , let
+      st = shelved { status = shelved.status { queueLength = 3 }, plName = " New " }
+      r = did [ QueueSaved ] st
+      empty = did [ QueueSaved ] (st { status = st.status { queueLength = 0 } })
+      slash = did [ QueueSaved ] (st { plName = "a/b" })
+    in
+      check "a new name saves the queue at once; an empty queue or a name with a slash saves nothing and says why" (r.cmd == [ "save \"New\"" ] && r.state.plName == "" && null empty.cmd && isJust empty.state.plNote && null slash.cmd && isJust slash.state.plNote)
+  , let
+      st = shelved { status = shelved.status { queueLength = 3 }, plName = "Late" }
+      first = did [ QueueSaved ] st
+      second' = did [ QueueSaved ] first.state
+      lapsed = did [ ArmDue first.state.plTick, QueueSaved ] first.state
+      typed = did [ SaveNameTyped "Late", QueueSaved ] first.state
+    in
+      check "a name already saved takes a second press to replace, and the first lapses or is undone by typing" (null first.cmd && isJust first.state.plArmed && second'.cmd == [ "save \"Late\" replace" ] && null lapsed.cmd && null typed.cmd)
+  , let
+      first = did [ PlaylistDeleted "Late" ] (shelved { pane = PaneEdit "Late" })
+      second' = did [ PlaylistDeleted "Late" ] first.state
+    in
+      check "a playlist is deleted on the second press, with its colour and rule, and its pane closes" (null first.cmd && take 1 second'.cmd == [ "rm \"Late\"" ] && length (filter (contains (Pattern "sticker delete playlist \"Late\"")) second'.cmd) == 2 && second'.state.pane == PaneSaved && null second'.state.hues)
+  , let
+      r = did [ RenameTyped "Later", PlaylistRenamed ] (shelved { pane = PaneEdit "Late" })
+      taken = did [ RenameTyped "Early", PlaylistRenamed ] (shelved { pane = PaneEdit "Late" })
+    in
+      check "a renamed playlist takes its colour with it, and a name already saved is refused" (take 1 r.cmd == [ "rename \"Late\" \"Later\"" ] && has "sticker set playlist \"Later\" nixtune.color \"200\"" r.cmd && r.state.pane == PaneEdit "Later" && null taken.cmd && isJust taken.state.plNote)
+  , let
+      st = onQueue { pane = PaneEdit "Late" }
+      one = did [ PlaylistsWanted ] st
+      two = did [ PlaylistsWanted ] one.state
+      done = did [ Answered RSaved [ "playlist: Late" ], Answered (RPlaylistSongs "Late") (song 1 "a.flac") ] two.state
+    in
+      check "the saved list and the open playlist are read one pair at a time, and a change during a read is read again after it" (one.cmd == [ "listplaylists", "listplaylistinfo \"Late\"" ] && null two.cmd && two.state.plAsk.again && null done.state.plSongs && has "listplaylistinfo \"Late\"" done.cmd && done.state.plAsk.out)
+  , let
+      st = (did [ Answered (RPlaylistSongs "Late") (song 1 "a.flac" <> song 2 "b.flac" <> song 3 "c.flac") ] (onQueue { pane = PaneEdit "Late", plAsk = { out: true, again: false }, rowPicks = [ 2 ] })).state
+      r = did [ PlaylistRowRemoved 1 ] (st { plAsk = { out: true, again: false }, rowPicks = [ 2 ] })
+    in
+      check "a row removed from an open playlist leaves at once by its position, and a read that was out is not shown" (map _.file r.state.plSongs == [ "a.flac", "c.flac" ] && r.cmd == [ "playlistdelete \"Late\" 1" ] && null r.state.rowPicks && r.state.plAsk.again)
+  , let
+      r = did [ PaneSet (PaneEdit "Early") ] (shelved { pane = PaneEdit "Late", plSongs = Mpd.parseSongs (song 1 "a.flac"), rowPicks = [ 0 ], plAsk = { out: false, again: false } })
+    in
+      check "opening a playlist starts its rows empty and its rename field at its name" (null r.state.plSongs && r.state.plRename == "Early" && null r.state.rowPicks && has "listplaylistinfo \"Early\"" r.cmd)
+  , let
+      host' = did [ Answered RHues [ "playlist: Late", "sticker: nixtune.color=200" ] ] (shelved { hues = [] })
+      guest = did [ Answered RHues [] ] (shelved { role = Guest })
+      rolled = did [ HuesRolled [ { name: "Early", tries: [ 190, 210, 20 ] } ] ] host'.state
+    in
+      check "the host gives a colour to a playlist that has none, the one of its tries furthest from those taken; a guest gives none" (host'.rolled == [ "Early" ] && null guest.rolled && rolled.cmd == [ "sticker set playlist \"Early\" nixtune.color 20" ])
+  , let
+      ready = shelved { cmd = Just { socket: unsafeCoerce unit, serial: 1, ready: true, asked: [], queued: [], partial: unsafeCoerce unit, block: unsafeCoerce unit } }
+      r = did [ Told [ "changed: sticker" ] ] ready
+      down = did [ Told [ "changed: sticker" ] ] (shelved { members = [ Tuple "a.flac" [ "Late" ] ] })
+    in
+      check "which files are in which playlist is asked as one command list, and with no connection nothing is claimed" (r.batches == [ [ "listplaylist \"Early\"", "listplaylist \"Late\"" ] ] && null down.batches && null down.state.members)
+  , let
+      r = did [ Answered (RFiles [ "Early", "Late" ]) [ "file: b.flac", "list_OK", "file: a.flac", "file: b.flac", "list_OK" ] ] shelved
+    in
+      check "the files of the playlists are kept in order of file, each with the playlists it is in" (r.state.members == [ Tuple "a.flac" [ "Late" ], Tuple "b.flac" [ "Early", "Late" ] ])
+  , let
+      r = did [ PlaylistPlayed "Late" ] (withDeck shelved { pane = PaneSaved })
+    in
+      check "playing a playlist is one cut and goes back to the queue" (r.deck == [ "cut 3", "clear", "load \"Late\"", "play" ] && r.state.pane == PaneQueue)
+  -- ---- the smart playlist builder (Builder) ----
+  , let
+      typed = step (RuleSet "who" "miles") (withCatalog shelved)
+      early = did [ RulePaused 0 ] typed.state
+      due = did [ RulePaused typed.state.smartTick ] typed.state
+      none = did [ RulePaused typed.state.smartTick ] (typed.state { caps = Nothing })
+    in
+      check "a change to the rule is run when the changes pause, by the pause after the last; a player with no catalog says so" (waits typed == [ 320 ] && typed.state.smart.who == "miles" && null early.rules && map isPreview due.rules == [ true ] && due.state.smartBusy && null none.rules && isJust none.state.smartNote)
+  , let
+      a = did [ RuleSet "who" "miles", RuleRun ] (withCatalog shelved)
+      tick = a.state.smartTick
+      b = did [ RuleSet "who" "miles d", RuleRun ] a.state
+      old = did [ RuleSaid (ForPreview tick) (Just (pageOf [ "old.flac" ])) ] b.state
+      new = did [ RuleSaid (ForPreview b.state.smartTick) (Just (pageOf [ "new.flac" ])) ] old.state
+    in
+      check "an answer to a rule since changed is dropped, and the builder is busy until the last answer is in" (isNothing old.state.smartHits && old.state.smartBusy && map _.total new.state.smartHits == Just 1 && not new.state.smartBusy)
+  , let
+      r = did [ KeyPressed "8A", ShapeLaid "relative" ] (withCatalog shelved)
+      off = did [ KeysCleared ] r.state
+    in
+      check "a key pressed on the wheel is the key a pattern is laid around" (r.state.smartAnchor == Just "8A" && r.state.smart.keys == "8A; 8B" && off.state.smart.keys == "" && isNothing off.state.smartAnchor)
+  , let
+      asked = did [ RuleNamed "Blue", RuleSaved ] (withCatalog shelved)
+      saved = did [ RuleSaid (ForSave false "Blue" "the rule") (Just (pageOf [ "a.flac", "b.flac" ])) ] asked.state
+      empty = did [ RuleSaid (ForSave false "Blue" "the rule") (Just (pageOf [])) ] asked.state
+    in
+      check "a rule saved under a new name is written as one command list, and the rule is kept on the playlist" (length asked.rules == 1 && saved.lists == [ [ "playlistadd \"Blue\" \"a.flac\"", "playlistadd \"Blue\" \"b.flac\"" ] ] && has "nixtune.rule" saved.cmd && null empty.lists && isJust empty.state.smartNote)
+  , let
+      first = did [ RuleNamed "Late", RuleSaved ] (withCatalog shelved)
+      second' = did [ RuleSaved ] first.state
+      over = did [ RuleSaid (ForSave true "Late" "r") (Just (pageOf [ "a.flac" ])) ] second'.state
+    in
+      check "a rule saved over a playlist takes a second press, and then clears it first" (null first.rules && length second'.rules == 1 && map (take 1) over.lists == [ [ "playlistclear \"Late\"" ] ])
+  , let
+      r = did [ RuleSaid (ForQueue true) (Just (pageOf [ "a.flac" ])) ] (withDeck (withCatalog shelved) { smartAsks = 1, smartBusy = true })
+      silent = did [ RuleSaid (ForQueue true) Nothing ] (withCatalog shelved { smartAsks = 1, smartBusy = true })
+    in
+      check "what a rule finds is played as one cut, and a silent catalog plays nothing and says so" (r.deck == [ "cut 3", "clear", "add \"a.flac\"", "play" ] && null silent.deck && null silent.lists && silent.state.smartNote == Just "The catalog did not answer.")
+  , let
+      r = did [ RuleSet "like" "a.flac" ] (withCatalog shelved)
+    in
+      check "a rule for what mixes with a file opens the builder and runs at once" (r.state.pane == PaneSmart && r.state.smart.like == "a.flac" && map isPreview r.rules == [ true ] && null (waits (step (RuleSet "like" "a.flac") (withCatalog shelved))))
+  -- ---- notices ----
+  , let
+      a = step (Faulted "one") host
+      b = step (Faulted "two") a.state
+      old = step (NoticeDue a.state.errorTick) b.state
+      due = step (NoticeDue b.state.errorTick) b.state
+      stood = step (Standing "not answering") host
+      away = step NoticeDismissed stood.state
+    in
+      check "a notice goes after nine seconds unless a later one replaced it; a standing one has no timer; a press takes either away" (waits a == [ 9000 ] && old.state.error == Just "two" && isNothing due.state.error && null (waits stood) && stood.state.error == Just "not answering" && isNothing away.state.error)
   ]
 
 main :: Effect Unit

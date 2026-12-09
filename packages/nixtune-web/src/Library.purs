@@ -340,7 +340,7 @@ tagColumn st axis =
         -- The column's own clear, at the top of its scrollbar. With a
         -- selection it puts the column back to All. With none and a
         -- list still on its way it drops that request and asks again on
-        -- a clean connection (Tags.clearColumn), so it never leaves a
+        -- a clean connection (Browsing.columnCleared), so it never leaves a
         -- person waiting on something they have given up on.
         , HH.button
             [ classes ([ "colclear" ] <> (if null col.selected && not col.pending then [ "idle" ] else []))
@@ -549,7 +549,7 @@ gridOf st = "column-gap:0;padding-left:.3rem;padding-right:.3rem;grid-template-c
 -- |
 -- | While the list is the catalog's, a heading is a button: a click
 -- | sorts the whole result by it, a second turns the order round, and a
--- | third goes back to the library's own order (Tags.sortBy). The
+-- | third goes back to the library's own order (Browsing.sortedBy). The
 -- | heading in force carries an arrow. While the list is MPD's own
 -- | nothing sorts, because MPD cannot.
 -- |
@@ -733,7 +733,7 @@ statusStrip st =
       ]
 
   -- With rows picked the buttons act on exactly those, fetched or not
-  -- (Tags.filterCommand). With none they act on the whole filter, so
+  -- (Sending.sendPressed). With none they act on the whole filter, so
   -- adding four artists does not stop at two hundred tracks. With
   -- nothing picked and no filter they would mean "the entire library",
   -- which nobody wants by accident, so they are not offered at all:

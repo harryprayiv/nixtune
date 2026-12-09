@@ -14,7 +14,7 @@
 -- | one column's selection leaves every other column's selection as it
 -- | is. The columns to its right are listed again, because what they
 -- | hold depends on it, and a value chosen there that the new list no
--- | longer holds is dropped when that list lands (Tags.arrive); a value
+-- | longer holds is dropped when that list lands (Browsing.arrive); a value
 -- | it still holds stays chosen. So taking a filter off never takes
 -- | another one off with it. Earlier a change in a column put every
 -- | column to its right back to All, which made clearing the genre

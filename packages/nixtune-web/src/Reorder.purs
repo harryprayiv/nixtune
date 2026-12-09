@@ -93,7 +93,7 @@ edgePull top bottom y
 -- | The rows that travel with the finger: the row that was grabbed, and
 -- | with it every other ticked row when it is one of several ticked. A
 -- | row that is not ticked, or the only one that is, travels alone
--- | (RowOps.dropped moves the same rows when the finger lifts).
+-- | (Deeds.rowDropped moves the same rows when the finger lifts).
 carried :: Drag -> Array Int -> Array Int
 carried d picks =
   let

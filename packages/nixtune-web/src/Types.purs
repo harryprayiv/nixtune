@@ -496,7 +496,7 @@ type State =
   , mode :: BrowseMode
   -- The tag browser: its columns, their selections and the track list.
   , browser :: Browser
-  -- The track list as the catalog gives it (Canon, Tags.loadTracks).
+  -- The track list as the catalog gives it (Canon, Browsing.loadTracks).
   --
   --   fromCatalog  whether the rows now held came from the catalog. When
   --                they did not, the list is MPD's, as it was before
@@ -506,10 +506,10 @@ type State =
   --   catalogDown  the catalog did not answer, so it is not asked again
   --                until the Library is opened or reset
   --   catalogMisses  how many pages running the catalog has not
-  --                answered (Tags.catalogPage)
+  --                answered (Browsing.catalogSaid)
   --   tracksDue    the track list is owed: a selection changed, and the
   --                list waits for the columns to its right to land
-  --                before it is asked for (Tags.narrow, Tags.settle)
+  --                before it is asked for (Browsing.narrow, Browsing.settle)
   --   trackSort    the order a heading asked for; Nothing is the
   --                library's own
   --   props        which properties the table shows, in order (Props)
