@@ -27,6 +27,10 @@ common warnings
     -Wincomplete-uni-patterns -Wmissing-export-lists
     -Wpartial-fields -Wredundant-constraints -Wunused-packages
 
+-- crypton 1.1 takes Data.ByteArray from ram, not memory. Both packages
+-- export a module of that name with its own ByteArrayAccess class, so the
+-- library and the tests import it from ram, the same package crypton's
+-- types have their instances in. The module names are unchanged.
 library
   import:           warnings
   hs-source-dirs:   src
@@ -64,11 +68,11 @@ library
     , base        >=4.17 && <5
     , bytestring  >=0.11 && <0.13
     , containers  >=0.6  && <0.8
-    , crypton     >=1.0  && <1.1
+    , crypton     >=1.1  && <1.2
     , directory   >=1.3  && <1.4
     , filepath    >=1.4  && <1.6
-    , memory      >=0.18 && <0.19
     , network     >=3.1.2 && <3.3
+    , ram         >=0.20.1 && <0.23
     , stm         >=2.5  && <2.6
     , text        >=2.0  && <2.2
     , unix        >=2.7  && <2.9
@@ -87,7 +91,7 @@ executable nixtune-room
     , filepath
     , network
     , nixtune-room
-    , optparse-applicative >=0.17 && <0.19
+    , optparse-applicative >=0.17 && <0.20
     , text
     , unix
 
@@ -123,10 +127,10 @@ test-suite nixtune-room-test
     , directory
     , filepath
     , hspec         >=2.10 && <2.12
-    , memory
     , network
     , nixtune-room
     , QuickCheck    >=2.14 && <2.18
+    , ram
     , stm
     , text
     , unix

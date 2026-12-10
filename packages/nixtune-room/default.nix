@@ -7,6 +7,9 @@
 # rest) evaluate to null in haskellPackages and are listed for parity with
 # the cabal file.
 #
+# ram, not memory: crypton 1.1 takes Data.ByteArray from ram, and the
+# cabal file says why that has to match.
+#
 # The test suite runs in the build, so a package that builds has passed
 # it. DaemonSpec talks over loopback sockets, which the build sandbox
 # allows.
@@ -44,8 +47,8 @@ hp.mkDerivation {
     crypton
     directory
     filepath
-    memory
     network
+    ram
     stm
     text
     unix
@@ -70,9 +73,9 @@ hp.mkDerivation {
     directory
     filepath
     hspec
-    memory
     network
     QuickCheck
+    ram
     stm
     text
     unix
