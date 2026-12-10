@@ -13,6 +13,10 @@
 # it: the curves, the fades and the level's glides; the engine in a
 # pretend room over a thousand random sessions; and the Conductor against
 # a pretend MPD over loopback sockets, which the build sandbox allows.
+#
+# No haddock. A player never installs the doc output, and on 2026-12-09
+# two builds on oracle sat in `Setup haddock` for over six hours each,
+# holding the build lock on winsmuth the whole time.
 {
   lib,
   haskellPackages,
@@ -34,6 +38,7 @@ hp.mkDerivation {
   };
   isLibrary = true;
   isExecutable = true;
+  doHaddock = false;
   libraryHaskellDepends = with hp; [
     base
     bytestring

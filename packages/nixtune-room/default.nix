@@ -10,6 +10,9 @@
 # The test suite runs in the build, so a package that builds has passed
 # it. DaemonSpec talks over loopback sockets, which the build sandbox
 # allows.
+#
+# No haddock, for the reason packages/nixtune-deck gives: a player never
+# installs the doc output, and haddock is the step that stalled on oracle.
 {
   lib,
   haskellPackages,
@@ -31,6 +34,7 @@ hp.mkDerivation {
   };
   isLibrary = true;
   isExecutable = true;
+  doHaddock = false;
   libraryHaskellDepends = with hp; [
     aeson
     async
