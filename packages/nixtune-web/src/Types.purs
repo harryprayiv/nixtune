@@ -13,7 +13,8 @@ import Browse (Axis, Browser, Widths, emptyBrowser, tagOf)
 import Canon (Fact, Sort)
 import Caps (Caps, Station)
 import Data.Array as Array
-import Data.Maybe (Maybe(..), isJust, maybe)
+import Control.Alt ((<|>))
+import Data.Maybe (Maybe(..), fromMaybe, isJust, maybe)
 import Data.Foldable (lookup)
 import Data.String (Pattern(..), indexOf, split, trim)
 import Data.Tuple (Tuple)
@@ -116,14 +117,17 @@ type Voice =
   }
 
 -- | The player changing from one track to the next, in time with the
--- | crossfade: what the display and the record said before (the title,
--- | the artist and album, the cover, and how far round the blur had
--- | swept, 0 to 1), how long the change takes, and a number naming it, so
--- | the timer that ends it can tell whether a later change has replaced
--- | it.
+-- | crossfade: what the display and the record said before (the title;
+-- | the artist and album as the bar's one line, and each on its own for
+-- | the lines beside the queue; the cover; and how far round the blur
+-- | had swept, 0 to 1), how long the change takes, and a number naming
+-- | it, so the timer that ends it can tell whether a later change has
+-- | replaced it.
 type Morph =
   { title :: String
   , line :: String
+  , artist :: String
+  , album :: String
   , art :: Maybe String
   , sweep :: Number
   , ms :: Int
@@ -1162,6 +1166,11 @@ partyOn st = maybe false _.party st.caps
 
 isStream :: String -> Boolean
 isStream uri = isJust (indexOf (Pattern "://") uri)
+
+-- | Who a track is by, for a line of its own: its artist, else its
+-- | album artist, else nothing.
+artistOf :: Song -> String
+artistOf s = fromMaybe "" (s.artist <|> s.albumArtist)
 
 -- | The scroll element of one column and of the track list, so a
 -- | handler can move them and measure them.

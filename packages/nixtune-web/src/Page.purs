@@ -18,13 +18,14 @@ import Halogen as H
 import Halogen.HTML as HH
 import Halogen.HTML.Events as HE
 import Halogen.HTML.Properties as HP
+import Led (ledMorphWrapped, ledTextWrapped)
 import Library (libraryView)
 import Marks as Marks
 import Mpd (PlayState(..))
 import Mpd as Mpd
 import Near as Near
 import NowView (nowInfo)
-import Player (display, playerBar, qualityBadges, record, seekRow)
+import Player (playerBar, qualityBadges, record, seekRow)
 import PlaylistView as PlaylistView
 import Reorder (drawn, lifted, rowRef, rowStyle)
 import RoomsView (roomsView)
@@ -34,10 +35,12 @@ import Types
   ( Action(..)
   , QueuePane(..)
   , Role(..)
+  , Morph
   , State
   , View(..)
   , Voice
   , VoiceState(..)
+  , artistOf
   , pageRef
   , partyOn
   , vetoLimit
@@ -167,20 +170,33 @@ nowPlaying st =
 -- | The record that is playing, large, beside the queue on a screen
 -- | wide enough to have room beside it: the sleeve with its disc out and
 -- | turning, as in the bar, the half of the disc out of the sleeve
--- | blurring as the track plays (Player.record), the title and the
--- | artist and album as the player's display shows them, and under
--- | those everything else known about the track: its tags, what the
--- | decoder is producing, and its tempo and key with the key of what
--- | plays next (NowView).
+-- | blurring as the track plays (Player.record); the title, the artist
+-- | and the album, each on a line of its own in the player's lettering,
+-- | wrapped between words onto as many lines as each needs, never cut
+-- | off (Led.ledTextWrapped); and under those everything else known
+-- | about the track: its tags, what the decoder is producing, and its
+-- | tempo and key with the key of what plays next (NowView). A line
+-- | with nothing to say (a stream has no album) is left out, and while
+-- | the track changes each line turns from the old track's into the new
+-- | one's as the bar's display does.
 deck :: forall m. State -> H.ComponentHTML Action () m
 deck st =
   HH.div [ cls "deck" ]
     [ record "big" st
-    , HH.div [ cls "deck-title" ] [ display st _.title (maybe "" Mpd.songTitle st.current) ]
-    , HH.div [ cls "deck-line" ] [ display st _.line (maybe "" Mpd.songLine st.current) ]
+    , HH.div [ cls "deck-title" ] [ wrapped _.title (maybe "" Mpd.songTitle st.current) ]
+    , line "deck-artist" _.artist (maybe "" artistOf st.current)
+    , line "deck-album" _.album (fromMaybe "" (st.current >>= _.album))
     -- And everything else that is known about it (NowView).
     , nowInfo st
     ]
+  where
+  wrapped :: forall w i. (Morph -> String) -> String -> HH.HTML w i
+  wrapped from now = case st.morph of
+    Just m -> ledMorphWrapped { from: from m, to: now, ms: m.ms, seed: m.key }
+    Nothing -> ledTextWrapped now
+  line kind from now =
+    if now == "" && maybe true (\m -> from m == "") st.morph then HH.text ""
+    else HH.div [ cls kind ] [ wrapped from now ]
 
 -- | Consume, the open mouth: each track leaves the queue once it has
 -- | played. It is what the queue does with what it has played, so it is

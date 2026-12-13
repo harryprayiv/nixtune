@@ -120,6 +120,8 @@ answered req block = case req of
             Just
               { title: Mpd.songTitle old
               , line: Mpd.songLine old
+              , artist: T.artistOf old
+              , album: fromMaybe "" old.album
               , art: artUrl before
               , sweep
               , ms: morphMs before (fromMaybe 0 new.id)

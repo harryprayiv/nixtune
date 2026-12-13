@@ -36,8 +36,11 @@ button.rescan.busy .i { animation: turn 1.4s linear infinite; color: var(--tui-l
   .deck { display: block; flex: none; width: 19rem; position: sticky; top: 0; padding-top: .5rem; }
   .jacket.big { width: 12.5rem; height: 12.5rem; margin: 0 0 1rem; }
   .jacket.big .spindle { width: .5rem; height: .5rem; z-index: 2; }
-  .deck-title { --lh: 1.3em; font: 700 1.05rem/1.3 var(--mono); white-space: nowrap; overflow: hidden; }
-  .deck-line { --lh: 1.3em; color: var(--tui-ink-2); font: .88rem/1.3 var(--mono); margin-top: .15rem; white-space: nowrap; overflow: hidden; }
+  /* The title, the artist and the album, a line each, wrapped and never
+     cut off (Page.deck). */
+  .deck-title { --lh: 1.3em; font: 700 1.05rem/1.3 var(--mono); }
+  .deck-artist { --lh: 1.3em; color: var(--tui-ink-2); font: .9rem/1.3 var(--mono); margin-top: .3rem; }
+  .deck-album { --lh: 1.3em; color: var(--tui-ink-3); font: .88rem/1.3 var(--mono); margin-top: .2rem; }
 }
 /* THE PLAYHEADS IN THE QUEUE. A song the room hears is lit from its
    row's left end as far as it has got, with a bright line at the place.

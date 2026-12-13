@@ -4521,6 +4521,40 @@ deferred Nixtune.system             -- see: nixtune.allium
 --   At 390 px the three tabs each showed their group.
 --   NOT tried: touch on a real phone, the real deck and MPD, the Pi.
 --
+-- P88  Beside the queue, nothing is cut off (2026-12-13). AMENDS the
+--      record beside the queue (Page.deck, P62).
+--   The title, the artist and the album are three lines, in that order,
+--   each in the player's LED lettering and each wrapped onto as many
+--   lines as it needs. Before, the title was one line and the artist
+--   and album shared a second, both cut at the panel's edge with a
+--   fade, so every album name longer than about thirty characters was
+--   lost. The artist line is the track's artist, else its album
+--   artist (Types.artistOf). A line with nothing in it (a stream has
+--   no album) is left out.
+--   rule WrappedLedBreaksBetweenWords
+--     Led.ledTextWrapped and Led.ledMorphWrapped hold each word's
+--     cells together with the space after it, and the line breaks only
+--     after a word. A line never starts with a space. A word wider than
+--     the panel breaks between its own cells. Text that cannot sit in
+--     cells (P68 d) wraps as ordinary text. In a change of track the
+--     words are those of the text the line turns into.
+--   Types.Morph carries the old track's artist and album beside its
+--   title and its line, so each of the three lines flaps over with the
+--   crossfade as the bar's display does. The bar keeps its one title
+--   line and its one artist and album line, cut with a fade.
+--
+-- Verified, 2026-12-13 (P88)
+--   test/CoreSpec.purs, 148 cases, all pass under node 22. Page
+--   compiles with no warnings. NOT built with Nix here.
+--   Headless Chrome, pretend MPD and deck, dark: a title of 52
+--   characters, an artist of 54 and an album of 77 at a 1100 px
+--   window (panel 19rem) took 2, 2 and 3 lines, every line beginning
+--   at the panel's left edge with a letter, and nothing scrolled or
+--   hidden (scrollWidth equal to clientWidth on all three). A change
+--   to a track with short names drew three single lines.
+--   NOT tried: the Pi, a phone, a title in a script that cannot sit in
+--   cells.
+--
 -- Deku, looked at 2026-12-08 (github.com/mikesol/purescript-deku at
 -- 753e9eb, and the registry)
 --   Commits: 266 in 2022, 38 in 2023, 16 in 2024, 2 in 2025, 4 in

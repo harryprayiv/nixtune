@@ -21,11 +21,21 @@
 -- | one line in the same LED style, and changes by a wipe in its reading
 -- | direction, over the same time.
 -- |
+-- | WRAPPED. The player bar's display is one line that fades out at its
+-- | end. The record beside the queue has room to go down instead of
+-- | across, so its lines are drawn wrapped (ledTextWrapped,
+-- | ledMorphWrapped): the cells of each word are held together and the
+-- | line breaks only at a space, onto as many lines as the text needs.
+-- | A word longer than the whole line breaks between its own cells. In
+-- | a change of track the words are those of the text it turns into.
+-- |
 -- | The cells are a reading of the text, so screen readers get the text
 -- | itself (aria-label) and not the cells.
 module Led
   ( ledText
   , ledMorph
+  , ledTextWrapped
+  , ledMorphWrapped
   , Cluster
   , clusters
   , cellText
@@ -201,9 +211,37 @@ cell c = HH.span [ classes ([ "c" ] <> (if c.wide then [ "w" ] else [])), blank 
 
 -- | Text as it stands, in cells where it can be.
 ledText :: forall w i. String -> HH.HTML w i
-ledText s = case clusters s of
-  Just cs -> HH.span [ cls "led", label s ] (map cell cs)
-  Nothing -> HH.span [ classes [ "led", "plain" ], HP.attr (HH.AttrName "dir") "auto" ] [ HH.text s ]
+ledText = textWith false
+
+-- | The same, wrapped between words.
+ledTextWrapped :: forall w i. String -> HH.HTML w i
+ledTextWrapped = textWith true
+
+textWith :: forall w i. Boolean -> String -> HH.HTML w i
+textWith wrap s = case clusters s of
+  Just cs -> HH.span [ classes (kinds wrap [ "led" ]), label s ] (laid wrap cs (map cell cs))
+  Nothing -> HH.span [ classes (kinds wrap [ "led", "plain" ]), HP.attr (HH.AttrName "dir") "auto" ] [ HH.text s ]
+
+kinds :: Boolean -> Array String -> Array String
+kinds wrap names = names <> (if wrap then [ "wrap" ] else [])
+
+-- | The cells as they are laid out: in one row, or wrapped, each word's
+-- | cells held together with the space after it in a `word`, and a place
+-- | to break after each word. The space goes with the word before it, so
+-- | a line never starts with one. `guide` is the characters that decide
+-- | where the words are, one for each cell.
+laid :: forall w i. Boolean -> Array Cluster -> Array (HH.HTML w i) -> Array (HH.HTML w i)
+laid wrap guide cells
+  | not wrap = cells
+  | otherwise =
+      let
+        step acc { c, node } =
+          if c.text == " " then acc { out = acc.out <> flush (Array.snoc acc.word node) <> [ HH.wbr [] ], word = [] }
+          else acc { word = Array.snoc acc.word node }
+        flush ws = if Array.null ws then [] else [ HH.span [ cls "word" ] ws ]
+        done = Array.foldl step { out: [], word: [] } (Array.zipWith { c: _, node: _ } guide cells)
+      in
+        done.out <> flush done.word
 
 label :: forall w i. String -> HH.IProp w i
 label = HP.attr (HH.AttrName "aria-label")
@@ -212,15 +250,23 @@ label = HP.attr (HH.AttrName "aria-label")
 -- | the scramble the same every time the page draws this change, so a
 -- | redraw in the middle of it does not change a cell's run.
 ledMorph :: forall w i. { from :: String, to :: String, ms :: Int, seed :: Int } -> HH.HTML w i
-ledMorph m = case clusters m.from, clusters m.to of
-  Just a, Just b -> flaps m a b
-  _, _ -> wipe m
+ledMorph = morphWith false
+
+-- | The same, wrapped between the words of the text it turns into.
+ledMorphWrapped :: forall w i. { from :: String, to :: String, ms :: Int, seed :: Int } -> HH.HTML w i
+ledMorphWrapped = morphWith true
+
+morphWith :: forall w i. Boolean -> { from :: String, to :: String, ms :: Int, seed :: Int } -> HH.HTML w i
+morphWith wrap m = case clusters m.from, clusters m.to of
+  Just a, Just b -> flaps wrap m a b
+  _, _ -> wipe wrap m
 
 -- | The split-flap change.
-flaps :: forall w i. { from :: String, to :: String, ms :: Int, seed :: Int } -> Array Cluster -> Array Cluster -> HH.HTML w i
-flaps m a b =
-  HH.span [ cls "led", label m.to ] (map one (Array.range 0 (n - 1)))
+flaps :: forall w i. Boolean -> { from :: String, to :: String, ms :: Int, seed :: Int } -> Array Cluster -> Array Cluster -> HH.HTML w i
+flaps wrap m a b =
+  HH.span [ classes (kinds wrap [ "led" ]), label m.to ] (laid wrap (map (\i -> cellText (Array.index b i)) indices) (map one indices))
   where
+  indices = Array.range 0 (n - 1)
   n = max (Array.length a) (Array.length b)
   d = toNumber m.ms
   flip' = d * 0.42
@@ -262,10 +308,10 @@ pick seed count =
     (y / 65536) `mod` count
 
 -- | The wipe, for text that cannot sit in cells.
-wipe :: forall w i. { from :: String, to :: String, ms :: Int, seed :: Int } -> HH.HTML w i
-wipe m =
+wipe :: forall w i. Boolean -> { from :: String, to :: String, ms :: Int, seed :: Int } -> HH.HTML w i
+wipe wrap m =
   HH.span
-    [ classes ([ "led", "plain", "wipe" ] <> (if isRtl m.to then [ "rtl" ] else []))
+    [ classes (kinds wrap ([ "led", "plain", "wipe" ] <> (if isRtl m.to then [ "rtl" ] else [])))
     , HP.style ("--t:" <> show m.ms <> "ms")
     , label m.to
     ]

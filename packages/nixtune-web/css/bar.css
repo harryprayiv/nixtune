@@ -79,7 +79,7 @@
    sets --n (steps), --d (delay) and --t (time) on each reel. A script
    that cannot be cut into cells is one line, wiped from the old text to
    the new in its reading direction. */
-.pb-title, .pb-line, .deck-title, .deck-line { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 1.5em), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 1.5em), transparent); }
+.pb-title, .pb-line { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 1.5em), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 1.5em), transparent); }
 .led { display: inline-block; white-space: pre; }
 .led .c { display: inline-block; width: 1ch; height: var(--lh, 1.35em); line-height: var(--lh, 1.35em); text-align: center; overflow: hidden; vertical-align: top; }
 .led .c.w { width: 2ch; }
@@ -95,6 +95,14 @@
 .led.wipe.rtl .coming { -webkit-mask-image: linear-gradient(to left, #000 calc(var(--wipe) - 10%), transparent var(--wipe)); mask-image: linear-gradient(to left, #000 calc(var(--wipe) - 10%), transparent var(--wipe)); }
 .led.wipe.rtl .going { -webkit-mask-image: linear-gradient(to left, transparent calc(var(--wipe) - 10%), #000 var(--wipe)); mask-image: linear-gradient(to left, transparent calc(var(--wipe) - 10%), #000 var(--wipe)); }
 @keyframes wipe { from { --wipe: 0%; } to { --wipe: 110%; } }
+/* WRAPPED (Led.ledTextWrapped), beside the queue: a block, breaking
+   only between words. Each word's cells and the space after it are
+   held together, and only a word wider than the whole line breaks
+   between its own cells. Text that cannot sit in cells wraps between
+   words as ordinary text does. */
+.led.wrap { display: block; white-space: normal; }
+.led.wrap .word { display: inline-flex; flex-wrap: wrap; max-width: 100%; vertical-align: top; }
+.led.wrap.plain, .led.wrap.wipe .going, .led.wrap.wipe .coming { white-space: normal; overflow: visible; overflow-wrap: break-word; }
 .pb-now .fmts { flex: none; margin: 0; flex-wrap: nowrap; }
 /* On the narrowest screens the file's badge stays and the decoder's
    figures give way to the title. */
