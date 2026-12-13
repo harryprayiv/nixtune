@@ -1,0 +1,24 @@
+
+
+
+Queue:
+- record spinning animation is not quite what I asked for.  I wanted the blur to only appear in the center label section of the record and have a playhead/line at the leading edge of the blur in a color that compliments the album artwork.
+- The album, artist, and track should all appear on separate lines on the left when the screen has the currently playing track on the left.  
+- There's a lot of metadata that we are eschewing on the side area still.  What does our database say about the track from a perspective of loudness, timbre, etc that we actually perhaps know.  We can give lots of cool info on the track because we have a database of info that we are scraping about the tracks in our library.
+- it would be cool if the currently playing track had a waveform (summed mono perhaps so we can see all the peaks in one place) so, I can anticipate upcoming changes and time my fades to trigger before them.  I am not asking for keyframes as those will complicate everything. I am simply asking for a waveform strip that appears above the currently playing track in the queue (as well as whatever track we are fading into obviously as those appear).  The wave forms should be assymetrical and rest on the line beteween the track info.  When a waveform appears, it should gracefully grow upward to reveal itsself at the correct moment.  
+
+Multiroom:
+- the different buttons are confusing.  We should use a PC version of master-slave  (not sure what they call this nowadays but it is relevant to our multiroom archtecture)
+- each room should have its own volume control in multiroom because it has already caused one room to be too loud.  It would be nice if multiroom had a mixer with other controls built into it.  
+- I had originally talked about a bouncing ball animation that we could have to allow us to properly syncronize the rooms so when they bleed together, it sounds good to whoever is listening.  I am not sure if we built that but it is exactly what we need.
+
+Playbar:
+- volume control is unusable in pretty much every way.  
+- knob for the length of fade is annoying.  we should just have a line under the curve that shows in the display window how lnog the fade is and what type it is.  The curve display window should change curve on a click and length of the curve on a horizontal drag.
+- volume fader is a pain in every mode. In the kitchen (nixtune) I have a situation where the volume sits at around 20 all day and the whole fader is irrelevant.  I wish it were simpler to achieve an appriopriate volume level for that room.  I hesitate to ask for scaling because the volume control is nice since it doens't jump anymore no matter how little granularity I have. Regardless, we need to rethink the volume control to be good in both touch and mouse interactions.
+- we don't need a seperate button to stop after this track, you can just make that another mode of the loop button.  It should switch between off/repeat all/repeat 1/stop after 1
+- Kissaten mode needs to be enabled by default for me using a nixos systemd config setting and then the control is hidden inside of a menu where lots of settings reside.  I want others not to have this forced upon them but I want this to be an option that is enabled by by Nix config for nixtune.  I need to repeat that I want this setting as well as others to be configurable in the menu as well.  So, the hard-coded env variables I set there should be able to be overridden by the config.  I Had a similar issue in immich wehre I was locked out of actually setting the app and I felt like I wish I could have both capabilities.  The only way I can imagine that working is if it were all tied to something mutable like env variables that nix can set.  Please advise. 
+- Consume mode needs to be available in the queue instead of in the playhead
+
+Smart Playlists:
+- we need to be able to stack a bunch of different search queries in an interface that allows us to see everything about each track.  Right now, it is far too freeform.  I like the way that smart search works in macos where you can have multiple queries that you can stack and at the bottom your result show up. I like the fact that we can find similar artists but that feature is unavailable in smart playlists where I'd need it the most.
