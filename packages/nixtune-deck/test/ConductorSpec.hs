@@ -3,7 +3,7 @@ module ConductorSpec (spec) where
 
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.STM
-import Control.Monad (forever, void)
+import Control.Monad (forM_, forever, void)
 import Data.ByteString.Char8 qualified as B
 import Data.Map.Strict qualified as M
 import Network.Socket
@@ -162,6 +162,29 @@ spec = do
     [req | Asked (FromClient _) req <- posted] `shouldBe` [Level 55, Level 48]
     seen <- readTVarIO (rigSeen r)
     filter (B.isPrefixOf "setvol") seen `shouldBe` []
+
+  it "takes nixtune_fade, nixtune_mute and nixtune_unmute as its own: the deck is asked, MPD never sees them" $ do
+    r <- rig (playingAt 5)
+    c <- dial r
+    ask' c "nixtune_fade 60 4000" `shouldReturn` ["OK"]
+    ask' c "getvol" `shouldReturn` ["volume: 60", "OK"]
+    ask' c "nixtune_mute 2500" `shouldReturn` ["OK"]
+    ask' c "getvol" `shouldReturn` ["volume: 0", "OK"]
+    ask' c "nixtune_unmute 2500" `shouldReturn` ["OK"]
+    posted <- readTVarIO (rigPosted r)
+    [req | Asked (FromClient _) req <- posted] `shouldBe` [LevelOver 60 4000, Mute 2500, Unmute 2500]
+    seen <- readTVarIO (rigSeen r)
+    filter (B.isPrefixOf "nixtune_") seen `shouldBe` []
+
+  it "refuses a timed level it cannot do with MPD's argument error, and the connection carries on" $ do
+    r <- rig (playingAt 5)
+    c <- dial r
+    forM_ ["nixtune_fade 101 1000", "nixtune_fade 50", "nixtune_fade 50 -3", "nixtune_mute", "nixtune_mute 600001", "nixtune_unmute soon"] $ \l -> do
+      ls <- ask' c l
+      (l, map (B.isPrefixOf ("ACK [2@0] {" <> B.takeWhile (/= ' ') l <> "}")) ls) `shouldBe` (l, [True])
+    ask' c "getvol" `shouldReturn` ["volume: 37", "OK"]
+    posted <- readTVarIO (rigPosted r)
+    [req | Asked (FromClient _) req <- posted] `shouldBe` []
 
   it "hands a skip to the deck and answers only when the deck does" $ do
     r <- rig (playingAt 5)

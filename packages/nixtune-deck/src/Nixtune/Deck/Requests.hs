@@ -45,6 +45,7 @@ module Nixtune.Deck.Requests
   , cutMost
   , fadeLeast
   , fadeMost
+  , timedMost
   , verbOf
   , readInt
   ) where
@@ -68,6 +69,16 @@ data Request
     Fade Int
   | -- | How the level moves in Kissaten mode.
     SetGlide Glide
+  | -- | The level wanted, 0 to 100, reached in exactly so many
+    -- milliseconds. Only from the Conductor (nixtune_fade); a page has
+    -- no line for it.
+    LevelOver Int Int
+  | -- | Silence in so many milliseconds, keeping the level to come back
+    -- to. Only from the Conductor (nixtune_mute).
+    Mute Int
+  | -- | Back to the level 'Mute' kept, in so many milliseconds, if the
+    -- room is still silent. Only from the Conductor (nixtune_unmute).
+    Unmute Int
   deriving stock (Eq, Show)
 
 -- | What the pages tune, the same for every page: the deck holds it and
@@ -113,6 +124,11 @@ fadeLeast = 500
 -- | The longest Kissaten crossfade, in milliseconds.
 fadeMost :: Int
 fadeMost = 12000
+
+-- | The longest timed change of level a client may ask for, in
+-- milliseconds: ten minutes.
+timedMost :: Int
+timedMost = 600000
 
 -- | A page connection's reading state: whether it is in the middle of a
 -- cut, and how many lines that cut still has to come.

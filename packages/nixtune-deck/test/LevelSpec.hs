@@ -90,6 +90,40 @@ spec = do
     it "has no motion where the level already is" $
       moveTo (Gliding Sneak) Nothing (-12) 0 (-12) `shouldBe` Nothing
 
+  describe "a timed motion" $ do
+    it "takes exactly the time it was given, whatever the distance" $
+      forM_ [0, 0.5, 3, 7.25] $ \s -> forM_ [(-30, -29.5), (-6, muteDb), (muteDb, 0)] $ \(a, b) ->
+        fmap (\m -> motionEnd m - mvStart m) (moveTo (Timed s) Nothing a 1 b) `shouldBe` Just s
+
+    it "starts where the level is, arrives exactly, never passes either end, and only goes one way" $
+      forM_ [(-30, -6), (-6, -30), (-12, muteDb), (muteDb, -12)] $ \(a, b) -> do
+        let xs = travel (Timed 4) a b
+            lo = min a b
+            hi = max a b
+            up = b > a
+        (a, b, last xs) `shouldBe` (a, b, b)
+        (a, b, all (\x -> x >= lo - 1.0e-9 && x <= hi + 1.0e-9) xs) `shouldBe` (a, b, True)
+        (a, b, and (zipWith (\x y -> if up then y + 1.0e-9 >= x else y <= x + 1.0e-9) xs (drop 1 xs))) `shouldBe` (a, b, True)
+
+    it "fades to silence evenly: half way in time is half way down to the floor" $
+      case moveTo (Timed 6) Nothing (-12) 0 muteDb of
+        Nothing -> expectationFailure "no motion"
+        Just m -> abs (levelAt m 3 - (-12 + floorDb) / 2) `shouldSatisfy` (< 1.0e-9)
+
+    it "starts afresh when asked again, so a repeat takes its whole time" $
+      case moveTo (Timed 4) Nothing (-6) 0 muteDb of
+        Nothing -> expectationFailure "no motion"
+        Just m -> do
+          let mid = levelAt m 2
+          case moveTo (Timed 4) (Just m) mid 2 muteDb of
+            Nothing -> expectationFailure "no second motion"
+            Just m' -> do
+              motionEnd m' `shouldBe` 6
+              abs (levelAt m' 2 - mid) `shouldSatisfy` (< 1.0e-9)
+
+    it "with no time is at its target at once" $
+      fmap (`levelAt` 0) (moveTo (Timed 0) Nothing (-20) 0 (-3)) `shouldBe` Just (-3)
+
   describe "the glides' names" $
     it "read back" $
       forM_ allGlides $ \g -> readGlide (glideName g) `shouldBe` Just g

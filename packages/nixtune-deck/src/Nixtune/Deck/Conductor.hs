@@ -5,7 +5,7 @@
 -- another port, where only the deck connects.
 --
 -- Almost everything passes straight through, one request and its reply
--- at a time, byte for byte. The Conductor steps in for six things, so
+-- at a time, byte for byte. The Conductor steps in for seven things, so
 -- that every client changes what the room hears the way the page does:
 --
 -- * A command that changes what the room hears while MPD is playing (a
@@ -26,6 +26,15 @@
 --   along the same motion as a level from the page: in Kissaten mode,
 --   the glide chosen there ("Nixtune.Deck.Level"). MPD's own volume
 --   would mute the DAC2 HD.
+-- * @nixtune_fade LEVEL MS@, @nixtune_mute MS@ and @nixtune_unmute MS@,
+--   the Conductor's own like @nixtune_yield@, move the level over
+--   exactly the milliseconds given, whatever the mode, for a client that
+--   keeps its own time: Home Assistant fading the room's lights and its
+--   sound together. A mute keeps the level it left and an unmute goes
+--   back to it if nothing has set the level since. Each is answered
+--   @OK@ at once, as setvol is, while the level moves; a bad argument is
+--   answered with MPD's argument error. Each must be sent on its own,
+--   not inside a command list.
 -- * @status@ says the level the deck holds and, while the deck streams,
 --   the song the room is hearing and how far into it, not MPD's, which
 --   runs a few seconds ahead.
@@ -39,6 +48,9 @@ module Nixtune.Deck.Conductor
   , answerClient
   , isCut
   , yieldVerb
+  , fadeVerb
+  , muteVerb
+  , unmuteVerb
   , askYield
   , rewriteStatus
   , heardCurrent
@@ -56,7 +68,7 @@ import Nixtune.Deck.Engine
 import Nixtune.Deck.Lines
 import Nixtune.Deck.MpdLink (Addr (..), Reply (..), connectTcp, lineMost, readReply)
 import Nixtune.Deck.MpdText
-import Nixtune.Deck.Requests (Request (..), readInt, verbOf)
+import Nixtune.Deck.Requests (Request (..), readInt, timedMost, verbOf)
 
 -- | What the Conductor works with.
 data Conductor = Conductor
@@ -195,6 +207,24 @@ request con cid client backend nextLine lines' l = do
           | otherwise -> say (replyRaw rp)
     "currentsong" | Just block <- au >>= heardCurrent -> say (block <> "OK\n")
     _ | verb == yieldVerb -> waitFor (ClientYield cid)
+    _ | verb == fadeVerb -> case args of
+      [v, m]
+        | Just n <- readInt v
+        , n <= 100
+        , Just ms <- timed m -> do
+            atomically $ writeTVar (cdTarget con) n
+            asked (LevelOver n ms)
+      _ -> refuse "takes a level from 0 to 100 and a time in milliseconds"
+    _ | verb == muteVerb -> case args of
+      [m] | Just ms <- timed m -> do
+        atomically $ writeTVar (cdTarget con) 0
+        asked (Mute ms)
+      _ -> refuse "takes a time in milliseconds"
+    _ | verb == unmuteVerb -> case args of
+      -- The level it goes back to is the engine's to know; getvol has it
+      -- once the engine says so.
+      [m] | Just ms <- timed m -> asked (Unmute ms)
+      _ -> refuse "takes a time in milliseconds"
     _
       | maybe False (`isCut` l) au -> cutWith Bare [l]
       | otherwise -> relay
@@ -204,8 +234,18 @@ request con cid client backend nextLine lines' l = do
         t <- f <$> readTVar (cdTarget con)
         writeTVar (cdTarget con) t
         pure t
-      cdPost con (Asked (FromClient cid) (Level t))
+      asked (Level t)
+    asked req = do
+      cdPost con (Asked (FromClient cid) req)
       sendBytes client "OK\n"
+      pure True
+    timed m = case readInt m of
+      Just ms | ms <= timedMost -> Just ms
+      _ -> Nothing
+    -- MPD's own argument error, so a client reports it as it would one of
+    -- MPD's.
+    refuse why = do
+      sendBytes client ("ACK [2@0] {" <> verbOf l <> "} " <> why <> ", at most " <> B.pack (show timedMost) <> " ms\n")
       pure True
     list ok = do
       body <- collect []
@@ -243,6 +283,19 @@ request con cid client backend nextLine lines' l = do
 -- | The Conductor's own command for giving the card to something else.
 yieldVerb :: B.ByteString
 yieldVerb = "nixtune_yield"
+
+-- | The Conductor's own command for a level over a given time.
+fadeVerb :: B.ByteString
+fadeVerb = "nixtune_fade"
+
+-- | The Conductor's own command for silence over a given time, keeping
+-- the level to come back to.
+muteVerb :: B.ByteString
+muteVerb = "nixtune_mute"
+
+-- | The Conductor's own command for going back to the level a mute kept.
+unmuteVerb :: B.ByteString
+unmuteVerb = "nixtune_unmute"
 
 -- | Ask a Conductor for the card, as a client: Right True when MPD was
 -- playing, Right False when it was not, Left with why when the card

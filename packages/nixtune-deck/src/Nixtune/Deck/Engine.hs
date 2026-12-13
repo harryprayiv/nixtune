@@ -46,8 +46,16 @@
 -- hard cut.
 --
 -- THE LEVEL in both modes moves along a motion ("Nixtune.Deck.Level"):
--- the glide chosen on the page in Kissaten mode, promptly otherwise.
--- Streaming applies it to the samples; leveling writes it to the card.
+-- the glide chosen on the page in Kissaten mode, promptly otherwise, or
+-- over exactly the time a Conductor client gave (nixtune_fade,
+-- nixtune_mute, nixtune_unmute). Streaming applies it to the samples;
+-- leveling writes it to the card.
+--
+-- A MUTE keeps the level it left, and an unmute goes back to it, but
+-- only while the room is still silent: a level set any other way since
+-- (a page, setvol, nixtune_fade) is the level now, and the kept one is
+-- forgotten. The kept level is not stored, so a restart while muted
+-- forgets it and an unmute then leaves the room silent.
 --
 -- EVERY WAIT HAS AN END. MPD gets 'mpdPatience' to answer a cut, and a
 -- hold lapses 'holdPatience' after the last word from its page.
@@ -160,6 +168,8 @@ data Engine = Engine
   { eCfg :: !Config
   , eSettings :: !Settings
   , eTargetPct :: !Int
+  , -- | The level a mute left, to go back to on an unmute.
+    eUnmuted :: !(Maybe Int)
   , ePos :: !Double
   , eMotion :: !(Maybe Motion)
   , eWritten :: !(Maybe Double)
@@ -254,6 +264,7 @@ new cfg settings target now =
           { eCfg = cfg
           , eSettings = settings
           , eTargetPct = target
+          , eUnmuted = Nothing
           , ePos = percentToDb target
           , eMotion = Nothing
           , eWritten = Nothing
@@ -581,7 +592,27 @@ take' now = \case
 
 asked :: Origin -> Request -> M ()
 asked origin = \case
-  Level p -> setTarget p
+  Level p -> forgetUnmuted >> setTarget Nothing p
+  LevelOver p ms -> do
+    forgetUnmuted
+    journal ("level: " <> int p <> " over " <> int ms <> " ms")
+    setTarget (Just (timedMs ms)) p
+  Mute ms -> do
+    e <- get
+    -- Muting a room that is already silent keeps what an earlier mute
+    -- kept, so a second press does not lose the level to come back to.
+    when (eTargetPct e > 0) $ modify $ \st -> st {eUnmuted = Just (eTargetPct st)}
+    journal ("mute: over " <> int ms <> " ms, keeping " <> maybe "nothing" int (if eTargetPct e > 0 then Just (eTargetPct e) else eUnmuted e))
+    setTarget (Just (timedMs ms)) 0
+  Unmute ms -> do
+    e <- get
+    forgetUnmuted
+    case eUnmuted e of
+      Just p | eTargetPct e == 0 -> do
+        journal ("unmute: to " <> int p <> " over " <> int ms <> " ms")
+        setTarget (Just (timedMs ms)) p
+      Just _ -> journal "unmute: the level was set since the mute; left as it is"
+      Nothing -> journal "unmute: no mute to undo"
   Cut ls -> cut origin (Listed False) ls
   Hold -> case origin of
     FromPage c -> do
@@ -606,16 +637,28 @@ tune f = do
     emit (Broadcast (settingsLine s))
     enforceCrossfade
 
--- | A new level is asked for: it moves there along the current pace,
--- carrying on from any motion it is already in. While streaming with the
--- card closed nothing is heard, and the level is simply put there.
-setTarget :: Int -> M ()
-setTarget p = do
+-- | Forget the level a mute kept.
+forgetUnmuted :: M ()
+forgetUnmuted = modify $ \st -> st {eUnmuted = Nothing}
+
+-- | A pace over so many milliseconds.
+timedMs :: Int -> Pace
+timedMs ms = Timed (fromIntegral (max 0 ms) / 1000)
+
+int :: Int -> B.ByteString
+int = B.pack . show
+
+-- | A new level is asked for: it moves there along the given pace, or
+-- the current one, carrying on from any motion it is already in. While
+-- streaming with the card closed nothing is heard, and the level is
+-- simply put there.
+setTarget :: Maybe Pace -> Int -> M ()
+setTarget given p = do
   e <- get
   let p' = max 0 (min 100 p)
       goal = percentToDb p'
       silent = isStreaming e && eOutput e /= Opened
-      motion = if silent then Nothing else moveTo (pace e) (eMotion e) (ePos e) (levelClock e) goal
+      motion = if silent then Nothing else moveTo (fromMaybe (pace e) given) (eMotion e) (ePos e) (levelClock e) goal
   modify $ \st ->
     st
       { eTargetPct = p'
@@ -1323,7 +1366,6 @@ voicesLine :: [Voice] -> B.ByteString
 voicesLine vs = B.unwords ("voices" : concatMap one vs)
   where
     one v = [int (vId v), int (vElapsedMs v), int (vDurationMs v), vState v, int (vFadeMs v), int (vLeftMs v)]
-    int = B.pack . show
 
 -- | Tell the pages what the room hears when it changes, and every
 -- 'publishEvery' while it hears anything, so their clocks stay true.

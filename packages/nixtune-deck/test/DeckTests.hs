@@ -8,6 +8,7 @@ import FadesSpec qualified
 import LevelSpec qualified
 import MixerSpec qualified
 import MpdLinkSpec qualified
+import MuteSpec qualified
 import RequestsSpec qualified
 import Test.Hspec
 import TranslateSpec qualified
@@ -21,5 +22,6 @@ main = hspec $ do
   describe "Translate" TranslateSpec.spec
   describe "Mixer" MixerSpec.spec
   describe "Engine" EngineSpec.spec
+  describe "Timed levels and mutes" MuteSpec.spec
   describe "Conductor" ConductorSpec.spec
   describe "MpdLink" MpdLinkSpec.spec

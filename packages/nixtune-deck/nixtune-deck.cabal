@@ -83,6 +83,7 @@ test-suite deck-tests
     LevelSpec
     MixerSpec
     MpdLinkSpec
+    MuteSpec
     RequestsSpec
     TranslateSpec
     World

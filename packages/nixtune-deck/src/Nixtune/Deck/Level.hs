@@ -31,11 +31,19 @@
 -- than half a decibel in 10 ms, the step a leveling deck writes the card
 -- in.
 --
+-- TIMED, in either mode, is the S-curve in decibels of sneak, over
+-- exactly the time asked for and no other. It is what a client asks for
+-- through the Conductor when the time is set somewhere else, such as a
+-- Home Assistant scene whose lights fade over the same time, so the
+-- room's sound and its lights arrive together. A fade to silence goes
+-- through the floor like any other motion in decibels.
+--
 -- A NEW TARGET WHILE MOVING, as every step of a drag is, keeps the motion
 -- going: in the same direction the motion carries on from where it is on
 -- its curve, so a hand on the fader never stalls the level at the slow
 -- start of a curve. A turn back or a different pace starts afresh from
--- where the level is. The level never jumps either way.
+-- where the level is. The level never jumps either way. A timed motion
+-- always starts afresh, so it takes the time it was given.
 module Nixtune.Deck.Level
   ( -- * Decibels and the page's percentage
     muteDb
@@ -141,8 +149,9 @@ readGlide n = lookup n [(glideName g, g) | g <- allGlides]
 defaultGlide :: Glide
 defaultGlide = Sneak
 
--- | How a motion is paced: along a glide (Kissaten mode), or promptly.
-data Pace = Gliding !Glide | Promptly
+-- | How a motion is paced: along a glide (Kissaten mode), promptly, or
+-- over a time in seconds that somebody else chose.
+data Pace = Gliding !Glide | Promptly | Timed !Double
   deriving stock (Eq, Show)
 
 data Domain = Decibels | Gain
@@ -159,6 +168,8 @@ planOf = \case
   Gliding Settle -> Plan Gain (powerCurve 0.5) 10 0.6 4
   Gliding Linger -> Plan Gain (powerCurve 2) 10 0.6 4
   Promptly -> Plan Decibels sCurve 24 0.15 2.5
+  -- The speed and the bounds are unused: 'durationFor' takes the time.
+  Timed s -> Plan Decibels sCurve 1 s s
 
 -- ---------------------------------------------------------------------
 -- Motion
@@ -189,6 +200,7 @@ floored = max floorDb
 
 -- | How long a pace takes between two levels, in seconds.
 durationFor :: Pace -> Double -> Double -> Double
+durationFor (Timed s) _ _ = max 0 s
 durationFor pace a b =
   let Plan _ _ speed shortest longest = planOf pace
    in max shortest (min longest (abs (floored b - floored a) / speed))
@@ -236,9 +248,13 @@ moveTo pace current pos now target
   | otherwise = Just $ case current of
       Just m
         | not (motionDone m now)
+        , not (timed pace)
         , mvPace m == pace
         , signum (target - pos) == signum (mvTo m - mvFrom m) ->
             Motion pace pos target now (durationFor pace pos target) (progress m now)
       _ -> Motion pace pos target now (durationFor pace pos target) 0
   where
     here = target == pos || (isMute target && isMute pos)
+    timed = \case
+      Timed _ -> True
+      _ -> False
