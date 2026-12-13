@@ -1,0 +1,279 @@
+/* THE LOOK: a Braun unit, built the way the hardware was. The page is
+   the front of one device in soft-touch black, and every part on it is
+   drawn as a part: a key is a cap that stands proud and goes down when
+   pressed, a list sits in a tray cut into the plate, a field is a slot.
+   One lamp lights all of it from above left, so every catch light is on
+   a top edge and every shadow falls down.
+
+   There is no brand colour. The plate, the keys and the lettering are
+   greys. Colour is only ever a lamp or the display: green for on,
+   amber for the thing chosen or waiting, red for a fault or muted, and
+   tungsten for what is chosen and for everything behind glass.
+
+   THE WARMTH is an old receiver's: small filament lamps and valves
+   behind glass. The display's lettering is that colour. So is the
+   light in places no real unit could put a lamp: it leaks from the
+   seams between the sections of the plate, it sits low in the trays
+   under the lists, a chosen row is lit from behind, the level's slot
+   and the position's slot are filled with it, and it comes up behind
+   the record while something plays.
+
+   Lettering is printed like a front panel: one grotesque, small
+   tracked capitals for labels, sentence case for names and titles.
+   Monospace is used inside the display and for figures. No face is
+   fetched: the player may be on a network with no way out.
+
+   Two finishes read the same names. Graphite is the one the page uses.
+   Aluminium is there for a bright room: put data-finish="aluminium" on
+   the html element. Nothing below this block names a colour of its own
+   except the record, the lamps and the display.
+
+   To change the look, change this block and the section called PLATE,
+   KEYS, TRAYS AND LAMPS at the end. */
+:root, [data-finish="graphite"] {
+  color-scheme: dark;
+  --tui-desk: #000000;
+  --tui-face: #131415;     /* the plate */
+  --tui-face-hi: #232427;  /* raised parts: key caps, thumbs */
+  --tui-well: #0a0b0c;     /* recesses: trays, slots, fields */
+  --tui-ink: #ece6da;      /* printing */
+  --tui-ink-2: #a6a7a9;    /* secondary printing */
+  --tui-ink-3: #7a7c7f;    /* scales and hints */
+  --tui-cap: #e6dcc8;      /* the one contrast key on a panel: champagne */
+  --tui-cap-ink: #17181a;
+  --tui-hl: rgb(255 255 255 / 0.11);  /* catch light on a top edge */
+  --tui-sh: 0 0 0;         /* shadow colour, as channels */
+  --tui-sh-a: 0.55;
+  --tui-grain: 0.35;
+  --tui-focus: #e8e6e1;
+  --tui-rubber: #18191b;   /* a key: black rubber, cream by day */
+  --tui-lit: var(--tui-warm); /* a key's legend with its backlight on */
+}
+/* DAY. The page follows the system: aluminium with cream keys when the
+   system is set light, graphite otherwise. data-finish on the html
+   element overrides the system either way. */
+@media (prefers-color-scheme: light) {
+  :root:not([data-finish]) {
+    color-scheme: light;
+    --tui-desk: #d8d7d2; --tui-face: #e6e6e2; --tui-face-hi: #f2f2ef; --tui-well: #d3d4d0;
+    --tui-ink: #1b1c1e; --tui-ink-2: #4b4d51; --tui-ink-3: #6c6e72;
+    --tui-cap: #1e1f21; --tui-cap-ink: #efede8;
+    --tui-hl: rgb(255 255 255 / 0.9); --tui-sh: 24 25 28; --tui-sh-a: 0.24; --tui-grain: 0.5;
+    --tui-focus: #1b1c1e; --tui-rubber: #efe6d0; --tui-lit: #b3541a;
+  }
+}
+[data-finish="aluminium"] {
+  color-scheme: light;
+  --tui-rubber: #efe6d0;
+  --tui-lit: #b3541a;
+  --tui-desk: #d8d7d2;
+  --tui-face: #e6e6e2;
+  --tui-face-hi: #f2f2ef;
+  --tui-well: #d3d4d0;
+  --tui-ink: #1b1c1e;
+  --tui-ink-2: #4b4d51;
+  --tui-ink-3: #6c6e72;
+  --tui-cap: #1e1f21;
+  --tui-cap-ink: #efede8;
+  --tui-hl: rgb(255 255 255 / 0.9);
+  --tui-sh: 24 25 28;
+  --tui-sh-a: 0.24;
+  --tui-grain: 0.5;
+  --tui-focus: #1b1c1e;
+}
+:root {
+  /* Lamps and the display: the only colour, and always a signal. */
+  --tui-green: #3fa34d;
+  --tui-amber: #ffab45;
+  --tui-red: #d93a2b;
+  /* Tungsten: a small filament lamp seen through glass. It is the
+     colour of the display's lettering and of every place the plate
+     lets light out. --tui-warm-ch is the same colour as channels, for
+     a glow at part strength. */
+  --tui-warm: #ffbe6e;
+  --tui-warm-ch: 255 168 74;
+  --tui-vfd-bg: #0c0806;
+  --tui-vfd: #ffc98a;
+  --tui-vfd-dim: #a9773f;
+  --mono: "IBM Plex Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
+  --sans: "Instrument Sans", "Helvetica Neue", Helvetica, "Nimbus Sans", "Liberation Sans", Arial, system-ui, sans-serif;
+  /* Every movement on the page uses one of these two. --ease leaves
+     slowly and arrives slowly; --settle overshoots a little and comes
+     back, for a dragged row that has been let go. */
+  --ease: cubic-bezier(.2, .7, .2, 1);
+  --settle: cubic-bezier(.2, 1.35, .4, 1);
+}
+:root, [data-finish] {
+  /* The three heights. Raised: light on the top edge, a tight shadow
+     under it and a soft one further down. Recessed: dark under the
+     upper wall, light on the lower wall and on the lip below the cut.
+     Pressed: a cap that now sits below the plate. */
+  --tui-raised:
+    inset 0 1px 0 var(--tui-hl),
+    0 0 0 1px rgb(var(--tui-sh) / calc(var(--tui-sh-a) * 0.35)),
+    0 1px 1.5px rgb(var(--tui-sh) / calc(var(--tui-sh-a) * 1.2)),
+    0 5px 12px -5px rgb(var(--tui-sh) / var(--tui-sh-a));
+  --tui-inset:
+    inset 0 3px 3px -2px rgb(var(--tui-sh) / calc(var(--tui-sh-a) * 2.6)),
+    inset 0 9px 12px -9px rgb(var(--tui-sh) / calc(var(--tui-sh-a) * 1.8)),
+    inset 0 0 0 1px rgb(var(--tui-sh) / calc(var(--tui-sh-a) * 0.45)),
+    inset 0 -1px 0 color-mix(in oklab, var(--tui-hl) 60%, transparent),
+    0 1px 0 var(--tui-hl),
+    0 -1px 0 rgb(var(--tui-sh) / calc(var(--tui-sh-a) * 0.35));
+  --tui-pressed:
+    inset 0 5px 5px -4px rgb(var(--tui-sh) / calc(var(--tui-sh-a) * 3)),
+    inset 4px 0 4px -4px rgb(var(--tui-sh) / calc(var(--tui-sh-a) * 1.4)),
+    inset -4px 0 4px -4px rgb(var(--tui-sh) / calc(var(--tui-sh-a) * 1.4)),
+    0 -1px 0 rgb(var(--tui-sh) / calc(var(--tui-sh-a) * 1.3)),
+    0 1px 0 var(--tui-hl);
+  --tui-well-fill: linear-gradient(to bottom, color-mix(in oklab, var(--tui-well) 86%, rgb(var(--tui-sh))), var(--tui-well) 55%);
+  /* A key is a cap on a skirt: two pixels of its side show under it. */
+  --tui-skirt: color-mix(in oklab, var(--tui-face-hi) 55%, rgb(var(--tui-sh)));
+  --tui-key: 0 2px 0 var(--tui-skirt), var(--tui-raised);
+  --tui-seam: rgb(var(--tui-sh) / calc(var(--tui-sh-a) * 1.5));
+  /* The names the layout rules below were written against. */
+  --bg: var(--tui-face);
+  --panel: var(--tui-face);
+  --raised: var(--tui-face-hi);
+  --line: color-mix(in oklab, var(--tui-ink) 12%, transparent);
+  --fg: var(--tui-ink);
+  --muted: var(--tui-ink-2);
+  --accent: var(--tui-ink);
+  --accent-fg: var(--tui-face);
+  --ok: var(--tui-green);
+  --error: var(--tui-red);
+  --key: var(--tui-face-hi);
+  --queue: var(--tui-green);
+  --pl: var(--tui-amber);
+  --room: var(--tui-green);
+  --hires: var(--tui-amber);
+  --orange: var(--tui-ink-3);
+}
+
+/* --pct is how far a slot is lit. Registered as a percentage so the
+   level's can glide between two values (see THE LEVEL, at the end). */
+@property --pct { syntax: "<percentage>"; inherits: true; initial-value: 0%; }
+@property --at { syntax: "<percentage>"; inherits: true; initial-value: 0%; }
+
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.5 var(--sans); -webkit-tap-highlight-color: transparent; overflow: hidden; }
+/* The frame is exactly the window: header and tabs at the top, the
+   player bar at the bottom, and the view in between scrolling on its
+   own. That is what lets the tag browser take the height that is really
+   there instead of a height worked out from the chrome above it. dvh
+   follows a phone's address bar; vh is the fallback. */
+main { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
+/* The page is the window, edge to edge. Views that are a block of text
+   rather than a grid of lists cap their own width and centre it, because
+   a title and an artist name stretched across a wide display is not
+   easier to read; the library does not, because three columns and a
+   track list can use every pixel there is. */
+.page > .now, .page > .modes, .page > .pane, .page > .list, .page > .crumbs, .page > .row-actions, .page > .scan, .page > .empty, .page > .note, .page > .qr {
+  width: 100%; max-width: 60rem; margin-left: auto; margin-right: auto;
+}
+
+button, input {
+  font: inherit; color: var(--fg); background: var(--raised);
+  border: 1px solid var(--line); border-radius: 8px; padding: .5rem .8rem;
+}
+button { cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+button.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); font-weight: 600; }
+button.ghost { background: transparent; color: var(--muted); border-color: transparent; }
+button:disabled { opacity: .45; cursor: default; }
+
+/* Top bar: name, connection, which renderers exist. */
+.top { flex: none; background: var(--panel); border-bottom: 1px solid var(--line); padding: calc(.5rem + env(safe-area-inset-top)) 1rem .5rem; display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; }
+.brand { display: flex; align-items: center; gap: .5rem; font: 600 1.05rem var(--mono); margin-right: auto; }
+.brand .host { color: var(--muted); font-weight: 400; font-size: .85rem; }
+.dot { width: .6rem; height: .6rem; border-radius: 50%; background: var(--error); display: inline-block; }
+.dot.on { background: var(--ok); }
+/* Reconnecting, and not yet long enough to be worth a sentence. */
+.dot.wait { background: var(--pl); animation: pulse 1s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .35; } }
+.badges { display: flex; gap: .4rem; flex-wrap: wrap; }
+.badge { font: .72rem var(--mono); color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: .1rem .55rem; }
+
+/* Tabs. */
+.tabs { display: flex; gap: .3rem; padding: .45rem 1rem 0; overflow-x: auto; flex: none; }
+.tab { background: transparent; border-color: transparent; color: var(--muted); white-space: nowrap; }
+.tab.current { color: var(--fg); border-color: var(--line); background: var(--raised); }
+
+.page { flex: 1; min-height: 0; overflow-y: auto; padding: .75rem 1rem 1rem; display: flex; flex-direction: column; gap: .75rem; }
+.empty { color: var(--muted); text-align: center; margin: 3rem auto; max-width: 24rem; display: flex; align-items: center; justify-content: center; gap: .45rem; }
+.note { color: var(--muted); font-size: .9rem; margin: 0; }
+
+/* Now playing. The text sits in .meta so the cover can sit beside the
+   whole block of it while the seek bar still runs the full width. */
+.now { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 1.25rem 1rem; display: flex; flex-direction: column; gap: .35rem; }
+.now .meta { display: flex; flex-direction: column; gap: .35rem; min-width: 0; }
+.now .title { font-size: 1.35rem; font-weight: 600; overflow-wrap: anywhere; }
+/* The cover, when the library has one beside the files. The panel keeps
+   its shape whether or not the image loads, because the image is removed
+   from the layout rather than left as a broken box. */
+.now.withart { display: grid; grid-template-columns: auto 1fr; column-gap: 1rem; align-items: start; }
+.now.withart .art { width: 6.5rem; height: 6.5rem; object-fit: cover; border-radius: 10px; background: var(--raised); box-shadow: 0 2px 10px rgba(0, 0, 0, .4); }
+.now.withart .progress { grid-column: 1 / -1; }
+@media (min-width: 40rem) {
+  .now.withart .art { width: 9rem; height: 9rem; }
+}
+.now .line, .song .line { color: var(--muted); font-size: .9rem; overflow-wrap: anywhere; }
+
+/* What a file is. The colour carries the distinction the eye is looking
+   for when picking an album: filled for anything that keeps every
+   sample, outlined for anything that threw some away. The rate badge is
+   what the decoder is producing right now, not what the file claims. */
+.fmts { display: flex; gap: .4rem; flex-wrap: wrap; margin-top: .15rem; }
+.fmt { font: 600 .72rem/1.5 var(--mono); letter-spacing: .02em; border-radius: 5px; padding: .1rem .45rem; flex: none; white-space: nowrap; }
+/* The depth and rate after the container's name. Where the row is
+   narrow they are kept only for a file beyond CD resolution, which is
+   the case where they say something the name does not. */
+.fmt .figs { display: none; margin-left: .35em; font-weight: 400; }
+.fmt.hires .figs { display: inline; }
+.fmt.hires { background: color-mix(in srgb, var(--hires) 24%, transparent); color: var(--hires); border: 1px solid color-mix(in srgb, var(--hires) 55%, transparent); }
+.fmt.lossless { background: color-mix(in srgb, var(--ok) 22%, transparent); color: var(--ok); border: 1px solid color-mix(in srgb, var(--ok) 45%, transparent); }
+.fmt.lossy { color: var(--muted); border: 1px solid var(--line); }
+.fmt.rate { color: var(--muted); border: 1px solid var(--line); font-weight: 400; }
+.progress { display: flex; align-items: center; gap: .6rem; margin-top: .6rem; font: .8rem var(--mono); color: var(--muted); }
+/* Both clocks keep one width, so the bar between them does not change
+   length as the digits do. */
+.progress .clock { flex: none; min-width: 2.8rem; }
+.progress .clock:last-child { text-align: right; }
+.progress input[type=range]:disabled { opacity: .4; cursor: default; }
+.bar { flex: 1; height: .35rem; background: var(--raised); border-radius: 999px; overflow: hidden; }
+.fill { height: 100%; background: var(--accent); }
+/* The host's seek bar replaces the plain progress bar. Same styling rules
+   as the volume bar, so both read as the same control. */
+.progress .seek { flex: 1; min-width: 0; display: flex; align-items: center; }
+.progress input[type=range] {
+  -webkit-appearance: none; appearance: none;
+  width: 100%; height: 2rem; margin: 0; padding: 0;
+  background: transparent; border: 0; touch-action: pan-y;
+}
+.progress input[type=range]::-webkit-slider-runnable-track {
+  height: .35rem; border-radius: 999px;
+  background: linear-gradient(to right, var(--accent) var(--pct), var(--raised) var(--pct));
+}
+.progress input[type=range]::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none;
+  width: 1.1rem; height: 1.1rem; border-radius: 50%;
+  background: var(--fg); border: 2px solid var(--panel);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .45);
+  margin-top: -.4rem;
+}
+.progress input[type=range]::-moz-range-track {
+  height: .35rem; border-radius: 999px;
+  background: linear-gradient(to right, var(--accent) var(--pct), var(--raised) var(--pct));
+}
+.progress input[type=range]::-moz-range-thumb {
+  width: 1.1rem; height: 1.1rem; border-radius: 50%;
+  background: var(--fg); border: 2px solid var(--panel);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .45);
+}
+.modes { display: flex; justify-content: center; gap: .5rem; flex-wrap: wrap; }
+.mode { color: var(--muted); }
+.mode.on { color: var(--fg); border-color: var(--accent); }
+/* Clear, waiting for the press that confirms it. */
+.mode.clear.armed { color: var(--error); border-color: var(--error); background: color-mix(in srgb, var(--error) 12%, transparent); }

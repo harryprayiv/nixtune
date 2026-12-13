@@ -90,15 +90,19 @@ rule = case _ of
   ClearPressed -> Deeds.clearPressed
   ClearDue press -> Deeds.clearDue press
   Voted uri id -> Deeds.voted uri id
-  FadeStop raw -> Deeds.fadeStop raw
+  LoopStepped -> Deeds.loopStepped
+  FadeStop stop -> Deeds.fadeStop stop
   GlideStepped -> Deeds.glideStepped
+  CurveGrabbed x -> Deeds.curveGrabbed x
+  CurveMoved x -> Deeds.curveMoved x
+  CurveLetGo -> Deeds.curveLetGo
   ModeToggled -> Deeds.modeToggled
   TurnOver key -> Deeds.turnOver key
-  LevelNamed raw -> Deeds.levelNamed raw
-  LevelNudged by -> Deeds.levelNudged by
-  LevelFocused -> Deeds.levelFocused
-  LevelTyped t -> Deeds.levelTyped t
-  LevelCommitted -> Deeds.levelCommitted
+  FaderGrabbed x width -> Deeds.faderGrabbed x width
+  FaderMoved x fine -> Deeds.faderMoved x fine
+  FaderLetGo -> Deeds.faderLetGo
+  FaderStepped dir -> Deeds.faderStepped dir
+  FaderWheeled px -> Deeds.faderWheeled px
   MuteToggled -> Deeds.muteToggled
   LevelDue -> Deeds.levelDue
   SeekDragged raw -> Deeds.seekDragged raw

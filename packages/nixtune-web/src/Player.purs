@@ -18,44 +18,38 @@
 -- |   seek       elapsed, the position, the length. Always drawn.
 -- |   transport  previous, play or pause, next. Always drawn. Previous
 -- |              and next skip on a press and scrub while held.
--- |   switches   shuffle, repeat, single, consume and Kissaten mode.
--- |   fades      Kissaten mode's crossfade knob, glide key and the
--- |              glide's window, only while the mode is on.
--- |   level      mute and the slider; the typed field and the steppers
--- |              join them where there is room.
+-- |   switches   shuffle, the loop button, and Kissaten mode. Consume
+-- |              is the queue's, on the Queue view (Page).
+-- |   fades      Kissaten mode's fade window, only while the mode is on.
+-- |   level      mute and the fader.
 -- |
 -- | A wide screen shows them all. A narrow one shows the first three and
 -- | ONE of the others, chosen by the small tabs beside the
--- | transport, because five switches and a slider do not fit across a
--- | phone at a size a thumb can hit. index.html does the arranging; this
--- | module draws every group every time and marks which tab is up.
+-- | transport, because the switches and a fader do not fit across a
+-- | phone at a size a thumb can hit. The stylesheet does the arranging
+-- | (css/bar.css); this module draws every group every time and marks
+-- | which tab is up.
 -- |
 -- | WHERE THE LEVEL SITS. On a phone the transport is the bottom row and
 -- | the level is two rows above it. As a home-screen app the bottom of
 -- | the page is where the system's own swipe-up gesture lives, and a
--- | slider there was fighting it. Three large buttons survive that edge;
+-- | fader there was fighting it. Three large buttons survive that edge;
 -- | a drag does not.
 -- |
 -- | THE LEVEL AND THE POSITION DO NOT LOOK ALIKE. The position is a thin
 -- | line in the accent colour with a round thumb. The level is a wedge
--- | that thickens to the right, in the text colour, with a tall bar for a
--- | thumb. Both are range inputs, so a drag, a tap and the arrow keys
--- | work on each with no geometry arithmetic and no FFI.
+-- | that thickens to the right, lit up to where the room is, with a
+-- | tall cap where the hand put it.
 -- |
 -- | NOTHING HERE CUTS. Play, pause, previous, next and a seek are sent as
 -- | Transport, SkipClick and CommitSeek, which Main passes through
 -- | Flow.soft to the deck, which crossfades them (or fades a pause to
--- | silence). The switches are sent as Command, bare, because none of
--- | them changes what is audible at the moment it is pressed.
+-- | silence). The switches go to MPD as they are, because none of them
+-- | changes what is audible at the moment it is pressed.
 -- |
 -- | A CHANGE OF TRACK is shown over the crossfade that carries it: the
 -- | record turns into the next one and the display's cells flap over to
 -- | the new title, both in the time the deck says the crossfade takes.
--- |
--- | The level's minimum is volumeFloor and not zero. Zero belongs to the
--- | mute button alone: the left edge of a range input is its minimum, and
--- | a thumb aimed at mute and landing a few pixels right once silenced
--- | the room.
 module Player
   ( playerBar
   , seekRow
@@ -70,14 +64,17 @@ import Art (artUrl)
 import Data.Array as Array
 import Data.Int (toNumber)
 import Data.Int as Int
-import Data.Number as Number
+import Data.Maybe (Maybe(..), fromMaybe, isJust, maybe)
 import Data.String (joinWith)
-import Data.Maybe (Maybe(..), fromMaybe, maybe)
+import Fader as Fader
 import Glides (glidePoints, glideTitle)
 import Halogen as H
 import Halogen.HTML as HH
 import Halogen.HTML.Events as HE
 import Halogen.HTML.Properties as HP
+import Halogen.HTML.Properties.ARIA as ARIA
+import Led (ledMorph, ledText)
+import Loop as Loop
 import Mpd (PlayState(..))
 import Mpd as Mpd
 import Types
@@ -92,13 +89,9 @@ import Types
   , maxVolumeOf
   , shownVolume
   , soundingVolume
-  , volumeFloor
-  , volumeStep
   )
-import Led (ledMorph, ledText)
 import Ui (classes, cls, gradeBadge, icon, iconSized)
 import Web.Event.Event (EventType(..))
-import Web.UIEvent.KeyboardEvent as KE
 
 playerBar :: forall m. State -> H.ComponentHTML Action () m
 playerBar st =
@@ -116,66 +109,67 @@ playerBar st =
     TabKiss | st.albumMode -> "tab-kiss"
     _ -> "tab-volume"
 
--- | Kissaten mode's controls, in the bar beside the switches while the
--- | mode is on: a knob with a key in its middle, a small display, and
--- | the glide's window.
+-- | Kissaten mode's fade window, in the bar beside the switches while
+-- | the mode is on. One window, two settings, each with its own gesture:
 -- |
--- | THE KNOB is how long a crossfade takes: a skip, a seek, a new queue,
--- | and one track's end running into the next, all in equal power. It
--- | has stops and rests nowhere between them (Types.kissFades): close
--- | together at the short end and further apart toward the long end. It
--- | is a range input over the stops with a dial drawn under it, so a
--- | drag, a tap and the arrow keys all move it one stop at a time. The
--- | seconds are in the glass beside it.
+-- |   A CLICK steps the glide: how the level moves when it is changed
+-- |   (sneak, straight, ease, settle, linger; Glides). Its shape is the
+-- |   curve drawn in the window and its name is in the window's corner.
+-- |   The light behind the fader has the same outline.
 -- |
--- | THE KEY IN ITS MIDDLE steps to the next glide: how the level moves
--- | when it is changed (sneak, straight, ease, settle, linger, Glides).
+-- |   A SIDEWAYS DRAG sets the crossfade: how long a skip, a seek, a new
+-- |   queue, and one track's end running into the next take. It has
+-- |   stops (Types.kissFades), close together at the short end and
+-- |   further apart toward the long end, and the drag moves one stop
+-- |   for every Fader.stopPx it travels, from where it was. The line
+-- |   under the curve is how far along the stops it is, and the seconds
+-- |   are in the window's other corner.
 -- |
--- | THE WINDOW shows the glide, level against time, with its name. The
--- | light behind the fader has the same outline and changes with it.
+-- | The two are not one thing. The glide shapes changes of level only;
+-- | a crossfade is always equal power, whatever the glide (Glides). The
+-- | window puts them together because both are how gently Kissaten mode
+-- | moves.
+-- |
+-- | Keys, with the window focused: left and right step the crossfade,
+-- | Enter and space step the glide.
 fades :: forall m. State -> H.ComponentHTML Action () m
 fades st =
   HH.div [ cls "pb-kiss" ]
-    [ HH.div [ cls "knob" ]
-        [ HH.span [ cls "dial", HP.style ("--turn:" <> show turn <> "deg") ] [ HH.span [ cls "tick" ] [] ]
-        , HH.input
-            [ HP.type_ HP.InputRange
-            , HP.min 0.0
-            , HP.max (toNumber last)
-            , HP.step (HP.Step 1.0)
-            , HP.value (show stop)
-            , HP.title ("Crossfade: " <> seconds <> " seconds. Drag, or use the arrow keys.")
-            , HE.onValueInput SetKissFade
-            ]
-        , HH.button
-            [ cls "hub"
-            , HP.title ("How the level moves: " <> glideTitle st.kiss.glide <> ". Press for the next.")
-            , HE.onClick \_ -> CycleGlide
-            ]
-            [ iconSized "sm" "blend" ]
-        ]
-    , HH.span [ cls "reading" ] [ HH.text seconds ]
-    , HH.button
-        [ cls "curve"
-        , HP.title ("How the level moves when it is changed: " <> glideTitle st.kiss.glide <> ". Press for the next.")
-        , HE.onClick \_ -> CycleGlide
+    [ HH.div
+        [ classes ([ "curve" ] <> (if isJust st.curve then [ "held" ] else []))
+        , HP.tabIndex 0
+        , ARIA.role "slider"
+        , ARIA.label "Crossfade length and glide"
+        , ARIA.valueMin "0"
+        , ARIA.valueMax (show last)
+        , ARIA.valueNow (show stop)
+        , ARIA.valueText (seconds <> " seconds, " <> st.kiss.glide)
+        , HP.title ("Crossfade " <> seconds <> " s, drag sideways to change. Glide: " <> glideTitle st.kiss.glide <> ". Click for the next.")
+        , HE.handler (EventType "pointerdown") GrabCurve
+        , HE.onKeyDown CurveKey
         ]
         [ HH.span [ cls "trace", HP.style ("clip-path:polygon(" <> outline <> ")") ] []
+        , HH.span [ cls "stops" ] (map tick (Array.range 0 last))
+        , HH.span [ cls "length", HP.style ("width:" <> show length <> "%") ] []
         , HH.span [ cls "name" ] [ HH.text st.kiss.glide ]
+        , HH.span [ cls "secs" ] [ HH.text seconds ]
         ]
     ]
   where
   last = Array.length kissFades - 1
   stop = kissStop st.kiss.fade
-  turn = -135.0 + 270.0 * toNumber stop / toNumber (max 1 last)
+  -- How far along the stops the crossfade is: the line's length, and
+  -- how wide the curve is drawn above it.
+  length = 100.0 * toNumber (stop + 1) / toNumber (last + 1)
+  tick i = HH.span [ cls "tick", HP.style ("left:" <> show (100.0 * toNumber (i + 1) / toNumber (last + 1)) <> "%") ] []
   seconds =
     let
       whole = st.kiss.fade / 1000
       part = (st.kiss.fade `mod` 1000) / 10
     in
       show whole <> (if part == 0 then "" else "." <> (if part `mod` 10 == 0 then show (part / 10) else show part))
-  point p = show (p.x * 100.0) <> "% " <> show ((1.0 - p.y) * 100.0) <> "%"
-  outline = joinWith "," ([ "0% 100%" ] <> map point (glidePoints st.kiss.glide) <> [ "100% 100%" ])
+  point p = show (p.x * length) <> "% " <> show ((1.0 - p.y) * 100.0) <> "%"
+  outline = joinWith "," ([ "0% 100%" ] <> map point (glidePoints st.kiss.glide) <> [ show length <> "% 100%" ])
 
 -- | What is playing: the record (Page.record), a plain black sleeve when
 -- | the library has no cover, so the text beside it never shifts; the
@@ -277,15 +271,15 @@ qualityBadges st = case st.current of
     Just s | isStream s.file -> st.status.bitrate
     _ -> Nothing
 
--- | The two tabs a narrow screen chooses between the level and the
--- | switches with. Hidden where both fit.
+-- | The tabs a narrow screen chooses between the level, the switches
+-- | and the fade window with. Hidden where everything fits.
 tabs :: forall m. State -> H.ComponentHTML Action () m
 tabs st =
   HH.div [ cls "pb-tabs" ]
     ( [ tab TabVolume "level" "Show the level"
-      , tab TabModes "sliders" "Show shuffle, repeat, single, consume and Kissaten mode"
+      , tab TabModes "sliders" "Show shuffle, the loop and Kissaten mode"
       ]
-        <> (if st.albumMode then [ tab TabKiss "blend" "Show the fade time and the fade's shape" ] else [])
+        <> (if st.albumMode then [ tab TabKiss "blend" "Show the crossfade and the glide" ] else [])
     )
   where
   shownTab = if st.barTab == TabKiss && not st.albumMode then TabVolume else st.barTab
@@ -340,36 +334,41 @@ transport st =
   playGlyph = if st.status.state == Playing then "pause" else "play"
   playTitle = if st.status.state == Playing then "Pause" else "Play"
 
--- | The playback switches. Four are MPD's own state, which every page
--- | sees and any page can change. The fifth, Kissaten mode, is the
--- | deck's, and every page sees it too: it changes what an add from the
--- | library sends (Album), slows the level, lengthens the fades, and
--- | opens the fade controls.
+-- | The playback switches: shuffle, the loop, and Kissaten mode.
 -- |
--- | Consume is the open mouth: each track is eaten off the queue as it
--- | finishes.
+-- | Shuffle is MPD's random switch. The loop is one button for MPD's
+-- | repeat and single together, stepping through off, the queue, this
+-- | track, and stop after this track (Loop); it is lit for any of them
+-- | but off, and its glyph says which. Every page sees both, and any
+-- | page can change them.
+-- |
+-- | Kissaten mode is the deck's, and every page sees it too: it changes
+-- | what an add from the library sends (Album), slows the level,
+-- | lengthens the fades, and opens the fade window.
 switches :: forall m. State -> H.ComponentHTML Action () m
 switches st =
   HH.div [ cls "pb-switches" ]
-    [ mpd "shuffle" "Shuffle" "random" st.status.random
-    , mpd "repeat" "Repeat the queue" "repeat" st.status.repeat
-    , mpd "single" "Single: stop after this track, or repeat it when Repeat is on" "single" st.status.single
-    , mpd "pacman" "Consume: each track leaves the queue once it has played" "consume" st.status.consume
+    [ HH.button
+        [ classes ([ "sw" ] <> (if st.status.random then [ "on" ] else []))
+        , HP.title ("Shuffle" <> (if st.status.random then " (on)" else " (off)"))
+        , HE.onClick \_ -> Command ("random " <> (if st.status.random then "0" else "1"))
+        ]
+        [ icon "shuffle" ]
+    , HH.button
+        [ classes ([ "sw", "loop" ] <> (if loop == Loop.LoopOff then [] else [ "on" ]))
+        , HP.title (Loop.title loop)
+        , HE.onClick \_ -> StepLoop
+        ]
+        [ icon (Loop.glyph loop) ]
     , HH.button
         [ classes ([ "sw" ] <> (if st.albumMode then [ "on" ] else []))
-        , HP.title "Kissaten mode: adds from the library go in as whole albums, each track once, its best copy, in playing order; the level follows the fader slowly; and a change of track fades out and in. Its two knobs open above the bar."
+        , HP.title "Kissaten mode: adds from the library go in as whole albums, each track once, its best copy, in playing order; the level follows the fader slowly; and a change of track fades out and in. Its fade window opens in the bar."
         , HE.onClick \_ -> ToggleAlbumMode
         ]
         [ icon "album" ]
     ]
   where
-  mpd glyph title command on =
-    HH.button
-      [ classes ([ "sw" ] <> (if on then [ "on" ] else []))
-      , HP.title (title <> (if on then " (on)" else " (off)"))
-      , HE.onClick \_ -> Command (command <> " " <> (if on then "0" else "1"))
-      ]
-      [ icon glyph ]
+  loop = Loop.loopOf st.status
 
 -- | Elapsed, the bar, and the length. For the host the bar seeks: the
 -- | drag is held in seekDraft so the one-second tick does not move the
@@ -417,21 +416,37 @@ seekRow st =
     | streaming && s.state /= Stopped = "live"
     | otherwise = Mpd.clock 0.0
 
--- | The level. A host with no mixer at all (the null output profile)
--- | gets an empty group here, and the bar's other groups keep their
--- | places.
+-- | The level: mute and the fader. A host with no mixer at all (the
+-- | null output profile) gets an empty group here, and the bar's other
+-- | groups keep their places.
+-- |
+-- | THE FADER is drawn, not a range input, because a range input jumps
+-- | to wherever it is touched, and that is the one thing a level in a
+-- | room full of people must never do. It moves by how far it is
+-- | dragged, by a finger, a mouse or a pen alike, from wherever the
+-- | press lands, and goes on following the pointer outside it until it
+-- | is let go (Fader). Shift held makes a mouse drag fine. A mouse wheel
+-- | or a trackpad steps it, so do the arrow keys with it focused, and
+-- | its travel is in decibels under the host's ceiling, so every part
+-- | of it is a usable level.
+-- |
+-- | What is drawn: the wedge, thickening to the right, lit up to the
+-- | level that is sounding; the cap, where the hand put it, which the
+-- | light trails and catches up with; and the ruler under it, a mark
+-- | every 6 dB. The wedge's outline follows the glide chosen in
+-- | Kissaten mode, a straight taper otherwise.
+-- |
+-- | The fader's floor is above zero. Zero belongs to the mute button
+-- | alone, which remembers what to come back to.
 level :: forall m. State -> H.ComponentHTML Action () m
 level st = case shownVolume st of
   Nothing -> HH.div [ cls "pb-level none" ] []
   Just v ->
     let
-      -- v is what was asked for and is where the cap sits. at is what
-      -- is sounding: the wedge is lit up to it and the figures count
-      -- it, so a change is seen creeping toward the cap.
       at = fromMaybe v (soundingVolume st)
-      pct =
-        if span > 0 then clamp 0.0 100.0 (toNumber (max volumeFloor at - volumeFloor) / toNumber span * 100.0)
-        else 0.0
+      lit = 100.0 * Fader.positionOf top at
+      cap = Fader.positionOf top v
+      decibels = Int.round (Fader.dbOf v)
     in
       HH.div [ cls "pb-level" ]
         [ HH.button
@@ -440,55 +455,28 @@ level st = case shownVolume st of
             , HE.onClick \_ -> ToggleMute
             ]
             [ icon (if v == 0 then "mute" else "vol") ]
-        -- --pct is set on the slot so the wedge drawn behind the input
-        -- and the input itself read the same figure.
-        , HH.div [ cls "slot", HP.style ("--pct:" <> show pct <> "%") ]
+        , HH.div
+            [ classes ([ "slot" ] <> (if isJust st.fader then [ "held" ] else []))
+            , HP.style ("--pct:" <> show lit <> "%;--cap:" <> show cap)
+            , HP.tabIndex 0
+            , ARIA.role "slider"
+            , ARIA.label "Level"
+            , ARIA.valueMin "0"
+            , ARIA.valueMax (show top)
+            , ARIA.valueNow (show v)
+            , ARIA.valueText (if v == 0 then "muted" else show decibels <> " dB")
+            , HP.title (if v == 0 then "Muted" else "Level " <> show decibels <> " dB. Drag, scroll or use the arrow keys; hold shift for a fine drag.")
+            , HE.handler (EventType "pointerdown") GrabFader
+            , HE.handler (EventType "wheel") FaderWheel
+            , HE.onKeyDown FaderKey
+            ]
             [ HH.div [ cls "wedge", HP.style ("clip-path:polygon(" <> wedge <> ")") ] []
-            , HH.div [ cls "ruler" ] (Array.mapMaybe mark decibels)
-            , HH.input
-                [ HP.type_ HP.InputRange
-                , HP.min (toNumber volumeFloor)
-                , HP.max (toNumber top)
-                , HP.step (HP.Step 1.0)
-                , HP.value (show (max volumeFloor v))
-                , HP.title ("Volume: " <> show v)
-                , HE.onValueInput SetVolume
-                ]
-            ]
-        , HH.input
-            [ cls "typed"
-            , HP.type_ HP.InputNumber
-            , HP.min 0.0
-            , HP.max (toNumber top)
-            , HP.step (HP.Step 1.0)
-            -- While the field has focus it shows what is being typed, so
-            -- a report from MPD landing between keystrokes cannot
-            -- rewrite it.
-            , HP.value (fromMaybe (show at) st.volText)
-            , HP.title "Type a level"
-            , HE.onFocus \_ -> VolumeFocus
-            , HE.onValueInput VolumeText
-            , HE.onKeyDown (KE.key >>> VolumeKey)
-            , HE.onBlur \_ -> CommitVolume
-            ]
-        , HH.div [ cls "steps" ]
-            [ HH.button
-                [ HP.title ("Louder by " <> show volumeStep)
-                , HP.disabled (v >= top)
-                , HE.onClick \_ -> Nudge volumeStep
-                ]
-                [ iconSized "sm" "plus" ]
-            , HH.button
-                [ HP.title ("Quieter by " <> show volumeStep)
-                , HP.disabled (v <= volumeFloor)
-                , HE.onClick \_ -> Nudge (negate volumeStep)
-                ]
-                [ iconSized "sm" "minus" ]
+            , HH.div [ cls "ruler" ] (map mark Fader.marks)
+            , HH.div [ cls "cap" ] []
             ]
         ]
   where
   top = maxVolumeOf st
-  span = top - volumeFloor
   -- The light behind the fader. Its slot runs through the middle of
   -- it, and it widens to either side of the slot along the glide chosen
   -- in Kissaten mode, a straight taper otherwise. A tenth of the height
@@ -498,15 +486,4 @@ level st = case shownVolume st of
   upper p = show (p.x * 100.0) <> "% " <> show (50.0 - half p) <> "%"
   lower p = show (p.x * 100.0) <> "% " <> show (50.0 + half p) <> "%"
   wedge = joinWith "," (map upper shape <> map lower (Array.reverse shape))
-  -- The ruler under the fader: a line at each of these levels below
-  -- full, in decibels. MPD's scale is 10^(dB/60), so even steps of
-  -- loudness crowd toward the loud end, which is what the lines show.
-  -- No figures: the spacing is the information.
-  decibels = [ 0, 3, 6, 9, 12, 15, 18, 24, 30, 36, 42, 48, 60 ]
-  mark db =
-    let
-      level' = 100.0 * Number.pow 10.0 (negate (toNumber db) / 60.0)
-      at = (level' - toNumber volumeFloor) / toNumber (max 1 span) * 100.0
-    in
-      if at < 0.0 || at > 100.0 then Nothing
-      else Just (HH.span [ classes ([ "mark" ] <> (if db `mod` 6 == 0 then [ "major" ] else [])), HP.style ("left:" <> show at <> "%") ] [])
+  mark m = HH.span [ classes ([ "mark" ] <> (if m.major then [ "major" ] else [])), HP.style ("left:" <> show (m.at * 100.0) <> "%") ] []

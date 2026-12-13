@@ -7,6 +7,7 @@
 -- | functions only read a complete block.
 module Mpd
   ( PlayState(..)
+  , Single(..)
   , Quality(..)
   , Format
   , Status
@@ -59,6 +60,14 @@ data PlayState = Playing | Paused | Stopped
 
 derive instance eqPlayState :: Eq PlayState
 
+-- | MPD's single switch, which has three settings, not two: off; on,
+-- | where the player stops after every track (or repeats it, with
+-- | repeat on); and once, where it stops after the track that is
+-- | playing and then turns itself off.
+data Single = SingleOff | SingleOn | SingleOnce
+
+derive instance eqSingle :: Eq Single
+
 -- | Whether a file keeps every sample it started with. Decided from the
 -- | container, which is all the page has: MPD's own quality figures are
 -- | about what the decoder is handing the DAC, not about the file.
@@ -82,7 +91,7 @@ type Status =
   , queueLength :: Int
   , random :: Boolean
   , repeat :: Boolean
-  , single :: Boolean
+  , single :: Single
   , consume :: Boolean
   -- Seconds of crossfade between one track and the next; 0 is none.
   , xfade :: Int
@@ -105,7 +114,7 @@ emptyStatus =
   , queueLength: 0
   , random: false
   , repeat: false
-  , single: false
+  , single: SingleOff
   , consume: false
   , xfade: 0
   , updating: false
@@ -182,7 +191,10 @@ parseStatus ls =
   , queueLength: fromMaybe 0 (lookup "playlistlength" ps >>= fromString)
   , random: lookup "random" ps == Just "1"
   , repeat: lookup "repeat" ps == Just "1"
-  , single: lookup "single" ps == Just "1"
+  , single: case lookup "single" ps of
+      Just "1" -> SingleOn
+      Just "oneshot" -> SingleOnce
+      _ -> SingleOff
   , consume: lookup "consume" ps == Just "1"
   , xfade: fromMaybe 0 (lookup "xfade" ps >>= fromString)
   , updating: lookup "updating_db" ps /= Nothing

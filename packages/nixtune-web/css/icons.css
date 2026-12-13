@@ -1,0 +1,94 @@
+/* ============================================================
+   ICONS
+   ============================================================
+   Every glyph on the page is an SVG drawn here and painted with
+   currentColor through a CSS mask, so it inherits the button's colour and
+   is exactly the same size in every browser. Emoji were doing neither: a
+   platform picks its own glyph, its own advance width and its own
+   baseline for them, which is what made the speaker shift in place
+   whenever it was redrawn. */
+.i { display: inline-block; width: 1.35rem; height: 1.35rem; flex: none; background: currentColor; -webkit-mask: var(--i) center / contain no-repeat; mask: var(--i) center / contain no-repeat; }
+.i.sm { width: 1.05rem; height: 1.05rem; }
+.i.lg { width: 1.7rem; height: 1.7rem; }
+.i-vol { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 9h3l5-4v14l-5-4H4z' fill='%23000'/%3E%3Cpath d='M16.5 8.8a4.6 4.6 0 0 1 0 6.4'/%3E%3Cpath d='M19.3 6a8.5 8.5 0 0 1 0 12'/%3E%3C/svg%3E"); }
+.i-mute { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 9h3l5-4v14l-5-4H4z' fill='%23000'/%3E%3Cpath d='M16.5 9.5l5 5M21.5 9.5l-5 5'/%3E%3C/svg%3E"); }
+.i-prev { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23000' stroke='%23000' stroke-width='2' stroke-linejoin='round'%3E%3Cpath d='M19 5l-9 7 9 7z'/%3E%3Cpath d='M6 5v14' stroke-linecap='round'/%3E%3C/svg%3E"); }
+.i-next { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23000' stroke='%23000' stroke-width='2' stroke-linejoin='round'%3E%3Cpath d='M5 5l9 7-9 7z'/%3E%3Cpath d='M18 5v14' stroke-linecap='round'/%3E%3C/svg%3E"); }
+.i-play { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23000' stroke='%23000' stroke-width='2' stroke-linejoin='round'%3E%3Cpath d='M7 4.5l12 7.5-12 7.5z'/%3E%3C/svg%3E"); }
+.i-pause { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23000'%3E%3Crect x='6.5' y='5' width='3.8' height='14' rx='1.2'/%3E%3Crect x='13.7' y='5' width='3.8' height='14' rx='1.2'/%3E%3C/svg%3E"); }
+.i-stop { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23000'%3E%3Crect x='6' y='6' width='12' height='12' rx='1.6'/%3E%3C/svg%3E"); }
+.i-plus { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round'%3E%3Cpath d='M12 5v14M5 12h14'/%3E%3C/svg%3E"); }
+.i-minus { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round'%3E%3Cpath d='M5 12h14'/%3E%3C/svg%3E"); }
+.i-x { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.2' stroke-linecap='round'%3E%3Cpath d='M6 6l12 12M18 6L6 18'/%3E%3C/svg%3E"); }
+.i-up { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 14.5l6-6 6 6'/%3E%3C/svg%3E"); }
+.i-down { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9.5l6 6 6-6'/%3E%3C/svg%3E"); }
+.i-grip { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23000'%3E%3Ccircle cx='9' cy='6' r='1.7'/%3E%3Ccircle cx='15' cy='6' r='1.7'/%3E%3Ccircle cx='9' cy='12' r='1.7'/%3E%3Ccircle cx='15' cy='12' r='1.7'/%3E%3Ccircle cx='9' cy='18' r='1.7'/%3E%3Ccircle cx='15' cy='18' r='1.7'/%3E%3C/svg%3E"); }
+.i-folder { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linejoin='round'%3E%3Cpath d='M3 6.5h6l2 2.5h10v9.5H3z'/%3E%3C/svg%3E"); }
+.i-disc { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Ccircle cx='12' cy='12' r='1.6' fill='%23000'/%3E%3C/svg%3E"); }
+.i-album { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Ccircle cx='12' cy='12' r='2.8'/%3E%3Cpath d='M12 6.2a5.8 5.8 0 0 1 5.8 5.8'/%3E%3C/svg%3E"); }
+.i-shuffle { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 7h3c4 0 5 10 9 10h5.5M17.5 14l3 3-3 3'/%3E%3Cpath d='M3 17h3c1.3 0 2.3-1 3.1-2.3M12.2 9.3C13 8 14 7 15 7h5.5M17.5 4l3 3-3 3'/%3E%3C/svg%3E"); }
+.i-repeat { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 11.5V10a4 4 0 0 1 4-4h11.5M16.5 3l3 3-3 3'/%3E%3Cpath d='M20 12.5V14a4 4 0 0 1-4 4H4.5M7.5 21l-3-3 3-3'/%3E%3C/svg%3E"); }
+.i-single { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 11.5V10a4 4 0 0 1 4-4h11.5M16.5 3l3 3-3 3'/%3E%3Cpath d='M20 12.5V14a4 4 0 0 1-4 4H4.5M7.5 21l-3-3 3-3'/%3E%3Cpath d='M11 10.6l1.6-1v5.2'/%3E%3C/svg%3E"); }
+.i-stopafter { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23000' stroke='%23000' stroke-width='2' stroke-linejoin='round'%3E%3Cpath d='M4.5 6l9 6-9 6z'/%3E%3Crect x='16.5' y='6' width='3' height='12' rx='.6' stroke='none'/%3E%3C/svg%3E"); }
+.i-pacman { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23000'%3E%3Cpath d='M11.5 12l6.4-6.6a9.2 9.2 0 1 0 0 13.2z'/%3E%3Ccircle cx='20.3' cy='12' r='1.7'/%3E%3C/svg%3E"); }
+.i-level { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round'%3E%3Cpath d='M5 18v-2.5M10 18v-5.5M15 18V9.5M20 18V6'/%3E%3C/svg%3E"); }
+.i-rew { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23000'%3E%3Cpath d='M11.5 6l-8.5 6 8.5 6zM21.5 6L13 12l8.5 6z'/%3E%3C/svg%3E"); }
+.i-ff { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23000'%3E%3Cpath d='M12.5 6l8.5 6-8.5 6zM2.5 6L11 12l-8.5 6z'/%3E%3C/svg%3E"); }
+.i-sliders { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 7h8M16 7h4M4 17h2M10 17h10'/%3E%3Ccircle cx='14' cy='7' r='2'/%3E%3Ccircle cx='8' cy='17' r='2'/%3E%3C/svg%3E"); }
+.i-reset { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12a7 7 0 1 0 2.2-5.1'/%3E%3Cpath d='M4.5 4.5v4.6h4.6'/%3E%3C/svg%3E"); }
+.i-genre { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 12.2V4.5h7.7l9.3 9.3-7.7 7.7z'/%3E%3Ccircle cx='8' cy='9' r='1.2' fill='%23000'/%3E%3C/svg%3E"); }
+.i-artist { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='8' r='3.6'/%3E%3Cpath d='M4.5 20c.8-4 3.8-6 7.5-6s6.7 2 7.5 6'/%3E%3C/svg%3E"); }
+.i-lossless { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 12h2l2-5 3 11 3-14 3 14 2.5-6h3.5'/%3E%3C/svg%3E"); }
+.i-rooms { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3.5' y='4' width='7' height='16' rx='1.5'/%3E%3Ccircle cx='7' cy='14.5' r='1.8'/%3E%3Crect x='13.5' y='4' width='7' height='16' rx='1.5'/%3E%3Ccircle cx='17' cy='14.5' r='1.8'/%3E%3C/svg%3E"); }
+.i-check { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12.5l4.5 4.5L19 7.5'/%3E%3C/svg%3E"); }
+.i-saved { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7 4h10v16l-5-3.6L7 20z'/%3E%3C/svg%3E"); }
+.i-toqueue { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 12h9M8.5 8l4 4-4 4M16 6h5M16 12h5M16 18h5'/%3E%3C/svg%3E"); }
+.i-fromqueue { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 6h5M3 12h5M3 18h5M11.5 12h9M16.5 8l4 4-4 4'/%3E%3C/svg%3E"); }
+.i-blend { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M3 17.5c7 0 11-11 18-11M3 6.5c7 0 11 11 18 11'/%3E%3C/svg%3E"); }
+.i-list { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M4 7h16M4 12h16M4 17h10'/%3E%3C/svg%3E"); }
+
+/* Lists: the queue, the library, the stations. */
+.list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: .35rem; }
+.list li { display: flex; align-items: center; gap: .4rem; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: .25rem .25rem .25rem .5rem; }
+.list li.current { border-color: var(--accent); }
+.list .grow { flex: 1; text-align: left; background: transparent; border-color: transparent; padding: .5rem .4rem; min-width: 0; }
+.list .title { overflow-wrap: anywhere; }
+.rowicon { display: inline-flex; align-items: center; vertical-align: -.22rem; margin-right: .45rem; color: var(--muted); }
+.list .time { font: .8rem var(--mono); color: var(--muted); }
+.row-actions { display: flex; gap: .5rem; justify-content: flex-end; align-items: center; flex-wrap: wrap; }
+/* The heading says what the filter is, which with several columns
+   picked is longer than a phone is wide. It takes its own line there
+   rather than squeezing the buttons into two words each. */
+.row-actions .crumb-static { flex: 1 1 100%; min-width: 0; }
+@media (min-width: 34rem) { .row-actions .crumb-static { flex: 0 1 auto; } }
+
+/* Queue rows. The two arrows sit together on the left as one compact
+   column, so reordering is a thumb's width and never near the remove
+   button. A row the player has already passed is dimmed and struck
+   through, and stays in the queue until the queue is cleared. */
+/* The handle. One control for both ways of reordering: drag it with a
+   finger or a mouse, or give it focus and press the arrow keys.
+   touch-action none is what stops a drag on a phone being read as a
+   scroll of the page underneath. */
+.grip { flex: none; width: 2.6rem; height: 2.9rem; padding: 0; border-radius: 6px; display: flex; align-items: center; justify-content: center; color: var(--muted); background: transparent; border-color: transparent; cursor: grab; touch-action: none; }
+.grip:hover { background: var(--raised); border-color: var(--line); color: var(--fg); }
+.list li.held .grip { cursor: grabbing; }
+
+/* While a row is held the others slide out of its way. The held row
+   itself gets no transition: it has to track the finger exactly, and a
+   transition on it would lag by exactly its own duration. */
+/* The curve overshoots a little and settles, so a row that steps aside
+   reads as pushed and not as teleported. */
+.list li { transition: transform 200ms cubic-bezier(.2, 1.35, .4, 1), box-shadow 120ms ease; }
+.list.dragging li { user-select: none; -webkit-user-select: none; }
+.list li.held { transition: box-shadow 120ms ease; position: relative; z-index: 3; border-color: var(--tone, var(--accent)); background: var(--raised); box-shadow: 0 12px 30px rgba(0, 0, 0, .5); }
+@media (prefers-reduced-motion: reduce) {
+  .list li { transition: none; }
+}
+
+.list li.past { opacity: .5; }
+.list li.past .title { text-decoration: line-through; }
+.list li .icon-btn { padding: .5rem; display: flex; align-items: center; justify-content: center; }
+.crumbs { display: flex; flex-wrap: wrap; gap: .25rem; align-items: center; }
+.crumb { background: transparent; border-color: transparent; color: var(--accent); padding: .25rem .4rem; }
+.crumb + .crumb::before { content: "/"; color: var(--muted); margin-right: .4rem; }

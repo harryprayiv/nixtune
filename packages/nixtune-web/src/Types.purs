@@ -52,8 +52,9 @@ data Dest = ToQueue | ToPlaylist String
 
 derive instance eqDest :: Eq Dest
 
--- | Which of the bar's two folding groups a narrow screen shows: the
--- | level, or the playback switches. A wide screen shows both.
+-- | Which of the bar's folding groups a narrow screen shows: the level,
+-- | the playback switches, or, in Kissaten mode, the fade window. A wide
+-- | screen shows them all.
 data BarTab = TabVolume | TabModes | TabKiss
 
 derive instance eqBarTab :: Eq BarTab
@@ -75,6 +76,17 @@ type Hold = { dir :: Int, press :: Int, seeking :: Boolean, steps :: Int }
 -- |   cutting   whether a skip, a pause, a seek or a new queue is under
 -- |             way, or a track is still fading out
 type DeckLevel = { target :: Int, sounding :: Int, cutting :: Boolean }
+
+-- | The level's fader being dragged (Fader): where the pointer was
+-- | last, how far along the fader the drag has taken it, 0 to 1, and
+-- | how wide the fader is, measured at the press.
+type FaderDrag = { x :: Number, at :: Number, width :: Number }
+
+-- | The fade window being pressed or dragged: where the pointer went
+-- | down, the crossfade's stop at that moment, and whether it has moved
+-- | far enough to be a drag. A press that never moves is a click, which
+-- | steps the glide.
+type CurveDrag = { x :: Number, from :: Int, moved :: Boolean }
 
 -- | Which way a sound the room hears is going.
 data VoiceState = Coming | Going | Steady
@@ -427,10 +439,12 @@ type State =
   , volSending :: Boolean
   -- The level to return to when unmuting. MPD has no mute of its own.
   , volBeforeMute :: Maybe Int
-  -- What is in the typed volume field while it is being edited. Nothing
-  -- means the field shows the live level; a report from MPD arriving
-  -- mid-keystroke must not overwrite what is being typed.
-  , volText :: Maybe String
+  -- The fader being dragged, and the fade window (Fader). How far a
+  -- mouse wheel or a trackpad has scrolled over the fader since its
+  -- last step, in pixels.
+  , fader :: Maybe FaderDrag
+  , curve :: Maybe CurveDrag
+  , wheelPx :: Number
   -- The connection to nixtune-deck, when the host has one, and the level it
   -- last reported. Null in capabilities.json (the null output) means
   -- there is no deck: levels go to MPD as setvol and cuts go as they are.
@@ -633,7 +647,9 @@ initial =
   , volSent: Nothing
   , volSending: false
   , volBeforeMute: Nothing
-  , volText: Nothing
+  , fader: Nothing
+  , curve: Nothing
+  , wheelPx: 0.0
   , seekDraft: Nothing
   , deck: Nothing
   , deckLevel: Nothing
@@ -719,13 +735,17 @@ data Action
   | Tick
   | Open View
   | Command String
-  | SetVolume String
-  | Nudge Int
+  -- The loop button: the next of off, the queue, this track, and stop
+  -- after this track (Loop).
+  | StepLoop
+  -- The level's fader: pressed, dragged, let go, a notch of a mouse
+  -- wheel, a key (Fader). Mute.
+  | GrabFader Event
+  | DragFader Event
+  | DropFader
+  | FaderWheel Event
+  | FaderKey KeyboardEvent
   | ToggleMute
-  | VolumeFocus
-  | VolumeText String
-  | CommitVolume
-  | VolumeKey String
   | GrabRow Int Event
   | DragRow Event
   | DropRow
@@ -877,10 +897,13 @@ data Action
   -- A transport command: one that changes what is audible, and so goes
   -- to the deck as a cut. Command is for the ones that do not.
   | Transport String
-  -- Kissaten mode's crossfade knob (the stop it is on), and the key that
-  -- steps to the next glide.
-  | SetKissFade String
-  | CycleGlide
+  -- Kissaten mode's fade window: pressed, dragged sideways to change
+  -- the crossfade, let go (a press that did not move steps the glide),
+  -- and a key on it.
+  | GrabCurve Event
+  | DragCurve Event
+  | DropCurve
+  | CurveKey KeyboardEvent
   -- The change of track the player is showing is over, by its key.
   | MorphDone Int
   | GrabCol Axis Event
@@ -998,16 +1021,6 @@ albumFetchLimit = 4000
 clearConfirmMs :: Number
 clearConfirmMs = 3000.0
 
--- | The lowest level the bar itself can reach. The bar cannot silence the
--- | player: zero belongs to the mute button, which remembers what to come
--- | back to.
-volumeFloor :: Int
-volumeFloor = 1
-
--- | What one press of a stepper moves the level by.
-volumeStep :: Int
-volumeStep = 5
-
 -- | Where unmute lands when no earlier level is remembered.
 unmuteFloor :: Int
 unmuteFloor = 20
@@ -1030,14 +1043,14 @@ kissDefault = { fade: 2500, glide: "sneak" }
 morphDefaultMs :: Int
 morphDefaultMs = 700
 
--- | The crossfade knob's stops, in milliseconds. The knob clicks from one to
--- | the next and rests nowhere between. They are closer together at
--- | the short end, where a quarter of a second is heard, and further
--- | apart at the long end, where it is not.
+-- | The crossfade's stops, in milliseconds. A drag across the fade
+-- | window steps from one to the next and rests nowhere between. They
+-- | are closer together at the short end, where a quarter of a second
+-- | is heard, and further apart at the long end, where it is not.
 kissFades :: Array Int
 kissFades = [ 500, 750, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000, 10000, 12000 ]
 
--- | The stop of the fade knob a time is on: the last stop not above it.
+-- | The stop a crossfade time is on: the last stop not above it.
 kissStop :: Int -> Int
 kissStop ms = max 0 (Array.length (Array.filter (_ <= ms) kissFades) - 1)
 

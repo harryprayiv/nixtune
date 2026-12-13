@@ -182,6 +182,20 @@ deck st =
     , nowInfo st
     ]
 
+-- | Consume, the open mouth: each track leaves the queue once it has
+-- | played. It is what the queue does with what it has played, so it is
+-- | on the queue and not in the player bar.
+consumeButton :: forall m. State -> H.ComponentHTML Action () m
+consumeButton st =
+  HH.button
+    [ classes ([ "mode", "consume" ] <> (if on then [ "on" ] else []))
+    , HP.title (if on then "Consume is on: each track leaves the queue once it has played. Press to keep them." else "Consume is off: played tracks stay in the queue. Press to have each leave once it has played.")
+    , HE.onClick \_ -> Command ("consume " <> (if on then "0" else "1"))
+    ]
+    [ icon "pacman" ]
+  where
+  on = st.status.consume
+
 -- | Clear the queue, in two presses. MPD has no undo for `clear`, and a
 -- | queue a room spent an evening building is one stray tap from gone, so
 -- | the first press arms the button and says so, and only a second press
@@ -219,7 +233,7 @@ queueView st = case st.role, st.pane of
     ]
   Host, PaneSmart -> [ PlaylistView.paneSwitch st [ RowView.lockButton st ], pane "saved" (smartView st) ]
   Host, PaneQueue ->
-    [ PlaylistView.paneSwitch st [ RowView.lockButton st, clearButton st ]
+    [ PlaylistView.paneSwitch st [ RowView.lockButton st, consumeButton st, clearButton st ]
     , HH.div [ cls "queuewide" ]
         [ deck st
         , pane "queue"

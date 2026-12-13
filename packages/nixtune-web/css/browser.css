@@ -1,0 +1,176 @@
+/* ============================================================
+   THE TAG BROWSER
+   ============================================================
+   Columns side by side on a wide screen, stacked on a phone. Each
+   column scrolls on its own and carries a letter rail once it is long
+   enough to be worth one. The rail scrolls the column to a letter; it
+   hides nothing. */
+/* The search row and the mode switch: stacked on a phone, one line
+   where the width allows, so the columns under them get the height. */
+.libtop { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1rem; }
+.libtop .search { flex: 1 1 18rem; max-width: 34rem; }
+.modeswitch { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; flex: 1 1 auto; }
+/* On the Queue view the switch is a row of the page, not a share of a
+   row, and must not take the page's spare height. */
+.page > .modeswitch { flex: none; width: 100%; max-width: 60rem; margin-left: auto; margin-right: auto; }
+.seg { display: flex; background: var(--raised); border: 1px solid var(--line); border-radius: 9px; padding: 2px; gap: 2px; }
+.segbtn { background: transparent; border-color: transparent; padding: .35rem .75rem; border-radius: 7px; color: var(--muted); }
+.segbtn.on { background: var(--panel); color: var(--fg); border-color: var(--line); }
+.grow-space { flex: 1; }
+
+/* The browser is one box: the columns, then the list the columns filter.
+   At every width it takes the height the page has left under the search
+   row and divides it, sixty to the columns and forty to the list, so
+   every height below is derived from the window rather than guessed in
+   vh. The columns take the larger share: they are where the choosing
+   happens and they hold one line per row, where the list holds two. The
+   floor keeps both usable on a short screen; below it the page scrolls. */
+/* The two shares are flex weights the page sets inline from the state
+   (Browse.split), which is what the divider under the columns changes.
+   The dividers supply the spacing between the things they separate, so
+   the boxes themselves have no gap. */
+.browser { display: flex; flex-direction: column; gap: 0; flex: 1 1 auto; min-height: 24rem; }
+.columns { display: flex; flex-direction: column; gap: .6rem; flex: 1 1 0; min-height: 7rem; }
+.divider { flex: none; position: relative; touch-action: none; user-select: none; -webkit-user-select: none; }
+.divider::after { content: ""; position: absolute; border-radius: 2px; background: var(--line); transition: background 120ms ease; }
+.divider:hover::after, .divider.held::after { background: var(--accent); }
+.divider.across { height: .9rem; cursor: row-resize; }
+.divider.across::after { left: 50%; top: 50%; width: 2.5rem; height: 3px; transform: translate(-50%, -50%); }
+.divider.upright { display: none; width: .8rem; cursor: col-resize; }
+.divider.upright::after { top: 50%; left: 50%; width: 3px; height: 2.5rem; transform: translate(-50%, -50%); }
+.col { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; flex: 1 1 0; min-width: 0; min-height: 0; }
+.colhead { display: flex; align-items: center; gap: .5rem; padding: .4rem .5rem .4rem .75rem; border-bottom: 1px solid var(--line); background: var(--raised); }
+.colname { font: 600 .78rem var(--mono); letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+.colhead .count { margin-left: auto; font: .72rem var(--mono); color: var(--muted); }
+/* The column's own clear, at the top of its scrollbar. Dim when there
+   is nothing for it to do, and still there, so it never moves. */
+.colclear { flex: none; padding: .2rem; border-radius: 6px; display: flex; background: transparent; border-color: transparent; color: var(--fg); }
+.colclear:hover { background: var(--panel); border-color: var(--line); }
+.colclear.idle { color: var(--muted); opacity: .4; }
+/* The name as tagged, beside the name an artist is filed under. */
+.val .alias { color: var(--muted); font-size: .85em; margin-left: .5rem; }
+/* How many rows of this column are picked. Beside the count rather than
+   instead of it: the count is the length of the list everywhere else on
+   the page and stays that here. */
+.chosen { font: .7rem var(--mono); color: var(--accent-fg); background: var(--accent); border-radius: 999px; padding: .05rem .5rem; white-space: nowrap; }
+/* The column's body is the one box that has a height; the list and the
+   rail both fill it. Before this the list had a height of its own and
+   the rail had the height of its 27 letters, the taller of the two set
+   the column, and on a phone that left an empty strip under the rows.
+   container-type lets the rail's letters size themselves from this
+   box's height. */
+.colbody { display: flex; flex: 1; min-height: 0; container-type: size; }
+/* Stacked, which on a phone means ONE column at a time: the one a
+   choice is being made in. Three lists down a portrait screen would put
+   the albums below a scroll of artists and the tracks below that, which
+   is not a way to pick a record. The chips above carry the choices
+   already made and go back to them. */
+.col:not(.cur) { display: none; }
+.tagcrumbs { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; margin-bottom: .5rem; }
+.tagcrumbs .crumb { background: var(--raised); border-color: var(--line); border-radius: 999px; padding: .3rem .7rem; }
+/* Only the rows in view are in the page; the rest of the column's
+   height is padding of exactly their size, above and below, so the
+   scrollbar is the true length of the list and every entry is reachable
+   by scrolling. That arithmetic needs every row to be exactly --row
+   tall, which is why a long name is cut here instead of wrapping.
+   --row is set on the list by the page from the same constant the
+   arithmetic uses (Browse.rowHeight), so the two cannot disagree. */
+/* overflow-anchor: none is load-bearing. The browser compensates for
+   content above the viewport changing height by shifting scrollTop,
+   which is precisely what the spacer above the slice does on every
+   update, so with anchoring on the column drifts and a jump from the
+   rail lands in the wrong place. */
+.vals { list-style: none; margin: 0; padding: 0; flex: 1; min-width: 0; height: 100%; overflow-y: auto; overflow-anchor: none; overscroll-behavior: contain; }
+.val { display: flex; height: var(--row); }
+.vals .spacer { display: block; flex: none; }
+.val .grow { flex: 1; height: var(--row); line-height: var(--row); text-align: left; background: transparent; border-color: transparent; border-radius: 0; padding: 0 .65rem; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.val:hover { background: var(--raised); }
+/* Selected. Several rows in a column can be, and all of them look the
+   same: there is no anchor row any more, because the columns to the
+   right are narrowed by everything selected here rather than by one
+   privileged choice. */
+.val.on { background: color-mix(in srgb, var(--accent) 18%, transparent); box-shadow: inset 2px 0 0 var(--accent); }
+/* The All row. Highlighted exactly when nothing else in the column is,
+   so a column is never without a highlighted row and clearing a choice
+   is a tap on the row that says so. */
+.val.all .grow { color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--line); }
+.val.all.on .grow { color: var(--fg); }
+/* An album's year, in a column that is in discography order. */
+.val .year { font: .72rem var(--mono); color: var(--muted); margin-right: .35rem; }
+.colhead .spin { width: .7rem; height: .7rem; }
+/* The track list is drawn a slice at a time like the columns, so a row
+   is a fixed height and a long title is cut rather than wrapped. The
+   rows sit flush with a hairline between them and NO gap: the slice
+   arithmetic takes a row to be exactly --row from the top of one to the
+   top of the next (Browse.trackHeight, set on the list by the page),
+   and the gap the other lists have would add to that and put every row
+   a little further down than the page thinks it is. */
+.trackhead { flex: none; margin-bottom: .5rem; }
+.libnote { flex: none; margin: 0 0 .5rem; }
+.tracks { gap: 0; flex: 1 1 0; min-height: 6rem; overflow-y: auto; overflow-anchor: none; overscroll-behavior: contain; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+.tracks li.song { flex: none; height: var(--row); border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; transition: none; }
+.tracks li.song:last-child { border-bottom: 0; }
+.tracks li.song .grow { min-width: 0; padding-top: .25rem; padding-bottom: .25rem; }
+.tracks .title, .tracks .line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tracks .spacer { display: block; flex: none; background: none; border: 0; padding: 0; }
+.tracks li.val.empty { border: 0; background: transparent; }
+/* A picked row. The same colour the columns use for a chosen value, so
+   "this is selected" reads the same everywhere on the page. */
+.tracks li.song.picked { background: color-mix(in srgb, var(--accent) 18%, transparent); box-shadow: inset 2px 0 0 var(--accent); }
+.tracks li.song.picked .title { font-weight: 600; }
+.tracks li.song .grow { cursor: default; }
+/* A track row. Narrow: the number, the title over one line of artist
+   and album, what the file is, the length, the plus. Wide (.table, set
+   by the page from the list's measured width): one line, a column per
+   fact, under a row of headings. Both are the same markup; .cells is a
+   block in one and a grid in the other. */
+.tracks li.song .num { flex: none; width: 1.5rem; text-align: right; font: .8rem var(--mono); color: var(--muted); }
+.tracks li.song .grow { flex: 1 1 0; }
+.tracks .cells { display: block; text-align: left; background: transparent; border-color: transparent; border-radius: 0; }
+.c-title, .c-line, .c-artist, .c-album, .c-year { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.c-title, .c-line { display: block; }
+.c-line { color: var(--muted); font-size: .85rem; }
+.c-artist, .c-album, .c-year { display: none; }
+.c-fmt { flex: none; }
+.trackcols { flex: none; display: flex; align-items: center; gap: .4rem; padding: .3rem .25rem .3rem .5rem; font: .66rem var(--mono); letter-spacing: .16em; text-transform: uppercase; color: var(--muted); border: 1px solid var(--line); border-bottom: 0; background: var(--raised); }
+.trackcols .num { flex: none; width: 1.5rem; text-align: right; }
+.trackcols .cells { flex: 1 1 0; min-width: 0; padding: 0 .8rem; }
+.trackcols .icon-btn { flex: none; width: 2.1rem; }
+.tracks.table .cells, .trackcols .cells { display: grid; grid-template-columns: minmax(0, 2.2fr) minmax(0, 1.5fr) minmax(0, 1.9fr) 3rem; column-gap: 1rem; align-items: center; }
+.tracks.table .c-artist, .tracks.table .c-album, .tracks.table .c-year, .trackcols .c-artist, .trackcols .c-album, .trackcols .c-year { display: block; }
+.tracks.table .c-artist, .tracks.table .c-album { color: var(--muted); }
+.tracks.table .c-year { font: .78rem var(--mono); color: var(--muted); }
+.tracks.table .c-line { display: none; }
+.tracks.table .c-fmt, .trackcols .c-fmt { width: 6.9rem; text-align: right; }
+.tracks.table .time, .trackcols .time { flex: none; width: 3rem; text-align: right; }
+.tracks.table li.song .grow { padding-top: 0; padding-bottom: 0; }
+.tracks.table li.song .icon-btn { padding: .3rem .5rem; }
+.tracks.table { border-top-left-radius: 0; border-top-right-radius: 0; }
+.tracks.list { user-select: none; -webkit-user-select: none; }
+.row-actions .count { font: .72rem var(--mono); color: var(--muted); }
+
+.val.on .grow { color: var(--fg); font-weight: 600; }
+.val.empty { color: var(--muted); padding: .6rem .5rem; font-size: .9rem; display: flex; align-items: center; gap: .4rem; }
+
+/* The rail. Narrow enough to sit beside the list on a phone. The page
+   draws as many letters as the column's height has room for and sets
+   --letters to how many; they share the column body's height in equal
+   parts, and the type is sized from that height (cqh) and that count,
+   capped at its normal size, so the rail always fits the column and
+   never stretches it. */
+.rail { flex: none; display: flex; flex-direction: column; padding: .25rem .2rem; border-left: 1px solid var(--line); background: var(--raised); }
+.rail button { flex: 1 1 0; min-height: 0; padding: 0; width: 1.35rem; line-height: 1; border: 0; background: transparent; color: var(--muted); font: 600 min(.62rem, calc(100cqh / (var(--letters) + 4))) var(--mono); border-radius: 3px; }
+.rail button:hover:not(:disabled) { color: var(--fg); background: var(--panel); }
+.rail button.on { color: var(--accent-fg); background: var(--accent); }
+.rail button:disabled { opacity: .25; }
+
+/* Wide enough for the columns to sit side by side, so every one of
+   them is drawn and the chips are redundant. */
+@media (min-width: 46rem) {
+  .columns { flex-direction: row; align-items: stretch; gap: 0; }
+  .divider.upright { display: block; }
+  .col:not(.cur) { display: flex; }
+  .tagcrumbs { display: none; }
+  .val .grow { padding: 0 .75rem; }
+  .fmt .figs { display: inline; }
+}

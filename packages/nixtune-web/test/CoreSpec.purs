@@ -15,6 +15,7 @@ import Effect (Effect)
 import Effect.Exception (throw)
 import Mpd (PlayState(..))
 import Mpd as Mpd
+import Fader as Fader
 import Browse (Axis(..), TagValue, columnOf)
 import Canon as Canon
 import Data.Tuple (Tuple(..))
@@ -535,26 +536,69 @@ cases =
     in
       check "a vote is counted once a listener" (length (sent one) == 1 && null (sent again))
   , let
-      r = step (FadeStop "3") (withDeck host)
-      off = step (FadeStop "99") (withDeck host)
+      r = step (FadeStop 3) (withDeck host)
+      off = step (FadeStop 99) (withDeck host)
+      same = step (FadeStop 5) (withDeck host)
     in
-      check "the fade knob's stop is a time, told to the deck; a stop it does not have is nothing" (r.state.kiss.fade == 1500 && toDeck r == [ "fade 1500" ] && not off.changed && null (toDeck off))
+      check "a crossfade stop is a time, told to the deck; a stop it does not have, or the one it is on, is nothing" (r.state.kiss.fade == 1500 && toDeck r == [ "fade 1500" ] && not off.changed && null (toDeck off) && null (toDeck same))
+  , let
+      st = withDeck host
+      click = run [ CurveGrabbed 100.0, CurveMoved 104.0, CurveLetGo ] st
+      drag = run [ CurveGrabbed 100.0, CurveMoved 112.0, CurveMoved 124.0, CurveMoved 136.0, CurveLetGo ] st
+      back = run [ CurveGrabbed 100.0, CurveMoved 76.0, CurveMoved 52.0, CurveMoved (-400.0), CurveLetGo ] st
+    in
+      check "the fade window: a press that does not move steps the glide; a drag steps the crossfade by how far it went, and stops at the ends" (toDeck click == [ "glide straight" ] && toDeck drag == [ "fade 3000", "fade 4000", "fade 5000" ] && toDeck back == [ "fade 1500", "fade 750", "fade 500" ] && isNothing drag.state.curve && drag.state.kiss.glide == "sneak")
+  , let
+      st = host { status = host.status { repeat = false, single = Mpd.SingleOff } }
+      off = step LoopStepped st
+      all = step LoopStepped st { status = st.status { repeat = true } }
+      one = step LoopStepped st { status = st.status { repeat = true, single = Mpd.SingleOn } }
+      stop = step LoopStepped st { status = st.status { single = Mpd.SingleOnce } }
+      left = step LoopStepped st { status = st.status { single = Mpd.SingleOn } }
+    in
+      check "the loop steps off, the queue, this track, stop after this track, off; both switches go together; single left on by another client reads as stop" (lists off == [ [ "repeat 1", "single 0" ] ] && lists all == [ [ "repeat 1", "single 1" ] ] && lists one == [ [ "repeat 0", "single oneshot" ] ] && lists stop == [ [ "repeat 0", "single 0" ] ] && lists left == [ [ "repeat 0", "single 0" ] ])
+  , check "MPD's single reads as three settings, oneshot among them" ((Mpd.parseStatus [ "single: oneshot" ]).single == Mpd.SingleOnce && (Mpd.parseStatus [ "single: 1" ]).single == Mpd.SingleOn && (Mpd.parseStatus [ "single: 0" ]).single == Mpd.SingleOff)
   , let
       r = step ModeToggled (withDeck host)
       alone = step ModeToggled (bare { albumMode = true, barTab = TabKiss })
     in
       check "the mode switch asks the deck and waits; with no deck it turns, and the fade tab goes with it" (toDeck r == [ "kissaten 1" ] && not r.state.albumMode && not alone.state.albumMode && alone.state.barTab == TabVolume)
   , let
-      st = withDeck host
-      r = run [ LevelNamed "40", LevelNamed "41", LevelNamed "55" ] st
+      st = (withDeck host) { deckLevel = Just { target: 20, sounding: 20, cutting: false } }
+      at = Fader.positionOf 100 20
+      r = run [ FaderGrabbed 0.0 600.0, FaderMoved 30.0 false, FaderMoved 60.0 false, FaderMoved 300.0 false, FaderLetGo ] st
       done = settle 10 r
+      want = Fader.levelAt 100 (at + 0.5)
     in
-      check "a drag of the level sends the first level named and then the last, not every one between" (toDeck r == [ "level 40" ] && toDeck done == [ "level 40", "level 55" ] && not done.state.volSending && done.state.volDraft == Just 55)
+      check "a drag of the fader moves the level by how far it went, sending the first level and then the last, not every one between" (toDeck r == [ "level " <> show (Fader.levelAt 100 (at + 0.05)) ] && toDeck done == [ "level " <> show (Fader.levelAt 100 (at + 0.05)), "level " <> show want ] && not done.state.volSending && done.state.volDraft == Just want && isNothing done.state.fader)
   , let
-      r = settle 10 (step (LevelNamed "0") (withDeck host))
-      top = settle 10 (step (LevelNamed "140") (withDeck host))
+      st = (withDeck host) { deckLevel = Just { target: 20, sounding: 20, cutting: false } }
+      r = settle 10 (run [ FaderGrabbed 450.0 600.0, FaderLetGo ] st)
     in
-      check "the bar cannot name silence, nor more than the most allowed" (toDeck r == [ "level 1" ] && toDeck top == [ "level 100" ])
+      check "a press on the fader, wherever it lands, changes nothing" (null (toDeck r) && isNothing r.state.volDraft)
+  , let
+      st = (withDeck host) { deckLevel = Just { target: 20, sounding: 20, cutting: false } }
+      down = settle 10 (run [ FaderGrabbed 300.0 600.0, FaderMoved (-5000.0) false ] st)
+      up = settle 10 (run [ FaderGrabbed 300.0 600.0, FaderMoved 5000.0 false ] st)
+      ceiling = withCatalog st
+      capped = settle 10 (run [ FaderGrabbed 300.0 600.0, FaderMoved 5000.0 false ] ceiling { caps = map (_ { maxVolume = 45 }) ceiling.caps })
+    in
+      check "the fader cannot reach silence, nor go past the ceiling" (toDeck down == [ "level " <> show (Fader.floorOf 100) ] && Fader.floorOf 100 == 10 && toDeck up == [ "level 100" ] && toDeck capped == [ "level 45" ])
+  , let
+      st = (withDeck host) { deckLevel = Just { target: 20, sounding: 20, cutting: false } }
+      coarse = settle 10 (run [ FaderGrabbed 0.0 600.0, FaderMoved 60.0 false ] st)
+      fine = settle 10 (run [ FaderGrabbed 0.0 600.0, FaderMoved 60.0 true ] st)
+    in
+      check "shift makes a drag a quarter as far" (coarse.state.volDraft == Just (Fader.levelAt 100 (Fader.positionOf 100 20 + 0.1)) && fine.state.volDraft == Just (Fader.levelAt 100 (Fader.positionOf 100 20 + 0.025)))
+  , let
+      st = (withDeck host) { deckLevel = Just { target: 20, sounding: 20, cutting: false } }
+      key = settle 10 (step (FaderStepped 1) st)
+      small = step (FaderWheeled 40.0) st
+      notch = settle 10 (run [ FaderWheeled 40.0, FaderWheeled 70.0 ] st)
+      flick = settle 10 (step (FaderWheeled (-350.0)) st)
+    in
+      check "a key or a notch steps the level; a trackpad's small scrolls add up to a step, and a long flick is a few steps, not dozens" (toDeck key == [ "level " <> show (Fader.stepped 100 1 20) ] && null (toDeck small) && small.state.wheelPx == 40.0 && toDeck notch == [ "level " <> show (Fader.stepped 100 1 20) ] && notch.state.wheelPx == 10.0 && flick.state.volDraft == Just (Fader.stepped 100 (-1) (Fader.stepped 100 (-1) (Fader.stepped 100 (-1) 20))) && flick.state.wheelPx == -50.0)
+  , check "the fader's travel is decibels: a room that sits at 20 under a ceiling of 45 is two thirds along, and the marks are evenly spaced" (Fader.positionOf 45 20 > 0.6 && Fader.positionOf 45 20 < 0.7 && Fader.levelAt 45 (Fader.positionOf 45 20) == 20 && Fader.levelAt 100 1.0 == 100 && Fader.levelAt 100 0.0 == 10 && map _.at (take 3 Fader.marks) == [ 1.0, 0.9, 0.8 ])
   , let
       st = (withDeck host) { deckLevel = Just { target: 60, sounding: 60, cutting: false } }
       mute = settle 10 (step MuteToggled st)
@@ -568,14 +612,16 @@ cases =
     in
       check "a player found silent with nothing remembered comes back audible" (toDeck back == [ "level 20" ])
   , let
-      st = (withDeck host) { deckLevel = Just { target: 60, sounding: 60, cutting: false } }
-      r = settle 10 (run [ LevelFocused, LevelTyped " 0 ", LevelCommitted ] st)
+      st = bare { status = bare.status { volume = Just 20 } }
+      r = settle 10 (step (FaderStepped 1) st)
     in
-      check "a typed zero is a deliberate silence, and remembers where to come back to" (toDeck r == [ "level 0" ] && r.state.volBeforeMute == Just 60 && isNothing r.state.volText)
+      check "a host with no deck sets MPD's own level" (sent r == [ "setvol " <> show (Fader.stepped 100 1 20) ] && null (toDeck r))
   , let
-      r = settle 10 (step (LevelNamed "30") bare)
+      st = (withDeck host) { deckLevel = Just { target: 0, sounding: 0, cutting: false } }
+      up = settle 10 (step (FaderStepped 1) st)
+      down = step (FaderStepped (-1)) st
     in
-      check "a host with no deck sets MPD's own level" (sent r == [ "setvol 30" ] && null (toDeck r))
+      check "from silence a step up is the fader's floor, and a step down is nothing" (toDeck up == [ "level 10" ] && not down.changed)
   , let
       r = step (SeekCommitted "42.5") (withDeck (playing { seekDraft = Just 40.0 }))
     in

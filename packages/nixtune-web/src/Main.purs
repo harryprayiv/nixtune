@@ -97,7 +97,7 @@ import Data.Either (Either(..), hush)
 import Foreign (readString)
 import Data.Foldable (for_)
 import Data.Int (toNumber)
-import Data.Maybe (Maybe(..), isJust, isNothing, maybe)
+import Data.Maybe (Maybe(..), fromMaybe, isJust, isNothing, maybe)
 import Data.String (trim)
 import Data.String as String
 import Data.Traversable (sequence, traverse)
@@ -144,12 +144,14 @@ import Types
   , initial
   , noWires
   , isQuiet
+  , kissStop
   )
 import Props as Props
 import Web.DOM.Element as Element
 import Web.DOM.HTMLCollection as HTMLCollection
+import Web.DOM.ParentNode (QuerySelector(..))
 import Web.DOM.ParentNode as ParentNode
-import Web.Event.Event (Event, EventType(..), preventDefault, target)
+import Web.Event.Event (Event, EventType(..), currentTarget, preventDefault, target)
 import Web.HTML (window)
 import Web.HTML.HTMLDocument as HTMLDocument
 import Web.HTML.Window (document, innerHeight)
@@ -160,6 +162,7 @@ import Web.Socket.Event.MessageEvent as ME
 import Web.Socket.WebSocket as WS
 import Web.UIEvent.KeyboardEvent as KE
 import Web.UIEvent.MouseEvent as MouseEvent
+import Web.UIEvent.WheelEvent as WheelEvent
 
 main :: Effect Unit
 main = HA.runHalogenAff do
@@ -243,25 +246,65 @@ perform = case _ of
   -- what it needs out of the browser's event and passes plain values on.
   Command c -> drive (Core.Line c)
   Transport c -> drive (Core.Transported c)
-  SetKissFade raw -> drive (Core.FadeStop raw)
-  CycleGlide -> drive Core.GlideStepped
+  StepLoop -> drive Core.LoopStepped
   MorphDone key -> drive (Core.TurnOver key)
   -- What the deck said: the settings, the level, what the room hears, or
   -- why it refused.
   DeckChunk raw ->
     for_ (String.split (String.Pattern "\n") raw) \l ->
       drive (Core.Deck (Array.filter (_ /= "") (String.split (String.Pattern " ") (trim l))))
-  SetVolume raw -> drive (Core.LevelNamed raw)
-  Nudge by -> drive (Core.LevelNudged by)
-  VolumeFocus -> drive Core.LevelFocused
-  VolumeText t -> drive (Core.LevelTyped t)
-  -- Committed on Enter and on leaving the field, not on the change event:
-  -- Halogen writes the value property on every render, which clears the
-  -- browser's dirty flag, and an input the browser thinks is unmodified
-  -- never fires change. Typing a level and pressing Done would have been
-  -- silently dropped.
-  CommitVolume -> drive Core.LevelCommitted
-  VolumeKey k -> when (k == "Enter") (drive Core.LevelCommitted)
+  -- The level's fader (Fader). A press reads where the pointer is and
+  -- how wide the fader is, and listens on the document for the rest of
+  -- the drag, so the level goes on following a pointer that has left
+  -- the fader. Nothing is named by the press itself.
+  GrabFader ev -> do
+    st <- core
+    for_ (MouseEvent.fromEvent ev) \me -> when (isNothing st.fader) do
+      liftEffect (preventDefault ev)
+      -- The travel is the wedge's width, which is the slot's less the
+      -- cap's reach at either end, so the cap stays under the pointer.
+      for_ (currentTarget ev >>= Element.fromEventTarget) \el -> do
+        wedge <- liftEffect (ParentNode.querySelector (QuerySelector ".wedge") (Element.toParentNode el))
+        box <- liftEffect (Element.getBoundingClientRect (fromMaybe el wedge))
+        drive (Core.FaderGrabbed (toNumber (MouseEvent.clientX me)) box.width)
+        held <- map _.fader core
+        when (isJust held) (listen DragFader DropFader)
+  DragFader ev -> for_ (MouseEvent.fromEvent ev) \me ->
+    drive (Core.FaderMoved (toNumber (MouseEvent.clientX me)) (MouseEvent.shiftKey me))
+  DropFader -> unlisten *> drive Core.FaderLetGo
+  -- A wheel or a trackpad over the fader, in pixels whatever unit the
+  -- browser reported it in, up positive. The page under it does not
+  -- scroll.
+  FaderWheel ev -> for_ (WheelEvent.fromEvent ev) \we -> do
+    liftEffect (preventDefault ev)
+    let
+      unit' = case WheelEvent.deltaModeIndex we of
+        1 -> 33.0
+        2 -> 600.0
+        _ -> 1.0
+    drive (Core.FaderWheeled (negate (WheelEvent.deltaY we) * unit'))
+  FaderKey ev -> for_ (faderStep (KE.key ev)) \dir -> do
+    liftEffect (preventDefault (KE.toEvent ev))
+    drive (Core.FaderStepped dir)
+  -- Kissaten mode's fade window: a press that does not move steps the
+  -- glide, a drag sideways steps the crossfade (Deeds).
+  GrabCurve ev -> do
+    st <- core
+    for_ (MouseEvent.fromEvent ev) \me -> when (isNothing st.curve) do
+      liftEffect (preventDefault ev)
+      drive (Core.CurveGrabbed (toNumber (MouseEvent.clientX me)))
+      listen DragCurve DropCurve
+  DragCurve ev -> for_ (MouseEvent.fromEvent ev) \me ->
+    drive (Core.CurveMoved (toNumber (MouseEvent.clientX me)))
+  DropCurve -> unlisten *> drive Core.CurveLetGo
+  CurveKey ev -> do
+    stop <- map (\st -> kissStop st.kiss.fade) core
+    case KE.key ev of
+      "ArrowLeft" -> liftEffect (preventDefault (KE.toEvent ev)) *> drive (Core.FadeStop (stop - 1))
+      "ArrowRight" -> liftEffect (preventDefault (KE.toEvent ev)) *> drive (Core.FadeStop (stop + 1))
+      "Enter" -> liftEffect (preventDefault (KE.toEvent ev)) *> drive Core.GlideStepped
+      " " -> liftEffect (preventDefault (KE.toEvent ev)) *> drive Core.GlideStepped
+      _ -> pure unit
   -- The drags (Arranging). A handler here reads what only the page can
   -- say (where the pointer is, how big a box is, where the rows are)
   -- and, when the core has taken the grab, listens on the document for
@@ -460,6 +503,15 @@ perform = case _ of
   RoomBring origin -> drive (Core.RoomBrought origin)
   RoomSilence name -> drive (Core.RoomSilenced name)
   RoomEverywhere -> drive Core.RoomsEverywhere
+
+-- | Which way a key steps the fader, if it is one that does.
+faderStep :: String -> Maybe Int
+faderStep = case _ of
+  "ArrowUp" -> Just 1
+  "ArrowRight" -> Just 1
+  "ArrowDown" -> Just (-1)
+  "ArrowLeft" -> Just (-1)
+  _ -> Nothing
 
 -- | Say that one request was refused or failed (Flow.fault).
 fault :: forall o m. MonadAff m => String -> M o m Unit

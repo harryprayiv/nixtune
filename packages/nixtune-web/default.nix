@@ -1,7 +1,8 @@
 # The player's page: a Halogen application that speaks the MPD protocol over
 # a websocket and reads which modules the host was built with from
 # capabilities.json beside it (nix/module/ui.nix writes that file). Built
-# into index.js beside index.html; nginx serves the directory.
+# into index.js beside index.html and the stylesheets in css/; nginx
+# serves the directory.
 #
 # Built from spago.lock directly, with nothing but nixpkgs. Each registry
 # package in the lock is one fixed-output fetch of the registry's tarball,
@@ -64,6 +65,7 @@ stdenvNoCC.mkDerivation {
       ./src
       ./test
       ./index.html
+      ./css
     ];
   };
 
@@ -109,6 +111,7 @@ stdenvNoCC.mkDerivation {
     runHook preInstall
     mkdir -p $out
     cp index.html index.js $out/
+    cp -r css $out/
     runHook postInstall
   '';
 

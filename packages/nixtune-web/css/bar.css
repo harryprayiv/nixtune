@@ -1,0 +1,158 @@
+/* ============================================================
+   THE PLAYER BAR
+   ============================================================
+   Pinned under every host view, and the only place the player is: what
+   is playing, the position, the transport, the playback switches and
+   the level (Player.purs says what each group is).
+
+   It is a grid, and the two layouts are two sets of areas.
+
+   Narrow, top to bottom:
+     tabs + (level OR switches OR the fade window)   whichever the tab chooses
+     the position
+     what is playing + transport
+   The level is in the TOP row on purpose. As a home-screen app the
+   bottom edge belongs to the system's own gestures, and a slider there
+   lost drags to them. The bottom row is the title and three large
+   buttons, which need a tap and not a drag.
+
+   Wide: what is playing, the transport and every folding group in one
+   row, the position under them. */
+.playerbar {
+  flex: none; z-index: 2; position: relative;
+  /* The faceplate: the same matte black, under one thin line. */
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+  padding: .4rem max(.75rem, env(safe-area-inset-right)) calc(.45rem + env(safe-area-inset-bottom)) max(.75rem, env(safe-area-inset-left));
+  display: grid; align-items: center; column-gap: .5rem; row-gap: .1rem;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas: "tabs aux aux" "seek seek seek" "now now transport";
+}
+.playerbar .progress { grid-area: seek; margin-top: 0; }
+
+.pb-now { grid-area: now; display: flex; align-items: center; gap: .6rem; min-width: 0; }
+/* THE RECORD. The cover is the sleeve, square, as it is on a shelf, and
+   the record stands a little way out of its right-hand side. When
+   something plays the record slides further out, on --ease, and its
+   label turns; when nothing does it slides most of the way back and the
+   label stops where it had got to. Only the label turns: the light on a
+   real record stays where the lamp is while the grooves go round under
+   it, so the sheen is fixed. One turn takes 1.8 seconds, which is
+   33 1/3 a minute. The right margin is the room the record slides
+   into, so the title beside it never moves.
+   The half of the record out of the sleeve blurs as the track plays:
+   the haze is swept from the top round to the bottom, as far round as
+   the track has got, and blurs what turns under it. When the track
+   changes, the old cover, label and haze fade out over the new ones in
+   the time the crossfade takes (the page sets each one's duration). */
+.jacket { position: relative; flex: none; width: 3.2rem; height: 3.2rem; margin-right: 1.75rem; }
+.jacket .disc { position: absolute; left: 0; top: 4%; width: 92%; height: 92%; border-radius: 50%; background: repeating-radial-gradient(circle at 50% 50%, #050505 0 1px, #1a1c1e 1px 2.2px); box-shadow: 0 1px 6px rgba(0, 0, 0, .7), inset 0 0 0 1px #000; transform: translateX(24%); transition: transform 800ms var(--ease); }
+.jacket.turning .disc { transform: translateX(58%); }
+.jacket .disc::after { content: ""; position: absolute; inset: 0; border-radius: 50%; pointer-events: none; background: conic-gradient(from 25deg, transparent 0 35deg, rgba(255, 255, 255, .16) 52deg, transparent 72deg 205deg, rgba(255, 255, 255, .10) 228deg, transparent 250deg); }
+.jacket .label { position: absolute; left: 29%; top: 29%; width: 42%; height: 42%; border-radius: 50%; overflow: hidden; background: var(--key); box-shadow: 0 0 0 1px rgba(0, 0, 0, .7); animation: turn 1.8s linear infinite; animation-play-state: paused; }
+.jacket .label img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.jacket .sleeve-box { position: absolute; inset: 0; }
+.jacket .going { animation: fadeaway 700ms linear forwards; }
+@keyframes fadeaway { from { opacity: 1; } to { opacity: 0; } }
+@property --sweep { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
+.jacket .haze { --haze: 1.6px; position: absolute; inset: 0; border-radius: 50%; pointer-events: none; -webkit-backdrop-filter: blur(var(--haze)) saturate(.8); backdrop-filter: blur(var(--haze)) saturate(.8); -webkit-mask: conic-gradient(from 0deg at 50% 50%, #000 var(--sweep), transparent var(--sweep)); mask: conic-gradient(from 0deg at 50% 50%, #000 var(--sweep), transparent var(--sweep)); transition: --sweep 1s linear; }
+.jacket .haze.fresh { transition: none; }
+.jacket .haze.going { transition: none; animation: fadeaway 700ms linear forwards; }
+.jacket.big .haze { --haze: 4px; }
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) { .jacket .haze { background: rgb(var(--tui-warm-ch, 255 200 120) / .22); } }
+.jacket .label.blank { background: var(--orange); }
+.jacket.turning .label { animation-play-state: running; }
+.jacket .spindle { position: absolute; left: 50%; top: 50%; width: .22rem; height: .22rem; transform: translate(-50%, -50%); border-radius: 50%; background: #000; box-shadow: 0 0 0 1px rgba(255, 255, 255, .35); }
+.jacket .sleeve { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; border-radius: 1px; background: #0c0d0e; box-shadow: 3px 0 8px rgba(0, 0, 0, .75), inset 0 0 0 1px rgba(255, 255, 255, .10); }
+/* A record with no cover: a plain dark sleeve. */
+.jacket .sleeve.blank { display: flex; align-items: center; justify-content: center; color: var(--muted); background: var(--raised); }
+@keyframes turn { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .jacket .label { animation: none; } .jacket .disc { transition: none; } .led .reel { animation-timing-function: steps(1, end); } }
+.pb-text { flex: 1; min-width: 0; position: relative; }
+.pb-title { --lh: 1.35em; font: 600 1rem/1.35 var(--mono); letter-spacing: .01em; white-space: nowrap; overflow: hidden; }
+.pb-line { --lh: 1.3em; color: var(--muted); font-size: .85rem; line-height: 1.3; min-height: 1.3em; white-space: nowrap; overflow: hidden; }
+/* THE LED DISPLAY (Led.purs). Each character sits in a cell of its own,
+   one wide, or two for Chinese, Japanese, Korean and emoji. Text too
+   long for the glass fades out at its end. A cell that changes with the
+   track holds a short run of characters on a reel and steps through it,
+   from its delay, in its time, landing on the new character; the page
+   sets --n (steps), --d (delay) and --t (time) on each reel. A script
+   that cannot be cut into cells is one line, wiped from the old text to
+   the new in its reading direction. */
+.pb-title, .pb-line, .deck-title, .deck-line { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 1.5em), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 1.5em), transparent); }
+.led { display: inline-block; white-space: pre; }
+.led .c { display: inline-block; width: 1ch; height: var(--lh, 1.35em); line-height: var(--lh, 1.35em); text-align: center; overflow: hidden; vertical-align: top; }
+.led .c.w { width: 2ch; }
+.led .reel { display: flex; flex-direction: column; animation: flap var(--t) steps(var(--n), end) var(--d) both; }
+.led .reel > span { display: block; flex: none; height: var(--lh, 1.35em); line-height: var(--lh, 1.35em); white-space: pre; }
+@keyframes flap { to { transform: translateY(calc(var(--n) * -1 * var(--lh, 1.35em))); } }
+.led.plain { display: block; white-space: nowrap; overflow: hidden; unicode-bidi: plaintext; }
+@property --wipe { syntax: "<percentage>"; inherits: false; initial-value: 0%; }
+.led.wipe { position: relative; }
+.led.wipe .going, .led.wipe .coming { display: block; white-space: nowrap; overflow: hidden; animation: wipe var(--t) linear both; }
+.led.wipe .coming { position: absolute; inset: 0; -webkit-mask-image: linear-gradient(to right, #000 calc(var(--wipe) - 10%), transparent var(--wipe)); mask-image: linear-gradient(to right, #000 calc(var(--wipe) - 10%), transparent var(--wipe)); }
+.led.wipe .going { -webkit-mask-image: linear-gradient(to right, transparent calc(var(--wipe) - 10%), #000 var(--wipe)); mask-image: linear-gradient(to right, transparent calc(var(--wipe) - 10%), #000 var(--wipe)); }
+.led.wipe.rtl .coming { -webkit-mask-image: linear-gradient(to left, #000 calc(var(--wipe) - 10%), transparent var(--wipe)); mask-image: linear-gradient(to left, #000 calc(var(--wipe) - 10%), transparent var(--wipe)); }
+.led.wipe.rtl .going { -webkit-mask-image: linear-gradient(to left, transparent calc(var(--wipe) - 10%), #000 var(--wipe)); mask-image: linear-gradient(to left, transparent calc(var(--wipe) - 10%), #000 var(--wipe)); }
+@keyframes wipe { from { --wipe: 0%; } to { --wipe: 110%; } }
+.pb-now .fmts { flex: none; margin: 0; flex-wrap: nowrap; }
+/* On the narrowest screens the file's badge stays and the decoder's
+   figures give way to the title. */
+.pb-now .fmt.rate { display: none; }
+
+.pb-tabs { grid-area: tabs; display: flex; gap: .2rem; }
+.pb-tab { width: 2.4rem; height: 2.4rem; padding: 0; border-radius: 8px; display: flex; align-items: center; justify-content: center; color: var(--muted); background: transparent; border-color: transparent; }
+.pb-tab.on { color: var(--fg); background: var(--raised); border-color: var(--line); }
+
+.pb-transport { grid-area: transport; display: flex; align-items: center; gap: .15rem; }
+.playerbar .tr { width: 2.6rem; height: 2.9rem; padding: 0; border-radius: 10px; background: transparent; border-color: transparent; display: flex; align-items: center; justify-content: center; touch-action: manipulation; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+.playerbar .tr:hover:not(:disabled) { background: var(--raised); border-color: var(--line); }
+.playerbar .tr.play { width: 3.1rem; color: var(--accent); }
+.playerbar .tr.play:hover { background: color-mix(in srgb, var(--accent) 16%, transparent); border-color: var(--accent); }
+/* Held long enough to scrub. */
+.playerbar .tr.scrub { color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); border-color: var(--accent); }
+
+.pb-aux { grid-area: aux; min-width: 0; display: flex; align-items: center; gap: .75rem; }
+.pb-switches { flex: 1; display: flex; justify-content: space-around; gap: .2rem; }
+.sw { width: 2.6rem; height: 2.4rem; padding: 0; border-radius: 9px; display: flex; align-items: center; justify-content: center; color: var(--muted); background: transparent; border-color: transparent; }
+.sw:hover { border-color: var(--line); background: var(--raised); }
+.sw.on { color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); border-color: color-mix(in srgb, var(--accent) 55%, transparent); }
+.pb-level { flex: 1; min-width: 0; display: flex; align-items: center; gap: .4rem; }
+.pb-level.none { display: none; }
+.playerbar.tab-volume .pb-switches { display: none; }
+.playerbar.tab-modes .pb-level { display: none; }
+.pb-level .mute { flex: none; width: 2.4rem; height: 2.4rem; padding: 0; border-radius: 50%; display: flex; align-items: center; justify-content: center; }
+.pb-level .mute.on { border-color: var(--error); color: var(--error); }
+
+/* THE LEVEL IS A WEDGE. It thickens to the right the way loudness does,
+   in the text colour, with a tall cap; the position above it is a thin
+   line in the accent colour with a round thumb. The two are never
+   mistaken for each other, in colour or in shape.
+   The fader is drawn, not a range input (Player.level says why): the
+   wedge, lit up to --pct, the level that is sounding; the cap, at --cap,
+   the level the hand put it at, a share of the travel from 0 to 1; and
+   the ruler. --inset is how far in from either end the travel starts,
+   so the cap's middle never goes past the ends of the wedge. The whole
+   slot takes the press, 2.75rem tall, so it is a thumb's worth however
+   thin the drawing. touch-action none: on a phone a drag across it is
+   the fader's, never the page's. */
+.pb-level .slot { --inset: .3rem; position: relative; flex: 1; min-width: 4rem; height: 2.75rem; touch-action: none; cursor: ew-resize; user-select: none; -webkit-user-select: none; }
+.pb-level .slot:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+.pb-level .wedge { position: absolute; left: var(--inset); right: var(--inset); top: 50%; height: 1.15rem; transform: translateY(-50%); clip-path: polygon(0 72%, 100% 0, 100% 100%, 0 100%); background: linear-gradient(to right, var(--fg) var(--pct), var(--line) var(--pct)); border-radius: 3px; pointer-events: none; }
+.pb-level .cap { position: absolute; top: 50%; left: calc(var(--inset) + (100% - 2 * var(--inset)) * var(--cap, 0)); width: .55rem; height: 1.9rem; transform: translate(-50%, -50%); border-radius: 3px; background: var(--fg); border: 2px solid var(--panel); box-shadow: 0 1px 4px rgba(0, 0, 0, .45); pointer-events: none; }
+
+@media (min-width: 26rem) {
+  .pb-now .fmt.rate { display: inline-block; }
+}
+/* Wide enough for everything at once: no tabs, both groups drawn. */
+@media (min-width: 56rem) {
+  .playerbar { grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); grid-template-areas: "now transport aux" "seek seek seek"; column-gap: 1rem; padding-left: 1rem; padding-right: 1rem; }
+  .pb-tabs { display: none; }
+  .pb-aux { justify-content: flex-end; }
+  .playerbar.tab-volume .pb-switches, .pb-switches { display: flex; flex: none; }
+  .playerbar.tab-modes .pb-level, .pb-level { display: flex; flex: 0 1 15rem; }
+  .pb-level.none { display: none; }
+}
+@media (min-width: 76rem) {
+  .pb-level, .playerbar.tab-modes .pb-level { flex-basis: 22rem; }
+}

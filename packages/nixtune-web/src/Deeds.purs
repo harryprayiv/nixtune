@@ -19,15 +19,19 @@ module Deeds
   , clearPressed
   , clearDue
   , voted
+  , loopStepped
   , fadeStop
   , glideStepped
+  , curveGrabbed
+  , curveMoved
+  , curveLetGo
   , modeToggled
   , turnOver
-  , levelNamed
-  , levelNudged
-  , levelFocused
-  , levelTyped
-  , levelCommitted
+  , faderGrabbed
+  , faderMoved
+  , faderLetGo
+  , faderStepped
+  , faderWheeled
   , muteToggled
   , levelDue
   , seekDragged
@@ -56,19 +60,22 @@ import Control.Monad.State (gets)
 import Data.Array (any, elem, filter, snoc, (:))
 import Data.Array as Array
 import Data.Foldable (for_)
-import Data.Int (fromString, round, toNumber)
-import Data.Maybe (Maybe(..), fromMaybe, maybe)
+import Data.Int (round, toNumber)
+import Data.Int as Int
+import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Number as Number
-import Data.String (joinWith, trim)
+import Data.String (joinWith)
 import Data.Tuple (Tuple(..))
 import Flow (Command(..), Flow, Msg(..), change, emit, later, send, sendList, showMode, soft, toDeck, touchPlaylist, touchQueue)
+import Fader as Fader
 import Glides (nextGlide)
+import Loop as Loop
 import Mpd (PlayState(..))
 import Mpd as Mpd
 import Playlists as Playlists
 import RowOps (renumbered, shown, without)
 import Rows as Rows
-import Types (BarTab, Conn(..), Dest(..), Req(..), Role(..), clearConfirmMs, holdDelayMs, holdEveryMs, holdFastAfter, holdMostSteps, holdStep, holdStepFast, kissFades, maxVolumeOf, shownVolume, stickerName, unmuteFloor, vetoLimit, vetoName, volumeFloor, volumeSendMs, votersAgainst)
+import Types (BarTab, Conn(..), Dest(..), Req(..), Role(..), clearConfirmMs, holdDelayMs, holdEveryMs, holdFastAfter, holdMostSteps, holdStep, holdStepFast, kissFades, kissStop, maxVolumeOf, shownVolume, stickerName, unmuteFloor, vetoLimit, vetoName, volumeSendMs, votersAgainst)
 
 fire :: String -> Flow Unit
 fire = send Cmd RFire
@@ -183,23 +190,62 @@ voted uri songId = do
     change \s -> s { vetoes = filter (\(Tuple u _) -> u /= uri) s.vetoes }
 
 -- ---------------------------------------------------------------------
+-- The loop button
+
+-- | The next of the loop's four settings, both of MPD's switches at
+-- | once, as one command list. Neither changes what is audible at the
+-- | moment it is pressed, so it goes to MPD as it is.
+loopStepped :: Flow Unit
+loopStepped = do
+  st <- gets _.state
+  sendList Cmd (Loop.commands (Loop.next (Loop.loopOf st.status)))
+
+-- ---------------------------------------------------------------------
 -- Kissaten mode
 
--- | The crossfade knob. A turn is sent to the deck as it is made, so
--- | the next crossfade already has it. The deck keeps it and tells
--- | every page. The knob reports which of its stops it is on.
-fadeStop :: String -> Flow Unit
-fadeStop raw = for_ (fromString raw >>= Array.index kissFades) \v -> do
-  change \s -> s { kiss = s.kiss { fade = v } }
-  toDeck ("fade " <> show v)
+-- | The crossfade put on one of its stops. It is sent to the deck as it
+-- | is made, so the next crossfade already has it. The deck keeps it and
+-- | tells every page. A stop it does not have is nothing, and so is the
+-- | stop it is already on.
+fadeStop :: Int -> Flow Unit
+fadeStop stop = for_ (Array.index kissFades stop) \v -> do
+  was <- gets _.state.kiss.fade
+  when (v /= was) do
+    change \s -> s { kiss = s.kiss { fade = v } }
+    toDeck ("fade " <> show v)
 
--- | The key in the middle of the knob steps to the next glide, and
--- | round to the first.
+-- | The next glide, and round to the first.
 glideStepped :: Flow Unit
 glideStepped = do
   change \s -> s { kiss = s.kiss { glide = nextGlide s.kiss.glide } }
   glide <- gets _.state.kiss.glide
   toDeck ("glide " <> glide)
+
+-- | The fade window, pressed. Nothing changes yet: a press that is let
+-- | go where it went down is a click, and a click steps the glide.
+curveGrabbed :: Number -> Flow Unit
+curveGrabbed x = change \s -> s { curve = Just { x, from: kissStop s.kiss.fade, moved: false } }
+
+-- | Dragged sideways: the crossfade follows, a stop at a time, by how
+-- | far the pointer has gone since the press (Fader.stopAfter). A
+-- | movement under half a stop is still a press.
+curveMoved :: Number -> Flow Unit
+curveMoved x = do
+  st <- gets _.state
+  for_ st.curve \c -> do
+    let
+      dx = x - c.x
+      moved = c.moved || dx >= Fader.stopPx / 2.0 || dx <= negate (Fader.stopPx / 2.0)
+    when (moved && not c.moved) (change _ { curve = Just c { moved = true } })
+    when moved (fadeStop (Fader.stopAfter c.from dx (Array.length kissFades)))
+
+-- | Let go: a press that never moved steps the glide.
+curveLetGo :: Flow Unit
+curveLetGo = do
+  st <- gets _.state
+  for_ st.curve \c -> do
+    change _ { curve = Nothing }
+    unless c.moved glideStepped
 
 -- | The deck holds the mode, so the switch asks it and the bar changes
 -- | when the deck says so, on every page at once. A host with no deck
@@ -232,13 +278,16 @@ turnOver key = do
 -- other MPD client moves the same way, through the deck's Conductor.
 --
 -- What the page shows is two things. The cap is where the hand put it.
--- The lit part of the wedge and the figures are where the deck says the
--- level is, so the light is seen trailing the cap and catching up. The
--- deck adopts a level somebody else set (AirPlay, a knob) once it is
--- still, so that shows up here too.
+-- The lit part of the wedge is where the deck says the level is, so the
+-- light is seen trailing the cap and catching up. The deck adopts a
+-- level somebody else set (AirPlay, a knob) once it is still, so that
+-- shows up here too.
 --
--- The bar reports every pixel of a drag, so the level named is held as
--- a draft and a sender passes the newest on at most every volumeSendMs.
+-- The fader moves by how far it is dragged and never to where it is
+-- touched, and its travel is in decibels under the host's ceiling
+-- (Fader says why). A drag reports every pixel, so the level named is
+-- held as a draft and a sender passes the newest on at most every
+-- volumeSendMs.
 -- It stops once the level last sent is the level last named, so the
 -- last position of a drag is always the one the player is left with.
 -- The draft stands until the level is reported back (Heard: the deck's
@@ -280,43 +329,61 @@ writeLevel v = do
       -- so there is nothing in the room to protect.
       Nothing -> fire ("setvol " <> show v)
 
-levelNamed :: String -> Flow Unit
-levelNamed raw = for_ (fromString raw) \v -> do
-  top <- gets (maxVolumeOf <<< _.state)
-  change _ { volBeforeMute = Nothing }
-  nameLevel (clamp volumeFloor top v)
+-- | The fader, pressed. Nothing is named until it moves: the drag
+-- | starts from where the level is, wherever on the fader the press
+-- | landed.
+faderGrabbed :: Number -> Number -> Flow Unit
+faderGrabbed x width = do
+  st <- gets _.state
+  for_ (shownVolume st) \v ->
+    change _ { fader = Just { x, at: Fader.positionOf (maxVolumeOf st) v, width } }
 
-levelNudged :: Int -> Flow Unit
-levelNudged by = do
+-- | Dragged: the level follows by how far the pointer has gone since
+-- | it was last read, a quarter as far with fine on. Taken from the
+-- | pointer's last place rather than from the press, so switching fine
+-- | on or off part way does not jump.
+faderMoved :: Number -> Boolean -> Flow Unit
+faderMoved x fine = do
+  st <- gets _.state
+  for_ st.fader \f -> do
+    let
+      at = Fader.dragged f.at (x - f.x) f.width fine
+      top = maxVolumeOf st
+      v = Fader.levelAt top at
+    change _ { fader = Just f { x = x, at = at } }
+    when (Just v /= shownVolume st) do
+      change _ { volBeforeMute = Nothing }
+      nameLevel v
+
+faderLetGo :: Flow Unit
+faderLetGo = change _ { fader = Nothing }
+
+-- | A notch of a wheel or an arrow key: one step of Fader.stepDb.
+-- | From silence the first step up is the fader's floor.
+faderStepped :: Int -> Flow Unit
+faderStepped dir = do
   st <- gets _.state
   for_ (shownVolume st) \now -> do
-    -- Floored like the bar, so a stepper can never silence the player.
     let
-      v = clamp volumeFloor (maxVolumeOf st) (now + by)
+      top = maxVolumeOf st
+      v = if now <= 0 then (if dir > 0 then Fader.floorOf top else 0) else Fader.stepped top dir now
     when (v /= now) do
       change _ { volBeforeMute = Nothing }
       nameLevel v
 
-levelFocused :: Flow Unit
-levelFocused = change \st -> st { volText = Just (maybe "" show (shownVolume st)) }
-
-levelTyped :: String -> Flow Unit
-levelTyped t = change _ { volText = Just t }
-
--- | Committed on Enter and on leaving the field.
-levelCommitted :: Flow Unit
-levelCommitted = do
+-- | Scrolled over: a step for every Fader.wheelPx scrolled, the rest
+-- | kept for the next. A mouse's notch is one step; a trackpad's long
+-- | flick is a few, not dozens.
+faderWheeled :: Number -> Flow Unit
+faderWheeled px = do
   st <- gets _.state
-  change _ { volText = Nothing }
-  for_ (st.volText >>= (fromString <<< trim)) \typed ->
-    -- A typed zero is a deliberate silence, so it is allowed where the
-    -- bar's floor forbids it, and it remembers where to come back to.
-    if typed <= 0 then do
-      for_ (shownVolume st) \now -> when (now > 0) (change _ { volBeforeMute = Just now })
-      nameLevel 0
-    else do
-      change _ { volBeforeMute = Nothing }
-      nameLevel (clamp volumeFloor (maxVolumeOf st) typed)
+  let
+    total = st.wheelPx + px
+    steps = Int.trunc (total / Fader.wheelPx)
+  change _ { wheelPx = total - toNumber steps * Fader.wheelPx }
+  when (steps /= 0) do
+    for_ (Array.range 1 (if steps > 0 then steps else negate steps)) \_ ->
+      faderStepped (if steps > 0 then 1 else -1)
 
 muteToggled :: Flow Unit
 muteToggled = do
@@ -329,7 +396,8 @@ muteToggled = do
       -- Always restores to something audible. A player left silent with
       -- no earlier level remembered comes back at unmuteFloor.
       let
-        back = clamp volumeFloor (maxVolumeOf st) (fromMaybe unmuteFloor st.volBeforeMute)
+        top = maxVolumeOf st
+        back = clamp (Fader.floorOf top) top (fromMaybe unmuteFloor st.volBeforeMute)
       change _ { volBeforeMute = Nothing }
       nameLevel back
 

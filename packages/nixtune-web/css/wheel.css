@@ -1,0 +1,40 @@
+/* ---------------------------------------------------------------------
+   THE CAMELOT WHEEL (WheelView), where a smart playlist's keys are
+   chosen. An SVG drawn in a square of side two, so its type and strokes
+   are sized in those units and scale with it. A key that is not chosen
+   is its colour at a third; a chosen one is its colour whole, with a
+   star on it, and the chosen ones are joined in the order they were
+   chosen. */
+.smartkeys { display: flex; flex-wrap: wrap; gap: 1rem 1.6rem; align-items: center; }
+.smartside { flex: 1 1 18rem; min-width: 0; display: flex; flex-direction: column; gap: .8rem; }
+.wheel { flex: none; width: min(19rem, 82vw); height: auto; aspect-ratio: 1; display: block; touch-action: manipulation; user-select: none; -webkit-user-select: none; }
+.wheel .wh-key { cursor: pointer; }
+.wheel .wh-key path { opacity: .3; stroke: var(--tui-face); stroke-width: .012; transition: opacity 120ms var(--ease, ease); }
+.wheel .wh-key:hover path { opacity: .6; }
+.wheel .wh-key.on path { opacity: 1; }
+.wheel .wh-key.anchor path { stroke: var(--tui-ink); stroke-width: .03; paint-order: stroke; }
+.wheel text { text-anchor: middle; pointer-events: none; font-family: var(--mono); }
+.wheel .wh-label { font-size: .105px; font-weight: 700; fill: var(--tui-ink); }
+.wheel .wh-label.on { fill: #0b0c0d; paint-order: stroke; stroke: rgb(255 255 255 / .5); stroke-width: .022; stroke-linejoin: round; }
+.wheel .wh-count { font-size: .07px; fill: var(--tui-ink-2); }
+.wheel .wh-count.on { fill: rgb(11 12 13 / .8); }
+.wheel .wh-line { fill: color-mix(in oklab, var(--tui-ink) 8%, transparent); stroke: var(--tui-ink); stroke-width: .011; stroke-linejoin: round; stroke-linecap: round; pointer-events: none; }
+.wheel .wh-star { fill: var(--tui-ink); stroke: var(--tui-face); stroke-width: .014; pointer-events: none; }
+.wheel .wh-hub { cursor: pointer; }
+.wheel .wh-hub circle { fill: var(--tui-well, var(--tui-face)); stroke: var(--tui-seam); stroke-width: .01; }
+.wheel .wh-hub-key { font-size: .17px; font-weight: 700; fill: var(--tui-ink); }
+.wheel .wh-hub-name { font-size: .062px; fill: var(--tui-ink-2); font-family: inherit; }
+/* The patterns: each a small wheel with its keys lit, and its name. */
+.shapes { display: grid; grid-template-columns: repeat(auto-fill, minmax(4.6rem, 1fr)); gap: .5rem; }
+.shape { display: flex; flex-direction: column; align-items: center; gap: .2rem; padding: .4rem .3rem .35rem; font-size: .72rem; }
+.shape.on { box-shadow: inset 0 0 0 1px var(--tui-warm), 0 0 10px rgb(var(--tui-warm-ch) / .35); }
+.shape:disabled { opacity: .45; }
+.wheel.mini { width: 3.1rem; pointer-events: none; }
+.wheel.mini .wh-off { opacity: .16; stroke: none; }
+.wheel.mini .wh-on { opacity: 1; stroke: none; }
+.wheel.mini .wh-line { stroke-width: .05; fill: color-mix(in oklab, var(--tui-ink) 16%, transparent); }
+/* What the rule found, while the answer to the rule as it now stands is
+   on its way: still there, dimmed, and replaced in place. */
+.list.stale { opacity: .55; transition: opacity 160ms var(--ease, ease); }
+/* A row of a long queue that is nowhere near the screen: its place, and nothing in it (Near.purs). */
+.list li.song.far, .pane .list li.song.far { height: var(--far, 2.7rem); box-sizing: border-box; padding: 0; }

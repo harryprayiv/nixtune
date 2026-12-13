@@ -1749,8 +1749,17 @@ enum SoftPhase { level | dipping | dipped }
 -- Where an add from the track list goes (P40).
 enum DestKind { to_queue | to_playlist }
 
--- Which folding group of the bar a narrow screen shows (P30).
-enum BarTab { level | switches }
+-- Which folding group of the bar a narrow screen shows (P30). fades is
+-- Kissaten mode's fade window, offered only while the mode is on (P58,
+-- P87).
+enum BarTab { level | switches | fades }
+
+-- MPD's single switch, which has three settings (P87).
+enum Single { off | on | once }
+
+-- What the loop button shows and steps through, made of MPD's repeat
+-- and single together (P87, Loop.purs).
+enum Loop { off | all | one | stop }
 
 -- A divider in the Library (P36).
 enum DividerKind { between_columns | under_columns }
@@ -1870,7 +1879,7 @@ value PlayerStatus {
     playlist_length: Integer
     random: Boolean
     repeat: Boolean
-    single: Boolean
+    single: Single                          -- P87: "oneshot" is once
     consume: Boolean
     crossfade: Integer
     updating: Boolean
@@ -2097,8 +2106,11 @@ config {
     held_most: Integer = 64                  -- P21a b
     bar_wide_breakpoint: String = "56rem"    -- P30
     scan_poll_every: Duration = 10.seconds
-    volume_floor: Integer = 1
-    volume_step: Integer = 5
+    fader_range_db: Number = 60.0           -- P87: the travel, under the ceiling
+    fader_step_db: Number = 1.5             -- P87: a key or a wheel's notch
+    fader_fine_share: Number = 0.25         -- P87: a drag with shift held
+    fader_wheel_px: Number = 100.0          -- P87: scrolled for one step
+    curve_stop_px: Number = 12.0            -- P87: dragged for one crossfade stop
     unmute_floor: Integer = 20
     volume_send_interval: Duration = 60.milliseconds  -- P49
     hold_most_steps: Integer = 300                    -- P66 d
@@ -2109,7 +2121,6 @@ config {
     table_width: Number = 700.0                       -- P46
     table_row_height: Number = 30.0
     phone_breakpoint: String = "40rem"
-    bar_extras_breakpoint: String = "76rem"
     cache_version: String = "v2"
     idle_subsystems: String = "player mixer playlist options database update sticker stored_playlist"
     idle_subsystems_with_deck: String = "player playlist stored_playlist options database update sticker"  -- P66 e
@@ -3428,7 +3439,9 @@ rule NoticeDismissed {
     ensures: page.error = null
 }
 
--- P66 b. Replaces VolumeSet.
+-- P66 b. Replaces VolumeSet. P87: a level is named only by the fader's
+-- rules below, the mute key, and the deck's own report; never by where
+-- the fader was touched.
 rule VolumeSet {
     when: VolumeTarget(level)
     requires: page.role = host
@@ -3444,9 +3457,99 @@ rule VolumeSet {
 
     @guidance
         -- At most every config.volume_send_interval, the last always.
-        -- The slider's floor is volume_floor; zero belongs to mute,
-        -- which remembers the level to return to (unmute_floor when
-        -- none).
+        -- The fader's floor is FaderFloor(caps.max_volume); zero
+        -- belongs to mute, which remembers the level to return to
+        -- (unmute_floor when none).
+}
+
+-- P87. The fader's travel is a straight line in decibels, the deck's
+-- percent = 10^(dB/60), config.fader_range_db long, ending at the
+-- host's ceiling. A drag moves it by how far the pointer went, from
+-- where the level was; a press alone names nothing.
+rule FaderDragged {
+    when: FaderDragged(dx, width, fine)
+    requires: page.role = host and width > 0
+    let at = FaderPosition(caps.max_volume, ShownLevel())
+    let moved = Clamp(0, 1, at + dx / width * (if fine then config.fader_fine_share else 1))
+    let level = FaderLevel(caps.max_volume, moved)
+    ensures:
+        if level != ShownLevel():
+            VolumeTarget(level)
+
+    @guidance
+        -- Each move is reckoned from the pointer's last place, so
+        -- holding or letting go of shift part way does not jump. The
+        -- width is the wedge's, so the cap stays under the pointer.
+        -- FaderLevel clamps to [FaderFloor(top), top].
+}
+
+rule FaderStepped {
+    when: FaderStepped(direction)
+    requires: page.role = host
+    ensures:
+        if ShownLevel() = 0:
+            if direction > 0: VolumeTarget(FaderFloor(caps.max_volume))
+        else:
+            VolumeTarget(FaderStep(caps.max_volume, direction, ShownLevel()))
+
+    @guidance
+        -- One step is config.fader_step_db and never less than one
+        -- point of MPD's scale.
+}
+
+rule FaderScrolled {
+    when: FaderScrolled(px)
+    requires: page.role = host
+    let total = page.wheel_px + px
+    let steps = Truncate(total / config.fader_wheel_px)
+    ensures:
+        page.wheel_px = total - steps * config.fader_wheel_px
+        for i in 1..Abs(steps): FaderStepped(Sign(steps))
+
+    @guidance
+        -- A mouse's notch is one step; a trackpad's flick of a few
+        -- hundred pixels is a few, not dozens.
+}
+
+-- P87. One button for MPD's repeat and single.
+rule LoopStepped {
+    when: LoopStepped()
+    let next = NextLoop(LoopOf(page.status))
+    ensures:
+        Sent(cmd, command_list(LoopCommands(next)))
+
+    @guidance
+        -- LoopOf: repeat and single not off is one; repeat is all;
+        -- single not off is stop; else off. NextLoop goes off, all,
+        -- one, stop, off. LoopCommands sets both switches every time:
+        -- off "repeat 0" "single 0"; all "repeat 1" "single 0"; one
+        -- "repeat 1" "single 1"; stop "repeat 0" "single oneshot".
+        -- Nothing audible changes, so it goes to MPD, not the deck.
+}
+
+rule ConsumeToggled {
+    when: ConsumeToggled()
+    ensures: Sent(cmd, "consume " + (if page.status.consume then "0" else "1"))
+}
+
+-- P87. The fade window: a press that does not move is a click and steps
+-- the glide; a drag sideways moves the crossfade along its stops.
+rule FadeWindowDragged {
+    when: FadeWindowDragged(dx)
+    requires: Abs(dx) >= config.curve_stop_px / 2 or page.curve.moved
+    let stop = Clamp(0, Length(config.kiss_fades) - 1, page.curve.from + Round(dx / config.curve_stop_px))
+    ensures:
+        page.curve.moved = true
+        if config.kiss_fades[stop] != page.kiss.fade:
+            DeckSent("fade " + config.kiss_fades[stop])
+}
+
+rule FadeWindowLetGo {
+    when: FadeWindowLetGo()
+    ensures:
+        if not page.curve.moved:
+            DeckSent("glide " + NextGlide(page.kiss.glide))
+        page.curve = null
 }
 
 ------------------------------------------------------------
@@ -3625,10 +3728,15 @@ surface HostPage {
         SkipPressed(direction)
         SkipLetGo(direction)
         ToggleAlbumMode()
-        KissFadeSet(ms)
-        GlideStepped()
+        LoopStepped()
+        ConsumeToggled()
+        FadeWindowPressed()
+        FadeWindowDragged(dx)
+        FaderDragged(dx, width, fine)
+        FaderStepped(direction)
+        FaderScrolled(px)
+        MuteToggled()
         SetBarTab(tab)
-        VolumeTarget(level)
         KeyDown(key, focus)
 
     contracts:
@@ -4347,6 +4455,71 @@ deferred Nixtune.system             -- see: nixtune.allium
 --   522 and 496 ms in three loads (P84 build beside it: 554, 806).
 --   NOT tried: the real coordinator or helper, touch, the Pi, blade,
 --   a phone.
+--
+-- P87  The bar, from use (2026-12-13). AMENDS P30, P31, P32, P44, P49,
+--      P57, P58, P59, P68 a.
+--   a. THE LOOP. Repeat and single are one button that steps off, the
+--      queue, this track, stop after this track, off (enum Loop, rule
+--      LoopStepped). Stop is MPD's `single oneshot`, which turns itself
+--      off when it has stopped, so the button is back at off with
+--      nobody pressing it. PlayerStatus.single is three-way (enum
+--      Single); "oneshot" read as false before, which no button could
+--      show. A single left on with repeat off by another client reads
+--      as stop. REMOVED: the single switch.
+--   b. CONSUME IS THE QUEUE'S. The open mouth is on the Queue view's
+--      first row, between Lock and Clear queue, in the queue pane only.
+--      REMOVED from the bar.
+--   c. THE FADE WINDOW. One pane of glass, two gestures: a click steps
+--      the glide; a drag sideways moves Kissaten mode's crossfade one
+--      stop of config.kiss_fades per config.curve_stop_px, from the
+--      stop it was on (rules FadeWindowDragged, FadeWindowLetGo). The
+--      glide's curve is drawn as wide as the crossfade is long, over a
+--      line that is that length among the stops, ticked along the
+--      bottom; the glide's name top left, the seconds top right. Left
+--      and right step the crossfade from the keyboard, Enter and space
+--      the glide. The glide shapes changes of level only and the
+--      crossfade is always equal power (P68 a): the window shows two
+--      settings, not a crossfade of that shape. REMOVED: the fade
+--      knob, its key and its separate display.
+--   d. THE FADER. Replaces P31's range input for the level, and P30's
+--      typed level and steppers. A range input jumps to where it is
+--      touched; this does not move until it is dragged, and then by how
+--      far, from where the level was, following the pointer off the
+--      fader until it is let go (rule FaderDragged). Shift makes a
+--      mouse drag a quarter as far. A wheel or trackpad steps it
+--      (rule FaderScrolled), and so do the arrow keys when it has
+--      focus. Its travel is config.fader_range_db in a straight line of
+--      decibels ending at caps.max_volume, so a room kept at 20 under a
+--      ceiling of 45 sits two thirds along instead of in the first
+--      fifth. The ruler is a mark every 6 dB, evenly spaced. The
+--      cedar cap (P57) and the glide-shaped light (P59) stay.
+--      REMOVED: the typed level, the + and - steppers, volume_floor,
+--      volume_step, bar_extras_breakpoint.
+--   e. THE STYLESHEET IS TEN FILES. index.html held 1,340 lines of
+--      style; it is now css/look, bar, icons, browser, panes, plate,
+--      keys, layout, now and wheel, linked in the order they were
+--      written in, which is the order they cascade in. The split alone
+--      changed no computed style (below). default.nix installs css/.
+--   The settings menu and Nix defaults for Kissaten mode and the
+--   ceiling (the user's request of 2026-12-13) are not in P87.
+--
+-- Verified, 2026-12-13 (P87)
+--   test/CoreSpec.purs, 148 cases (8 new; 4 rewritten for the fader
+--   and the fade window; the typed zero's case removed with the typed
+--   level), all pass under node 22. Page compiles with no warnings under purs
+--   0.15.16 against package set 81.6.0. NOT built with Nix here.
+--   The split: in headless Chrome against a pretend MPD and deck, every
+--   element's computed style (and ::before, ::after) was the same with
+--   the one stylesheet and with the ten files, at 1400x800 and 390x844,
+--   dark and light, on the Queue and Library views, animations off.
+--   The bar, same harness, ceiling 45, level 20: the cap drawn 0.65
+--   along; a press near the fader's left end sent nothing; a 40 px
+--   drag sent level 21 to 25; a wheel notch up sent 26; a click on the
+--   window sent `glide settle`; a 36 px drag sent fade 3000, 4000,
+--   5000; four presses of the loop showed all, one, stop, off and
+--   sent the four command lists; the consume key showed MPD's state.
+--   At 390 px the three tabs each showed their group.
+--   NOT tried: touch on a real phone, the real deck and MPD, the Pi.
 --
 -- Deku, looked at 2026-12-08 (github.com/mikesol/purescript-deku at
 -- 753e9eb, and the registry)

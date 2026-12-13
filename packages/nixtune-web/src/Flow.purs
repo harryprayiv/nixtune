@@ -109,20 +109,29 @@ data Msg
   | ClearDue Int
   -- A vote against a track: its file, and its song id if it is playing.
   | Voted String (Maybe Int)
-  -- Kissaten mode's fade knob turned to a stop; its glide key pressed.
-  | FadeStop String
+  -- The loop button pressed (Loop).
+  | LoopStepped
+  -- Kissaten mode's crossfade put on a stop; the glide stepped on. The
+  -- fade window: pressed (the pointer across), dragged, let go.
+  | FadeStop Int
   | GlideStepped
+  | CurveGrabbed Number
+  | CurveMoved Number
+  | CurveLetGo
   -- The switch that turns Kissaten mode on and off.
   | ModeToggled
   -- The change of track on the player is over.
   | TurnOver Int
-  -- The level: named by the bar, stepped, its field entered, typed in,
-  -- committed, muted or unmuted; and the sender's turn has come round.
-  | LevelNamed String
-  | LevelNudged Int
-  | LevelFocused
-  | LevelTyped String
-  | LevelCommitted
+  -- The level's fader: pressed (the pointer across, the fader's
+  -- width), dragged (the pointer across, and whether the drag is fine),
+  -- let go, stepped one notch up (1) or down (-1) by a key, and scrolled
+  -- over by a wheel or a trackpad (pixels, up positive). Muted or
+  -- unmuted; and the sender's turn has come round.
+  | FaderGrabbed Number Number
+  | FaderMoved Number Boolean
+  | FaderLetGo
+  | FaderStepped Int
+  | FaderWheeled Number
   | MuteToggled
   | LevelDue
   -- The seek bar dragged, and let go.
