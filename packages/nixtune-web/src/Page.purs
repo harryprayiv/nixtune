@@ -198,6 +198,20 @@ deck st =
     if now == "" && maybe true (\m -> from m == "") st.morph then HH.text ""
     else HH.div [ cls kind ] [ wrapped from now ]
 
+-- | Now playing: scrolls the queue so the row that is playing is in the
+-- | middle of the view, wherever it is in a queue of any length
+-- | (Main, ShowPlaying). It moves the view only and changes nothing on
+-- | the player. Off when nothing in the queue is playing.
+playingButton :: forall m. State -> H.ComponentHTML Action () m
+playingButton st =
+  HH.button
+    [ classes [ "mode", "glyph", "toplaying" ]
+    , HP.disabled (st.status.song == Nothing || null st.queue)
+    , HP.title "Scroll to the track that is playing"
+    , HE.onClick \_ -> ShowPlaying
+    ]
+    [ icon "locate", HH.span_ [ HH.text "Now playing" ] ]
+
 -- | Consume, the open mouth: each track leaves the queue once it has
 -- | played. It is what the queue does with what it has played, so it is
 -- | on the queue and not in the player bar.
@@ -249,7 +263,7 @@ queueView st = case st.role, st.pane of
     ]
   Host, PaneSmart -> [ PlaylistView.paneSwitch st [ RowView.lockButton st ], pane "saved" (smartView st) ]
   Host, PaneQueue ->
-    [ PlaylistView.paneSwitch st [ RowView.lockButton st, consumeButton st, clearButton st ]
+    [ PlaylistView.paneSwitch st [ RowView.lockButton st, playingButton st, consumeButton st, clearButton st ]
     , HH.div [ cls "queuewide" ]
         [ deck st
         , pane "queue"

@@ -132,6 +132,7 @@ import Types
   , QueuePane(..)
   , Req(..)
   , Role(..)
+  , State
   , View(..)
   , browserRef
   , columnsRef
@@ -476,6 +477,18 @@ perform = case _ of
   RemovePicked -> drive Core.TickedRemoved
   MovePicked code -> drive (Core.TickedMoved code)
   ToggleLock -> drive Core.LockToggled
+  -- The view only: the row that is playing, put in the middle of the
+  -- page's scroller. A row of a long queue far from the screen is drawn
+  -- as its place (Near), so the rows round where the view lands are
+  -- measured and drawn in full, and the row is put in the middle once
+  -- more against their real heights.
+  ShowPlaying -> do
+    st <- core
+    for_ (playingRow st) \i -> do
+      centreRow i
+      measureQueue
+      centreRow i
+      measureQueue
   -- The smart playlist builder (Builder).
   SmartSet field v -> drive (Core.RuleSet field v)
   SmartFlip field -> drive (Core.RuleFlipped field)
@@ -503,6 +516,23 @@ perform = case _ of
   RoomBring origin -> drive (Core.RoomBrought origin)
   RoomSilence name -> drive (Core.RoomSilenced name)
   RoomEverywhere -> drive Core.RoomsEverywhere
+
+-- | The row of the queue that is playing, by its place on the page.
+playingRow :: State -> Maybe Int
+playingRow st = do
+  song <- st.status.song
+  Array.findIndex (\r -> r.at == song) (Array.mapWithIndex (\i s -> { at: fromMaybe i s.pos }) st.queue)
+
+-- | Scroll the page so a row of the queue sits in the middle of it.
+centreRow :: forall o m. MonadAff m => Int -> M o m Unit
+centreRow i = do
+  page <- H.getRef pageRef
+  row <- H.getRef (rowRef i)
+  for_ page \p -> for_ row \r -> liftEffect do
+    box <- Element.getBoundingClientRect p
+    at <- Element.getBoundingClientRect r
+    top <- Element.scrollTop p
+    Element.setScrollTop (top + at.top - box.top - (box.height - at.height) / 2.0) p
 
 -- | Which way a key steps the fader, if it is one that does.
 faderStep :: String -> Maybe Int

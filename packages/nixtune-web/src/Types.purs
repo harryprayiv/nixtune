@@ -861,6 +861,8 @@ data Action
   | MovePicked Int
   -- The lock on what is playing, on or off.
   | ToggleLock
+  -- Scroll the queue to the row that is playing.
+  | ShowPlaying
   -- The smart playlist builder: a field typed in, a switch flipped, the
   -- rule run, the name typed, the result saved as a playlist, the
   -- result sent to the queue (true to play it), the builder opened on a
