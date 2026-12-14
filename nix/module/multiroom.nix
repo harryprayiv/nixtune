@@ -155,34 +155,48 @@ let
         device ${toString mr.playerCardDevice}
       '';
 
+  # What softvol sits on: the output's own device where the card needs
+  # one (HDMI's iec958 plugin), otherwise the card itself.
+  softSlave =
+    if playerConverts then
+      ''slave.pcm "${out.device}"''
+    else
+      ''
+        slave.pcm {
+          type hw
+          card "${toString mr.playerCard}"
+          device ${toString mr.playerCardDevice}
+        }
+      '';
+
   # With softLevel, the player's stream passes ALSA's softvol on its way
   # to the card: a control named "nixtune" on the card, which exists
   # from the first time the device is opened and which the deck writes
   # with amixer like any card's own. Half-decibel steps down to -90 dB;
-  # its lowest step is silence. The plug in front converts the stream to
-  # a format softvol takes, and the one behind converts for the card.
+  # its lowest step is silence.
+  #
+  # ONE plug, in front, and softvol straight on the device: the shape of
+  # alsa-lib's own default for vc4-hdmi (plug, softvol, iec958). A second
+  # plug behind softvol aborts alsa-lib on that card when anything asks
+  # the device what it can do (pcm_params.c, snd_interval_empty), which
+  # killed the player at every start on labtunes on 2026-12-14. It is
+  # one PCM with nothing else named, because PortAudio opens every named
+  # PCM it finds when the player starts.
   playerAsoundrc = pkgs.writeText "nixtune-player-asoundrc" (
     if softLevel then
       ''
         pcm.nixtune {
           type plug
-          slave.pcm "nixtune_level"
-        }
-        pcm.nixtune_level {
-          type softvol
-          slave.pcm "nixtune_card"
-          control {
-            name "${levelControl}"
-            card "${toString mr.playerCard}"
-          }
-          min_dB -90.0
-          max_dB 0.0
-          resolution 181
-        }
-        pcm.nixtune_card {
-          type plug
           slave.pcm {
-            ${playerDevice}
+            type softvol
+            ${softSlave}
+            control {
+              name "${levelControl}"
+              card "${toString mr.playerCard}"
+            }
+            min_dB -90.0
+            max_dB 0.0
+            resolution 181
           }
         }
       ''
