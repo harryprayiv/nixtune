@@ -1292,6 +1292,31 @@ rule FollowRequested {
         -- is t's MPD, so there is no chain.
 }
 
+rule LeadChangesHands {
+    when: CoordinatorReceives(room, follow(target))
+    requires: target in room.audience
+    ensures:
+        target not in room.audience
+        SendspinServerReleases(room, target)
+        room.intent = following(target)
+
+    @guidance
+        -- A source asked to follow one of its own followers lets that
+        -- follower go before it asks to be held, and pauses its own
+        -- music, which nobody would hear. The other half is in rule
+        -- HoldRequested: a room whose source asks it for a hold stops
+        -- following that source and is the source from then on.
+        -- HEARD 2026-12-14, before this rule: labtunes followed nixtune,
+        -- and nixtune was then asked to follow labtunes. Nothing undid
+        -- the first arrangement, so each room held the other's player
+        -- while still following it. On labtunes its own server and
+        -- nixtune's took the player from one another every two seconds
+        -- (the journals of both rooms: "said goodbye: another_server",
+        -- from 12:11:37 to 12:14:09) and neither room made a sound.
+        -- Tested in the coordinator's suite, both halves; not yet run
+        -- on the rooms.
+}
+
 rule OwnRequested {
     when: CoordinatorReceives(room, own)
     requires: room.path != interrupted

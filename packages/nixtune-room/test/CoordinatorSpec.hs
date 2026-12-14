@@ -196,6 +196,26 @@ spec = do
       concat es `shouldNotContain` [FlushAndSeekBack]
       let (_, es') = scenario lab (labHoldingKitchen <> [(1000, MpdPlaying False)])
       last es' `shouldContain` [FlushAndSeekBack]
+    it "hands the lead over: a source asked to follow its own follower lets that follower go first" $ do
+      let (st, es) = conducted lab (labHoldingKitchen <> [(1000, req 4 (ReqFollow kitchen))])
+      Map.member kitchen (members st) `shouldBe` False
+      intent st `shouldBe` Following kitchen
+      -- Its server lets the kitchen's player go before the kitchen is
+      -- asked to hold this room's.
+      let l = last es
+      l `shouldContain` [ServerRelease kitchen]
+      l `shouldContain` [Act (AskHold kitchen)]
+      takeWhile (/= Act (AskHold kitchen)) l `shouldContain` [ServerRelease kitchen]
+      l `shouldContain` [PauseMpd]
+    it "takes the lead: a follower whose source asks to follow it stops following" $ do
+      let (st, es) = conducted kitchen (kitchenFollowingLab <> [(1000, req 5 (ReqHold lab))])
+      intent st `shouldBe` Own
+      Map.member lab (members st) `shouldBe` True
+      last es `shouldContain` [ServerHold lab]
+      -- It no longer asks the lab to hold it again at the next probe.
+      let (_, es') = conducted kitchen (kitchenFollowingLab <> [(1000, req 5 (ReqHold lab)), (3000, Tick)])
+      [a | Act a@(AskHold _) <- last es'] `shouldBe` []
+      [p | p@(Probe _) <- last es'] `shouldBe` []
     it "does not hush for AirPlay, which cuts in at once" $ do
       let (_, es) = conducted lab (labHoldingKitchen <> [(1000, req 3 (ReqInterruptionStarts AirPlay))])
       [a | Act a <- last es, a == Hush] `shouldBe` []

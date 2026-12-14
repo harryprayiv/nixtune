@@ -240,14 +240,26 @@ request cfg now r req st = case req of
             { intent = Following t
             , pendingFollow = Just (PendingFollow r t (intent st))
             , sourceUnreachableSince = Nothing
+            , -- THE LEAD CHANGES HANDS. A room asked to follow one of
+              -- its own followers lets that follower go first. Kept, the
+              -- two rooms each held the other's player, and each room's
+              -- own server and the other's took its player from one
+              -- another every two seconds: on nixtune and labtunes on
+              -- 2026-12-14, for three minutes, with no sound.
+              members = swapped
+            , audienceEmptySince = if leads then emptiedAt now swapped (audienceEmptySince st) else audienceEmptySince st
             }
-        , -- Where MPD writes the card, MPD is paused first, which is
+        , (if leads then supersede t st <> before [ServerRelease t] else mempty)
+            <>
+          -- Where MPD writes the card, MPD is paused first, which is
           -- what frees the card. Where the deck does, the deck is asked
           -- for the card first and gives it up over the handover ramp,
           -- and MPD is paused behind it: paused first, the room would
           -- sit through the listener's whole fade out before it joined.
           (if routing cfg == ByConductor then afterwards else before)
-            [PauseMpd | mpdPlaying st, not (streaming st)]
+            -- A source that hands the lead over has nobody left to hear
+            -- its own music, so that is paused too.
+            [PauseMpd | mpdPlaying st, not (streaming st) || leads]
         )
   -- OwnRequested
   ReqOwn
@@ -267,13 +279,19 @@ request cfg now r req st = case req of
     | f == self st -> refuse IsSelf
     | Map.lookup f (members st) == Just Held -> ok st
     | otherwise ->
-        ( st
-            { members = Map.insert f (Joining (after (playerReadyTimeout cfg) now) r) (members st)
-            , audienceEmptySince = Nothing
-            , faults = Map.delete f (faults st)
-            }
-        , supersede f st <> afterwards [ServerHold f]
-        )
+        -- The other half of the lead changing hands: the room this one
+        -- follows asks to follow it. This room stops following and is
+        -- the source from here on.
+        let turns = currentSource st == Just f || fmap pendingTarget (pendingFollow st) == Just f
+            (st0, out0) = if turns then dropPending st else (st, mempty)
+            st1 = if turns then st0 {intent = Own, sourceUnreachableSince = Nothing} else st0
+         in ( st1
+                { members = Map.insert f (Joining (after (playerReadyTimeout cfg) now) r) (members st1)
+                , audienceEmptySince = Nothing
+                , faults = Map.delete f (faults st1)
+                }
+            , out0 <> supersede f st <> afterwards [ServerHold f]
+            )
   ReqRelease f
     | Map.member f (members st) ->
         let ms = Map.delete f (members st)
@@ -329,6 +347,13 @@ request cfg now r req st = case req of
   where
     refuse why = (st, reply r (Left why))
     ok s = (s, reply r (Right ()))
+    -- For ReqFollow: whether the room asked for is one of this room's
+    -- own followers, and this room's audience without it.
+    target = case req of
+      ReqFollow t -> Just t
+      _ -> Nothing
+    leads = maybe False (`Map.member` members st) target
+    swapped = maybe id Map.delete target (members st)
 
 -- | Restart the grace period when the last member has just gone.
 emptiedAt :: Instant -> Map RoomName Member -> Maybe Instant -> Maybe Instant
