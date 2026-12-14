@@ -1,6 +1,8 @@
 # nixtune
 
-A network music player for a Raspberry Pi, declared in NixOS. With a DAC, MPD plays to the card through ALSA with hardware volume and nothing else in the chain; every HiFiBerry card can be named by product, and a Pi with no DAC plays through its own headphone jack or HDMI, or a USB DAC (see Hardware). AirPlay 2 and UPnP renderers are modules you turn on. A web page served from the Pi speaks the MPD protocol itself over websockets, so there is no application server. There is no settings database and no settings page either: the configuration is the Nix declaration, and changing it means building a new generation, with the previous one a reboot away.
+A network music player for a Raspberry Pi, declared in NixOS. MPD decodes the library, and one program, nixtune-deck, carries the sound from MPD to the card, sets the level, and makes every change of what is audible a fade or a crossfade. Every HiFiBerry card can be named by product, and a Pi with no DAC plays through its own headphone jack or HDMI, or a USB DAC (see Hardware). Rooms can play in time with each other, each with its own level (see Multiroom). AirPlay 2 and UPnP renderers are modules you turn on. A web page served from the Pi speaks the MPD protocol itself over websockets, so there is no application server. A catalog of the library in PostgreSQL, kept on any machine that can read the library, is optional and gives the page sorting, tempo and key, and smart playlists (see The catalog). There is no settings database and no settings page: the configuration is the Nix declaration, and changing it means building a new generation, with the previous one a reboot away. The one exception is Kissaten mode and its fade, which the deck keeps on the player because they are changed by ear.
+
+With `seamless.enable` off, MPD writes the card itself through ALSA, bit for bit, with hardware volume and nothing else in the chain.
 
 It does what moOde audio player does for a Pi with a HiFiBerry, with none of moOde's code and none of its runtime configuration machinery.
 
@@ -8,7 +10,9 @@ It does what moOde audio player does for a Pi with a HiFiBerry, with none of moO
 
 `nixosModules.default` (also `nixosModules.nixtune`) is the whole player: `services.nixtune.*`. Import it and set options. It builds its own packages with the importing host's pkgs, so no overlay is needed.
 
-`packages.<system>.nixtune-web` is the page. `packages.<system>.nixtune-room` is the multiroom coordinator and Sendspin server, and `packages.<system>.sendspin` is the Sendspin player every room runs: sendspin-cli at a pinned release with nixtune's patches (see Multiroom and Maintenance). `packages.<system>.upmpdcli` is the UPnP renderer, which nixpkgs does not carry; its hashes are not filled in yet, so it does not build (see Known issues).
+`nixosModules.catalog` is `services.nixtune-catalog.*`, the library as a PostgreSQL database. It is its own module and does not need `services.nixtune`: it runs on the player or on any other machine that can read the library (see The catalog).
+
+`packages.<system>.nixtune-web` is the page. `packages.<system>.nixtune-deck` is the sound path, the level and the Conductor. `packages.<system>.nixtune-room` is the multiroom coordinator and Sendspin server, and `packages.<system>.sendspin` is the Sendspin player every room runs: sendspin-cli at a pinned release with nixtune's patches (see Multiroom and Maintenance). `packages.<system>.nixtune-catalog` is the catalog and its api. `packages.<system>.upmpdcli` is the UPnP renderer, which nixpkgs does not carry; its hashes are not filled in yet, so it does not build (see Known issues).
 
 `overlays.sendspin` puts the same aiosendspin and sendspin releases into every Python package set of a host that applies it. The module does not need it; it is for a workstation that wants to run `sendspin` by hand against a room.
 
@@ -16,9 +20,9 @@ It does what moOde audio player does for a Pi with a HiFiBerry, with none of moO
 
 `packages.<system>.shairport-sync` is nixpkgs' AirPlay 2 build of shairport-sync with nixtune's one patch, which binds AirPlay 2's stream ports in a fixed range (see Renderers); the module uses it for AirPlay 2.
 
-`checks.<system>.nixtune-web`, `checks.<system>.nixtune-room`, `checks.<system>.sendspin` and `checks.<system>.shairport-sync` build the packages, which runs their test suites. `checks.x86_64-linux.rehearsal` builds a whole system for a QEMU-shaped host with `hardware.board = "other"` and `hardware.audio = "none"`, which is the quickest proof that a change to the module still produces a system; `checks.x86_64-linux.rehearsal-multiroom` does the same for a room with multiroom on, and `checks.x86_64-linux.rehearsal-airplay` for a USB DAC with AirPlay 2. `checks.x86_64-linux.multiroom` boots two rooms in VMs and plays a group (see Testing a change to multiroom); it needs KVM. `checks.aarch64-linux.pi5-dac2hd`, `pi4-amp100`, `pi400-hdmi`, `pi3-headphones` and `zero2w-dacplus-zero` build a whole Raspberry Pi system for each board, with a different output on each. `checks.x86_64-linux.pi5-dac2hd-nixos-hardware` evaluates the reference player on nixos-hardware and builds none of it, because that kernel has no binary cache; it catches a change that breaks that path's options, not one that breaks its build. The flake's `nixos-hardware` input exists for this check alone.
+`checks.<system>.nixtune-web`, `nixtune-deck`, `nixtune-room`, `nixtune-catalog`, `sendspin` and `shairport-sync` build the packages, which runs their test suites. `checks.x86_64-linux.rehearsal` builds a whole system for a QEMU-shaped host with `hardware.board = "other"` and `hardware.audio = "none"`, which is the quickest proof that a change to the module still produces a system; `rehearsal-multiroom` does the same for a room with multiroom on, `rehearsal-airplay` for a USB DAC with AirPlay 2, and `rehearsal-catalog` for a host that keeps a catalog. `checks.x86_64-linux.multiroom` boots two rooms in VMs and plays a group (see Testing a change to multiroom); it needs KVM. `checks.aarch64-linux.pi5-dac2hd`, `pi4-amp100`, `pi400-hdmi`, `pi3-headphones` and `zero2w-dacplus-zero` build a whole Raspberry Pi system for each board, with a different output on each. `checks.x86_64-linux.pi5-dac2hd-nixos-hardware` evaluates the reference player on nixos-hardware and builds none of it, because that kernel has no binary cache; it catches a change that breaks that path's options, not one that breaks its build. The flake's `nixos-hardware` input exists for this check alone.
 
-`devShells.<system>.default` carries purescript, esbuild, nixfmt and spago for working on the page, and `devShells.<system>.room` carries GHC, cabal and the C libraries for working on `packages/nixtune-room`. `formatter.<system>` is nixfmt. Systems are x86_64-linux and aarch64-linux.
+`devShells.<system>.default` carries purescript, esbuild, nixfmt and spago for working on the page, and `devShells.<system>.room` carries GHC, cabal and the C libraries for working on `packages/nixtune-room` and `packages/nixtune-deck`. `formatter.<system>` is nixfmt. Systems are x86_64-linux and aarch64-linux.
 
 The flake has no example host: the walkthrough below is one. nixos-hardware's Raspberry Pi modules still work in place of nixtune's, as they did before; the module writes `config.txt` for whichever of the two a host imports (see With nixos-hardware instead).
 
@@ -71,9 +75,13 @@ The page is then at `http://<host>/` for guests and `http://<host>/host` for the
 
 `renderers.airplay.{enable,name,version}`, where `version` is 2 (the default, AirPlay 2) or 1, and `renderers.upnp.{enable,friendlyName,package}`.
 
-`multiroom.enable` turns on multiroom, described under Multiroom. `multiroom.room` is this room's name (the hostname by default). `multiroom.peers.<room>` declares every room in the home, this one included, with `host`, `port` (80), `serverKey`, `playerKey` and `outputDelay` (0 milliseconds). `multiroom.acoustics.<focus>.<room>` is the travel time in milliseconds from `<room>`'s speakers to the listening spot in `<focus>`. `multiroom.streamFormat` (`44100:24:2`) is what a group streams. `multiroom.playerCard` (the output card) and `multiroom.playerCardDevice` (0) are the ALSA device the player opens; on an output MPD converts for (headphones, HDMI) the player converts the same way. `multiroom.secrets.serverKeyFile`, `multiroom.secrets.playerKeyFile`, `multiroom.secrets.serverPskFiles.<room>` and `multiroom.secrets.playerPskFiles.<room>` are runtime paths to the room's keys. `multiroom.timing` holds `audienceGrace` (10000), `orphanTimeout` (180000), `playerReadyTimeout` (10000), `maxSuspension` (1800000), `reconcileInterval` (2000) and `peerTimeout` (2000), all milliseconds. `multiroom.package` and `multiroom.playerPackage` replace the two programs.
+`catalog.url` is where a nixtune-catalog api answers for this library, as `http://host:port`, or null. With it the page's nginx passes catalog questions on, and the page gains what The catalog describes.
+
+`multiroom.enable` turns on multiroom, described under Multiroom. `multiroom.room` is this room's name (the hostname by default). `multiroom.peers.<room>` declares every room in the home, this one included, with `host`, `port` (80), `serverKey`, `playerKey` and `outputDelay` (0 milliseconds). `multiroom.acoustics.<focus>.<room>` is the travel time in milliseconds from `<room>`'s speakers to the listening spot in `<focus>`, found with the page's calibration. `multiroom.streamFormat` is what a group streams: `48000:24:2` where the room's deck mixes at 48, 96 or 192 kHz, `44100:24:2` where it mixes at 44.1, 88.2 or 176.4 kHz and where MPD writes the card itself. `multiroom.playerCard` (the output card) and `multiroom.playerCardDevice` (0) are the ALSA device the player opens; on an output MPD converts for (headphones, HDMI) the player converts the same way. `multiroom.secrets.serverKeyFile`, `multiroom.secrets.playerKeyFile`, `multiroom.secrets.serverPskFiles.<room>` and `multiroom.secrets.playerPskFiles.<room>` are runtime paths to the room's keys. `multiroom.timing` holds `audienceGrace` (10000), `orphanTimeout` (180000), `playerReadyTimeout` (10000), `maxSuspension` (1800000), `reconcileInterval` (2000) and `peerTimeout` (2000), all milliseconds. `multiroom.package` and `multiroom.playerPackage` replace the two programs.
 
 `persistPaths` is read-only output for an impermanence setup: the directories nixtune needs kept across a root wipe.
+
+`services.nixtune-catalog.*` is the catalog's own set of options, on whichever machine keeps it: `enable`, `roots` (the directories the library is under), `cpu.percent` (10), `cpu.idlePercent` (100), `cpu.idleBelow` (5) and `cpu.idleFor` (120 seconds), `hours`, `maxReadMbps`, `rescanMinutes` (30), `analysis.enable` and `analysis.maxMinutes` (30), `api.enable`, `api.address` (`127.0.0.1`) and `api.port` (8611), `database.createLocally` (true), `database.url` and `database.environmentFile`, `fetch.command` and `fetch.intake`, `status.enable` (true), and `supplementaryGroups`. See The catalog.
 
 ## Provisioning a Raspberry Pi 5, start to finish
 
@@ -537,9 +545,17 @@ If the page fails to build with a segfault from `purs`, your nixpkgs is newer th
 
 ## Multiroom
 
-With `services.nixtune.multiroom.enable`, a room can play another room's music in time with it, and serve its own music to other rooms. Each room is one nixtune host. A room playing alone keeps the path it has without multiroom, MPD straight to the room's output, bit for bit on a DAC. Only while a room is part of a group does its MPD also feed a fifo, resampled to `multiroom.streamFormat`, and the room's own Sendspin server streams that to the players of every room in the group, its own included, with timestamps so they all play the same sample at the same moment.
+With `services.nixtune.multiroom.enable`, a room can play another room's music in time with it, and serve its own music to other rooms. Each room is one nixtune host. There is no controller: every room runs the same two services, and grouping two rooms is a request to one of them.
 
-Two services run beside MPD on every room. `nixtune-room` is the room's coordinator and its Sendspin server in one process: it decides what the room's DAC plays, talks to the other rooms' coordinators through their nginx at `/room`, and reads MPD's fifo when the room is a source. `nixtune-player` is sendspin-cli's player on the room's DAC, listening on port 8928 for the servers of the declared rooms and nothing else. The two never have the DAC open at once: the coordinator turns MPD's ALSA output off before the player is held, and turns it back on only after the player reports that it has closed the device.
+A room playing alone is unchanged by multiroom: MPD plays into the deck and the deck writes the card. In a group one room leads. The leader's deck writes its mix, with every fade and crossfade in it and no level, to the room's stream instead of the card, and the leader's own Sendspin server sends that stream to the Sendspin player of every room in the group, its own included, with timestamps so they all play the same sample at the same moment. Because the fades are in the stream, every room hears the same crossfade at the same moment. MPD's output never changes for a group: it is the deck in every case.
+
+Each room's level stays its own, alone or in a group, and is always the deck's. Alone, the deck applies it to the samples. In a group the player's samples do not pass through the deck, so the deck moves the level on a control of the card instead, in the same decibels and along the same motion: the card's own control where it has one, and on a card with none (HDMI, the headphone jack) a control named `nixtune` that the player's ALSA device adds with alsa-lib's softvol. The Sendspin player's own volume is held at 100, which leaves the samples alone, so nothing else in the chain scales them.
+
+Two services run beside MPD and the deck on every room. `nixtune-room` is the room's coordinator and its Sendspin server in one process: it decides whose the room's card is, asks the deck's Conductor for it (`nixtune_group`), talks to the other rooms' coordinators through their nginx at `/room`, and reads the room's stream when the room leads. `nixtune-player` is sendspin-cli's player on the room's card, listening on port 8928 for the servers of the declared rooms and nothing else. The deck and the player never have the card open at once: the Conductor answers the coordinator only once the card is free, and the card goes back to the deck only after the player reports that it has closed the device.
+
+Nothing a listener hears is cut. A room's card is handed over across a 40 ms ramp. A player's first sound is faded in over 300 ms by the server, since a room joins a group wherever the music is. Before a sounding player is let go, the deck takes the card's control down to silence over a quarter of a second. A pause in a group is the deck's own fade out, carried down the stream to every room. AirPlay is the exception by design: it cuts in at once.
+
+On a room with `seamless.enable` off, where MPD writes the card itself, there is no deck in the sound path. MPD gains a second output, a fifo, and the coordinator switches MPD's two outputs instead. Such a room has no fades and no level of its own in a group.
 
 Rooms authenticate each other with keys you generate once for the whole home. Every room has a server key and a player key, and every ordered pair of rooms (this room's server, that room's player) shares a pre-shared key. The public keys go in the Nix declaration; the private keys and the pre-shared keys go in each room's sops file. A server or player that does not hold the right keys for a pair is refused.
 
@@ -821,63 +837,82 @@ Each is 43 bytes. Repeat both for `lab.lan`.
 
 ### 6. Group the rooms
 
-There is no rooms panel on the page yet, so grouping is done with `nixtune-room ctl` on the room that changes. Start music on the lab from its page, then:
+Open the host page of any room and go to Rooms. Every declared room has a row there. Start music on the lab from its own page, then on the kitchen's page press Follow on the lab's row. The kitchen's row reads Follower and the lab's Leader, and the kitchen plays the lab's music. Leave on the kitchen's own row takes it back to its own queue.
+
+The same from a shell, with `nixtune-room ctl` on the room that changes:
 
 **workstation**
 ```fish
 ssh admin@kitchen.lan "nixtune-room ctl follow lab"
 ```
 
-It prints `ok` once the kitchen is playing the lab's music. The kitchen's status now reads `intent=following source=lab path=peer-server`, and the lab's reads `audience=kitchen path=own-server`. To take the kitchen back to its own queue:
+It prints `ok` once the kitchen is playing the lab's music. To take the kitchen back to its own queue:
 
 ```fish
 ssh admin@kitchen.lan "nixtune-room ctl own"
 ```
 
-The lab keeps streaming for ten seconds (`multiroom.timing.audienceGrace`) in case someone joins again, then goes back to playing straight to its DAC.
+The lab keeps its stream up for ten seconds (`multiroom.timing.audienceGrace`) in case someone joins again, then takes its card back and plays alone.
 
 ### Using a group
 
-Every request goes to the coordinator of the room it is about, with `nixtune-room ctl <request>` on that room, and is answered `ok` or `refused <reason>`:
+The Rooms view says what each room is, in one word:
+
+| Role | What it means |
+| --- | --- |
+| Leader | its music is playing in other rooms too |
+| Follower | it is playing another room's music, in time with it |
+| Alone | it is playing its own music to itself |
+| Silent | its speaker is off, by request |
+| Taken over | AirPlay or another renderer has its speaker |
+
+Each button is one change of that, worded from the room whose page you have open ("this room"). On another room's row: Follow makes this room a follower of that room's group, Lead makes that room a follower of this room's, Bring here is Follow and then silences that room, Release sends that room back to being alone, and Silence turns that room's speaker off (two presses). On this room's own row: Leave, Lead all (every other room follows this one) and Silence.
+
+The lead can change hands while music plays. Asking a leader to follow one of its own followers lets that follower go first and pauses the old leader's music, and the follower becomes the leader.
+
+Every row has its room's own fader, which talks to that room's deck. A room's level is its own, alone or in a group, and the rows together are the house's mixer. The same fader number gives the same loudness in a room whether it is alone, leading or following.
+
+While a room follows another, the music is the leader's: play, pause, skip and the queue are on the leader's page. The follower's own page shows its own paused queue.
+
+Every request goes to the coordinator of the room it is about, from the page or with `nixtune-room ctl <request>` on that room, and is answered `ok` or `refused <reason>`:
 
 | Request | What it does |
 | --- | --- |
 | `follow <room>` | This room plays `<room>`'s music. Its own MPD pauses where it was. |
 | `own` | This room goes back to its own queue, paused where it left it. |
 | `silence` | This room's speakers go quiet. A room that others are following keeps serving them. |
-| `pin <room>` | The room whose listening spot the group's timing is aligned to (see Acoustics), on the source room. `unpin` lets the source choose again. |
-| `status` | One line: what this room intends, what it follows, who follows it, and the path its DAC is on. |
+| `pin <room>` | The room whose listening spot the group's timing is aligned to (see Acoustics), on the leader. `unpin` lets the leader choose again. |
+| `calibrate <focus> <room> <ms>` | The click track to two rooms of a group, on the leader, with `<room>`'s click that many milliseconds early. `calibrate off` brings the music back. |
+| `status` | One line: what this room intends, what it follows, who follows it, and the path its card is on. |
 
-The refusals are `unknown-room` (not in `peers.nix`), `self`, `interrupted` (an AirPlay stream holds the room), `busy` (another request for this room is still waiting), `source-unreachable` (the source's coordinator did not answer) and `player-not-ready` (the source could not reach this room's player in time; see Troubleshooting).
+The refusals are `unknown-room` (not declared), `self`, `interrupted` (an AirPlay stream holds the room), `busy` (another request for this room is still waiting), `source-unreachable` (the leader's coordinator did not answer), `player-unreachable` (nothing listens on this room's player port: its `nixtune-player` is not running, or is still waiting for its card), `player-unpaired` (the player turned the leader's server away: the two rooms' keys are from different runs), `player-not-ready` (the player was reached and never reported itself available) and `not-in-group` (a calibration named a room that is not playing in this group). The page shows each of these in words on the room's row.
 
-While a room follows another, the music is the source's: play, pause, skip and the queue are on the source room's page. The follower's own page shows its own paused queue. Volume is per room: each room's page sets its own level. That was written for MPD on the card's hardware volume; on a room that runs nixtune-deck the level is not applied in a group yet (see Known issues), so do not form a group there until it is.
+A follower that loses its leader, because the leader rebooted or dropped off the network, keeps trying to reach it for three minutes (`multiroom.timing.orphanTimeout`), longer than a Pi takes to reboot, and then goes back to its own queue, paused.
 
-A follower that loses its source, because the source rebooted or dropped off the network, keeps trying to reach it for three minutes (`multiroom.timing.orphanTimeout`), longer than a Pi takes to reboot, and then goes back to its own queue, paused.
-
-AirPlay still works on every room. When an AirPlay stream starts on a room that is following, the room steps out of the group for as long as the stream lasts, and goes back to following when it ends; the source keeps its place for up to thirty minutes (`multiroom.timing.maxSuspension`). When AirPlay starts on a source, its followers keep playing the source's music.
+AirPlay still works on every room. When an AirPlay stream starts on a room that is following, the room steps out of the group for as long as the stream lasts, and goes back to following when it ends; the leader keeps its place for up to thirty minutes (`multiroom.timing.maxSuspension`). When AirPlay starts on a leader, its followers keep playing the leader's music.
 
 The `/room` websocket that pages and peers use speaks the same requests, one per line, and anyone on the LAN can send them, as anyone on the LAN can send MPD commands to the page's websocket. Port 8928, which carries the audio, accepts only the declared rooms' servers, through Noise with the pre-shared keys.
 
 ### Acoustics
 
-A group plays in time at each room's DAC. Sound then takes time to travel, about 2.9 milliseconds per metre, so a listener standing in one room hears that room's speakers before the speakers in the next room. `multiroom.acoustics` declares those travel times, and the source delays the nearer rooms so that the sound from every room arrives together at one listening spot, the focus.
+A group plays in time at each room's card. Sound then takes time to travel, about 2.9 milliseconds per metre, so a listener standing in one room hears that room's speakers before the speakers in the next room. `multiroom.acoustics` declares those travel times, and the leader has each room play early by its travel time, so the sound from every room arrives together at one listening spot, the focus. The room you stand in plays last.
 
-`acoustics.<focus>.<room>` is the number of milliseconds from `<room>`'s speakers to the listening spot in `<focus>`, `<focus>` included. For a kitchen listener 2 metres from the kitchen speakers and 6 metres from the lab's, and a lab listener 2 metres from the lab speakers and 6 metres from the kitchen's:
+`acoustics.<focus>.<room>` is the number of milliseconds from `<room>`'s speakers to the listening spot in `<focus>`. Each direction is its own number: the lab heard from the kitchen is `acoustics.kitchen.lab`, and the kitchen heard from the lab is `acoustics.lab.kitchen`. They need not be equal. Leave a room out of a focus where it cannot be heard.
 
 ```nix
 acoustics = {
-  kitchen = {
-    kitchen = 6;
-    lab = 17;
-  };
-  lab = {
-    lab = 6;
-    kitchen = 17;
-  };
+  kitchen.lab = 31;
+  lab.kitchen = 28;
 };
 ```
 
-Leave a room out of a focus where it cannot be heard. The focus is the source room while it plays its own queue, otherwise the first follower by name; `pin <room>` on the source fixes it. Without `acoustics` every room is aligned at its DAC, which is right for rooms you cannot hear from each other. A calibration by ear from the page is specified but not built yet, so the numbers come from a tape measure. Declare them in `rooms/default.nix`, because every room must hold the same ones.
+The numbers are found by ear, from the page. With this room playing in a group, the Rooms view offers a calibration: stand where you listen in this room, pick one other room of the group, and the music stops while the two rooms play a click every three quarters of a second on a faint bed of noise. Move the slider until the two clicks are heard as one. Two balls bounce with the clicks, each landing as its own room's click leaves its speakers. The page then prints the line to declare, `services.nixtune.multiroom.acoustics.<this room>.<other room> = <ms>;`. Turn this room down and the far room up while you do it, so the far room is not drowned. To measure the other direction, stand in the other room, open that room's page, and calibrate from there.
+
+A slider under zero means this room's own sound is the late one, which a television or a receiver on its output does. Measure from the other room as well, then declare half the sum of the two numbers as the travel both ways and half their difference as the late room's `outputDelay`.
+
+The focus is the room pinned with Pin focus on the Rooms view; with none pinned it is the leader while the leader plays its own stream, and otherwise the first room of the group by name. Declare the same table on every room, in `rooms/default.nix`: a leader aligns with its own copy, so a room that lacks a line aligns that pair at the card.
+
+Without `acoustics` every room is aligned at its card, which is right for rooms you cannot hear from each other.
 
 ### Adding or removing a room, or replacing the keys
 
@@ -889,47 +924,58 @@ Every check here prints states and log lines, never a secret.
 
 **workstation**
 ```fish
-ssh admin@kitchen.lan "nixtune-room ctl status; mpc outputs"
+ssh admin@kitchen.lan "systemctl is-active mpd nixtune-deck nixtune-room nixtune-player; nixtune-room ctl status"
 ```
 ```fish
-ssh admin@kitchen.lan "journalctl -b -u nixtune-room -u nixtune-player --no-pager -n 100"
+ssh admin@kitchen.lan "cat /proc/asound/cards"
+```
+```fish
+ssh admin@kitchen.lan "journalctl -b -u nixtune-deck -u nixtune-room -u nixtune-player --no-pager -n 100"
 ```
 
-`mpc outputs` shows what MPD is actually doing, which is what to compare with the status line: a room alone (`path=direct`) has its DAC output enabled and `(multiroom)` disabled, a source (`path=own-server`) has its DAC output disabled and `(multiroom)` enabled, and a follower (`path=peer-server`) has both disabled. These are the messages that matter, and what each one means:
+The first must print `active` four times, and the second must list the room's card: a room whose kernel has no sound card plays nothing in any mode, and the deck's journal then says `Cannot get card index` once a second. The Rooms view shows a failed request's reason on the room's row. These are the journal lines that matter, and what each one means:
 
 | Log line | Meaning |
 | --- | --- |
+| `group: the card is the player's, the stream is on` | The deck, on a leader: what the coordinator asked for is so. `the deck's` and `off` are a room alone. |
+| `group: taking the card's sound down for a handover` | The deck is giving up a card that was sounding, over its 40 ms ramp. |
+| `group: taking the card's control down before the player is let go` | The deck's hush before a sounding player is released. |
 | `the server key's public half is ..., but this room is declared with ...` | nixtune-room refuses to start: the room's server key and its `serverKey` in `keys.nix` are from different runs of `nixtune-room keys`. |
 | `PSK for <room>: ...` | A pre-shared key file is missing or is not a 32-byte key. Check the lengths as in step 5. |
 | `<room>'s player: does not hold this server's PSK (it answered with the Sentinel); its pairing store needs provisioning` | That room's player has keys from a different run. Deploy every room from the same run. |
 | `<room>'s player: answered with client_id ..., not the declared player key` | The player that answered is not the one `peers.nix` declares for that room: a wrong `host`, or keys from a different run. |
-| `<room>'s player: ...; trying again while it is held` | Nothing listens on that room's port 8928 yet. Normal for a moment while a player restarts; if a follow then fails `player-not-ready`, look at that room's own log. |
-| `Audio device 'nixtune' not found. Waiting for it to become available.` | The player started while another program had the DAC open, and waits for it. Something other than MPD is holding the card, since the coordinator frees it from MPD before the player needs it. |
-| `<source> did not answer hold <room>: ...` | The follower could not reach the source's coordinator through `http://<source host>/room`: a name that does not resolve, a source that is down, or a source without multiroom enabled. |
-| `the player did not report the DAC closed within 3 seconds; going on` | The player's stop hook did not reach the coordinator. The coordinator waits three seconds and goes on, and MPD may then find the card busy. |
-| `effect Act ... failed: ...` | A switch the coordinator meant to make did not happen; `mpc outputs` shows the result. |
+| `<room>'s player: ... (Connection refused); trying again while it is held` | Nothing listens on that room's port 8928 yet. Normal for a moment while a player restarts. If it lasts, that room's `nixtune-player` is failing: read its own journal. |
+| `<room>'s player: said goodbye: another_server` | Another room's server took that player. Once, at a change of leader, is normal. Repeating every few seconds means two rooms each believe they lead the other. |
+| `Audio device 'nixtune' not found. Waiting for it to become available.` | The player started while another program had the card open, and waits for it. |
+| an `aplay` or `sendspin` line ending `Assertion ... failed` from alsa-lib | The player's ALSA device is one the card does not take. The player dumps core at every start and nothing listens on 8928. |
+| `<source> did not answer hold <room>: ...` | The follower could not reach the leader's coordinator through `http://<leader's host>/room`: a name that does not resolve, a leader that is down, or one without multiroom enabled. |
+| `the player did not report the DAC closed within 3 seconds; going on` | The player's stop hook did not reach the coordinator. The coordinator waits three seconds and goes on. |
+| `nixtune_group ... was refused` or `failed` | The deck did not do what the coordinator asked; the coordinator asks again at its next tick, two seconds later. |
+| `calibration: the click track is on` | A calibration is running; the music is paused and the clicks are the only sound. |
 | `<room>'s player is a second behind; a chunk was dropped` | That room's network or player fell more than a second behind the group. A weak wifi link is the usual cause. |
+
+On a card with no control of its own, `nix shell nixpkgs#alsa-utils --command amixer -D hw:CARD=<card id> sget nixtune` on the room shows the control the player's device adds. It exists from the player's first start.
 
 ### What the network carries
 
-A group streams uncompressed PCM at `multiroom.streamFormat`, 44.1 kHz, 24 bits, stereo by default: about 2.1 Mbit/s to each room in the group, the source's own player included, which stays on the source. Most music libraries are 44.1 kHz, which then is not resampled, and 16-bit files pass through 24 bits unchanged. FLAC in the stream is planned.
+A group streams uncompressed PCM at `multiroom.streamFormat`. A deck on a DAC mixes at 96 kHz and brings its mix down to 48 kHz for the stream, by a whole factor only; an HDMI room mixes at 48 kHz already. That is 48 kHz, 24 bits, stereo, about 2.3 Mbit/s to each room in the group, the leader's own player included, which stays on the leader. Every room must use the same stream format, so rooms whose decks run at rates of the two families, 44.1 and 48 kHz, cannot share a group until `seamless.format` is set on one of them. FLAC in the stream is planned.
 
 ### Testing a change to multiroom
 
-`checks.x86_64-linux.multiroom` boots two rooms in VMs, with the player on snd-aloop in place of a DAC, and checks a whole cycle: both rooms start alone, the lab plays, the kitchen follows, both players receive and play the stream for a minute with no underflow or dropped chunk, the kitchen goes back to its own queue and both rooms' MPD outputs are switched back, and a player started while something else holds the DAC waits for it. It needs a machine with KVM:
+`checks.x86_64-linux.multiroom` boots two rooms in VMs, with the player on snd-aloop in place of a DAC, and checks a whole cycle: both rooms start alone, the lab plays, the kitchen follows, both players receive and play the stream for a minute with no underflow or dropped chunk, the kitchen goes back to its own queue, and a player started while something else holds the card waits for it. It needs a machine with KVM:
 
 **workstation**, in a checkout of nixtune:
 ```fish
 nix build .#checks.x86_64-linux.multiroom -L
 ```
 
-`checks.x86_64-linux.rehearsal-multiroom` only builds a room's system, which is quicker and needs no KVM. The VMs cannot show how well the rooms keep time with each other: that needs real rooms and ears.
+The VM rooms have no sound card and so no deck: they take the path where the coordinator switches MPD's two outputs. The path every real room takes, through the deck's Conductor, is covered by the deck's and the coordinator's own test suites (`nix build .#nixtune-deck .#nixtune-room`) and by real rooms, not by a VM. `checks.x86_64-linux.rehearsal-multiroom` only builds a room's system, which is quicker and needs no KVM. Neither can show how well the rooms keep time with each other or whether a handover pops: that needs real rooms and ears.
 
 ## Hardware
 
 The hardware is two choices: `hardware.board`, the computer, and `hardware.audio`, where the sound leaves it. A combination the board does not have, such as the headphone jack on a Pi 5 or HDMI on a machine that is not a Pi, fails the build with a message that says why. Where this README says the DAC, read the room's output.
 
-Only the Raspberry Pi 5 with the HiFiBerry DAC2 HD has been run on hardware, and only on the nixos-hardware path. Every other board, output and HiFiBerry card below, and every board on nixtune's own raspberry-pi modules, has been checked by evaluating its configuration to a system, against nixos-hardware's Raspberry Pi kernel 6.18.50 and nixos-raspberrypi's 6.18.59; the card names, control names, overlay parameters and device strings come from the kernel and alsa-lib sources. Expect to be the first to play through them, and see Finding a card's names if one does not appear as described.
+Only the Raspberry Pi 5 has been run on hardware, with the HiFiBerry DAC2 HD and with HDMI, and only on the nixos-hardware path. Every other board, output and HiFiBerry card below, and every board on nixtune's own raspberry-pi modules, has been checked by evaluating its configuration to a system, against nixos-hardware's Raspberry Pi kernel 6.18.50 and nixos-raspberrypi's 6.18.59; the card names, control names, overlay parameters and device strings come from the kernel and alsa-lib sources. Expect to be the first to play through them, and see Finding a card's names if one does not appear as described.
 
 ### Minimum hardware
 
@@ -963,6 +1009,8 @@ Any computer that is not a Pi and runs NixOS works too, with `board = "other"` a
 | `hat` | any Pi | any other DAC HAT | its control, if `card.mixer` names one | yes, unless `card.convert` |
 | `none` | any | no sound, for a rehearsal VM | MPD's software volume | n/a |
 
+The Volume column is where the level goes when MPD writes the card itself (`seamless.enable` off). With `seamless.enable` on, the default, nixtune-deck applies the level to the samples on every output and holds a card's control at 0 dB; in a multiroom group it moves the level on the card's control, or on a softvol control the player's device adds where the card has none (see Volume, and every change of what is audible, and Multiroom).
+
 **dac2hd** is a Raspberry Pi with a HiFiBerry DAC2 HD. The DAC's overlay, `hifiberry-dacplushd`, goes into `config.txt`, where the GPU firmware applies it. On nixos-hardware it is also applied at build time onto the generation's device tree, with its compatible string rewritten for the board, because nixpkgs skips an overlay whose compatible string does not match the board, so that whichever device tree U-Boot is given carries it. On nixtune's raspberry-pi modules the firmware boots the kernel with the tree it built, and `config.txt` is the only place the overlay goes. The ALSA card is addressed by name, `sndrpihifiberry`, so the Pi's own audio devices cannot take its place by renumbering. Volume is the card's hardware control, `DAC`. This is the best output nixtune has, and the one to buy for if you are buying.
 
 **hifiberry** is any HiFiBerry card, named by product in `hardware.hifiberry`; see HiFiBerry cards below. The card's overlay, with any parameter it needs, goes into `config.txt` the same way as the DAC2 HD's, and the card is `sndrpihifiberry` too. `audio = "dac2hd"` and `audio = "hifiberry"` with `hifiberry = "dac2hd"` are the same output.
@@ -971,7 +1019,7 @@ On every output but `headphones`, the Pi's own analog audio is switched off in `
 
 **headphones** is the Pi's own 3.5 mm jack, on a Pi 3 B, 3 B+, 3 A+ and Pi 4 B. It is a PWM output from the SoC, not a DAC: it takes 16 bits at up to 48 kHz, so MPD resamples and reduces anything better, and its noise floor is audible on good speakers. It is fine for a kitchen radio or a first try, and it needs nothing but a cable. Volume is the card's `PCM` control; if `amixer` on your Pi shows another name, set `hardware.card.mixer` to it.
 
-**hdmi** sends digital audio to a TV or an AV receiver over one of the Pi's HDMI ports: `hardware.hdmiPort` 0 (the default; next to the power connector on a Pi 4 and Pi 5) or 1. The Pi 3 and Zero 2 W have one port, 0. The TV or receiver must be connected, and on, when the Pi boots: the Pi only offers HDMI audio to a display that says it takes audio. The Pi's HDMI accepts audio only in IEC958 frames, so every program reaches it through alsa-lib's HDMI plugin, and MPD converts to what the plugin takes. The port has no volume control of its own, so MPD scales the samples; leave the page at 100 and use the receiver's volume for the best result. On nixos-hardware this output turns on the Pi's display driver (`vc4-kms-v3d`), which the others leave off. nixos-raspberrypi keeps the display driver on for every output, and every output but this one turns its HDMI audio off (`noaudio`).
+**hdmi** sends digital audio to a TV or an AV receiver over one of the Pi's HDMI ports: `hardware.hdmiPort` 0 (the default; next to the power connector on a Pi 4 and Pi 5) or 1. The Pi 3 and Zero 2 W have one port, 0. The TV or receiver must be connected, and on, when the Pi boots: the Pi only offers HDMI audio to a display that says it takes audio. The Pi's HDMI accepts audio only in IEC958 frames, so every program reaches it through alsa-lib's HDMI plugin, and MPD converts to what the plugin takes. The port has no volume control of its own, so the level is applied to the samples; leave the page at 100 and use the receiver's volume for the best result. On nixos-hardware this output turns on the Pi's display driver (`vc4-kms-v3d`), which the others leave off. nixos-raspberrypi keeps the display driver on for every output, and every output but this one turns its HDMI audio off (`noaudio`).
 
 **usb** is a USB DAC or sound card, named by its ALSA card id in `hardware.card.id`. Most USB DACs take every rate and depth they advertise, so MPD hands them the file as it is. If MPD's log says it cannot open the output for some files, the card refuses those formats: set `hardware.card.convert = true` and MPD converts them. Set `hardware.card.mixer` to the card's volume control if it has one; without it, MPD's software volume is used. On a computer that is not a Pi, this is the output to use.
 
@@ -1087,29 +1135,81 @@ With `seamless.enable` off, MPD writes the card directly and bit-perfect, and no
 
 To watch what the deck does, `journalctl -u nixtune-deck -f -o short-precise` on the player shows every change of phase, every command as it goes to MPD and every natural crossfade, with the time of each to the microsecond.
 
+The Conductor has further commands of its own, which MPD never sees either. `nixtune_fade LEVEL MS`, `nixtune_mute MS` and `nixtune_unmute MS` move the level over exactly the milliseconds given, whatever the mode, for a client that keeps its own time, such as Home Assistant fading a room's lights and its sound together. A mute keeps the level it left, and an unmute goes back to it if nothing has set the level since. Each is answered `OK` at once while the level moves, and each must be sent on its own, not inside a command list. `nixtune_group CARD STREAM` is the multiroom coordinator's: CARD is `deck`, `player` or `away` (whose the card is) and STREAM is `on` or `off` (whether the deck's mix goes to the room's stream and not to the card). It is answered once that is so, which for a card that is no longer the deck's is once the card is free. `nixtune_group hush` takes the card's control down to silence ahead of a Sendspin player being let go.
+
+In a multiroom group the deck is still the one place a level or a fade is made. A leader's deck writes its mix, fades and crossfades included and with no level in it, to the room's stream, brought down to the stream's rate by a whole factor where the deck mixes higher. While a room's card is the Sendspin player's, the deck writes the room's level to a control of the card in half-decibel steps along the same motion, so the fader, Home Assistant and the timed fades move a room in a group exactly as they move it alone. When the card comes back the level is in the samples again and the control is put to 0 dB. See Multiroom.
+
 ## Cover art
 
 Most libraries keep the cover inside the files, which nginx cannot serve and MPD can only hand over as binary that a text websocket cannot carry. So the player builds a cache: one `cover.jpg` per album directory under `/var/lib/nixtune/art`, mirroring the library's layout, taken from a picture file beside the audio when there is one and extracted with ffmpeg from the first track otherwise. It runs ten minutes after boot and every six hours, niced and at idle IO priority, and after the first run it only touches album directories that changed. nginx serves only `.jpg` files from that tree, at `/art/`, so no audio is reachable over HTTP.
 
 ## The page
 
-A Halogen application in `packages/nixtune-web/`. It opens three websockets to MPD through websocat (on a host with a sound output, through the deck's Conductor, so what it shows is what the room hears): one for commands and their replies, one parked in MPD's `idle` command so changes arrive as they happen instead of being polled, and one for the library, so a large library query never waits behind a queue read. Every reply is collected outside the component's state, so a reply of any length costs one render. What the page may show comes from `capabilities.json`, which Nix writes beside it at build time, so a renderer that is off has no badge and a host with no library has no library tab.
+A Halogen application in `packages/nixtune-web/`. It opens three websockets to MPD through websocat (on a host with a sound output, through the deck's Conductor, so what it shows is what the room hears): one for commands and their replies, one parked in MPD's `idle` command so changes arrive as they happen instead of being polled, and one for the library, so a large library query never waits behind a queue read. A fourth goes to the deck itself, for the level, Kissaten mode and the deck's report of each sound the room is hearing. Every reply is collected outside the component's state, so a reply of any length costs one render. What the page may show comes from `capabilities.json`, which Nix writes beside it at build time, so a renderer that is off has no badge, a host with no library has no library tab, and a host with no catalog asks for none.
+
+The page's behaviour is a pure core: a state, messages, and rules that answer each message with a new state and a list of things to do (`Core.purs`, `Flow.purs`). `Main.purs` does the effects and nothing else. The core is tested without a browser.
 
 There are two pages from one bundle. The guest page, at `/`, shows what is playing and lets a guest browse the library and add to the end of the queue. Each guest browser makes up a nickname for itself, and what it adds is attributed to that nickname with an MPD sticker, which the host page shows beside each queue entry. The host page, at `ui.hostPath`, has everything, and a QR code that takes a phone to the guest page. The limit between the two is what each page offers: both reach the same websocket, and anyone on the LAN who opens a browser console can send any MPD command. That is the intended trust model for a room of invited people.
 
-**Now playing** shows the track, its cover, its format, the depth and rate the DAC is being fed, and who added it. The cover is a record sleeve with the disc standing out of it, its label turning while music plays. The half of the disc out of the sleeve blurs as the track plays, the blur sweeping from the top round to the bottom, so how far it has gone round is how far the track has gone. The title and the artist and album are drawn as a row of LED cells, one cell per character, two for the wide characters of Chinese, Japanese and Korean and for emoji. When the song the room hears changes, the record and the text change in the time the crossfade takes: the old cover and its blur fade out over the new ones, and each cell whose character changes flaps through a short run of characters taken from both titles before it lands on the new one, the cells going over one after another in reading order. Scripts whose letters join or change shape with their neighbours, such as Arabic, Hebrew, the Indic scripts and Thai, cannot be cut into cells; they are drawn as one line in the same style and change by a wipe in their reading direction. A title too long for its box fades out at its end. On the host it also has the four MPD playback modes and Clear queue, which takes two presses within three seconds because MPD has no undo for `clear`. There is no Stop.
+**The player bar** is pinned to the bottom of every host view, and there is no separate Now playing view on the host page. It holds what is playing, the position with a seek bar, previous, play or pause and next, the playback switches, and the level. What is playing is a record sleeve with the disc standing out of it, its label turning while music plays; the half of the disc out of the sleeve blurs as the track plays, a sweep from the top round to the bottom. The title and the artist and album are drawn as a row of LED cells. When the song the room hears changes, the record and the text change in the time the crossfade takes, each cell flapping through a short run of characters before it lands on the new one. Scripts whose letters join, such as Arabic, Hebrew, the Indic scripts and Thai, are drawn as one line and change by a wipe in their reading direction. Previous and next skip on a press and scrub while held. Nothing in the bar cuts: every change of what is playing goes to the deck, which crossfades it. On a narrow screen the bar shows the transport and one of its other groups at a time, chosen by small tabs, and the level sits above the transport, clear of a phone's own swipe gesture.
 
-**The player bar** sits under every host view: the position with a seek bar, then previous, play/pause and next, mute, and the volume slider, with a typed level and steppers on screens 30rem and wider. The level follows the slider promptly, or along the chosen glide in Kissaten mode, and every change of what is playing crossfades (see Volume, and every change of what is audible). In Kissaten mode the bar also has the fade knob, which sets the crossfade's length, and beside it a window showing the glide; the key in the middle of the knob and the window both step to the next glide.
+The switches are shuffle, the loop button and Kissaten mode. The loop button is one button for MPD's repeat and single: off, repeat all, repeat one, and stop after this track. Consume is on the Queue view.
 
-**Queue** lists the queue with the current track marked and the played ones dimmed. The playing row is lit from its left as far as the track has played. During a crossfade both rows have a playhead, the going one dimming as the coming one brightens, each as loud as the room hears it. The host can drag a row by its handle, or focus the handle and use the arrow keys, to reorder; tap a row to play it; and remove rows. Above the queue the host has a field for a YouTube link and a field to save the queue as a playlist.
+**The level** is a fader whose travel is in decibels, sixty of them ending at `mpd.maxVolume`, so a room that sits at 20 has its useful range across most of the fader and not in its first fifth. It moves by how far it is dragged, never to where it is touched, so a thumb landing on it cannot jump the room to a new level. Mute is its own button.
 
-**Playlists** is the other half of the Queue tab: the playlists saved on the player, which are MPD's stored playlists and survive reboots. Each can be played (replacing the queue), added to the end of the queue, opened, or deleted (two presses). An open playlist can be renamed, reordered by drag or arrow keys, and have rows removed, and the whole queue can be appended to it, which is how tracks get into an existing playlist. Saving under a name that already exists replaces that playlist after a second press. Every change is one MPD command and the page shows the result only when MPD reports it, so two pages open on the same playlist stay in step.
+**Kissaten mode** is the deck's, the same on every page, and survives a restart. With it on, adds from the library go in as whole albums, each track once, from its best copy, in playing order; the level follows the fader along the chosen glide; and every change of track fades out and in over the mode's fade. Its fade window opens in the bar and sets the fade's length and the glide.
 
-**Library** is a column browser in the style of the old iTunes library view: album artist, then album, with an optional genre column to the left, and the tracks they narrow to underneath. The artist column is AlbumArtist, which MPD falls back to Artist for, so a compilation is one row. Columns are ordered by the page, using the `*Sort` tags where a file has them and the browser's locale-aware comparison, so "The Beatles" tagged "Beatles, The" sits under B and lower-case names sort among the rest. Albums are in year order once an artist is selected. A click picks one value, shift extends, and ctrl or cmd adds or removes one; several values in a column become one regular-expression filter, so any selection is one MPD command per column. A search box narrows every column and the track list as you type. Long columns get a letter rail, which shows fewer letters on a short screen. Only the rows on screen are in the page, so a column of ten thousand artists or a track list of seventy thousand songs scrolls like a short one. The whole-library column lists are kept in the browser between visits, keyed on MPD's database stamp, so they reload only after a rescan. Tracks can be picked and queued together. A folder view shows the library as MPD indexes it.
+**The lock** guards what is playing against the hand on this screen: while it is on, nothing done on this page starts another track, skips, seeks, or replaces or clears the queue. Adding, moving and removing other rows go on as usual. It is this browser's own.
 
-**Radio** plays the stations declared in `radio.stations`. **QR** shows the code for the guest page.
+**Queue** lists the queue with the current track marked and the played ones dimmed. The playing row is lit from its left as far as the track has played, and during a crossfade both rows have a playhead. Rows can be dragged to reorder, started and removed. With a catalog, each row shows its key and tempo, two neighbouring rows whose keys mix are marked, and a panel beside the queue shows everything the catalog knows of the playing track. A row also shows the saved playlists its track is in, each in the playlist's colour. A queue of a thousand rows draws only the rows near the screen in full. Above the queue the host has a field for a YouTube link and a field to save the queue as a playlist. Clear queue takes two presses within three seconds, because MPD has no undo for `clear`. There is no Stop.
+
+**Playlists** is the other half of the Queue view: the playlists saved on the player, which are MPD's stored playlists and survive reboots. Each has a colour, given at random when first seen and kept as an MPD sticker so every page shows the same one. Each can be played (replacing the queue), added to the end of the queue, opened, or deleted (two presses). An open playlist can be renamed, reordered and have rows removed, and adds from the library can go straight onto the end of a playlist instead of the queue. Every change is one MPD command and the page shows the result only when MPD reports it, so two pages open on the same playlist stay in step.
+
+**Smart playlists**, with a catalog, are built from a rule on the Playlists side. What the rule finds follows every change to it, with no button to press. Keys are chosen on a Camelot wheel, not typed: a press on a key puts it in the rule or takes it out, the patterns of keys that go together are offered beside it, and each wedge shows how many of the tracks found are in that key. Saving runs the rule once and writes what it found as an ordinary stored playlist, with the rule kept on it as a sticker so it can be made again when the library has grown.
+
+**Library** is a column browser in the style of the old iTunes library view: genre, album artist and album, with the tracks they narrow to underneath. The columns can be shown, hidden, put in another order and dragged to other widths, as can the divider under them, and the arrangement is kept in the browser. The artist column is AlbumArtist, which MPD falls back to Artist for, so a compilation is one row. Columns are ordered using the `*Sort` tags where a file has them. A click picks one value, shift extends, and ctrl or cmd adds or removes one. A search box narrows every column and the track list as you type. The track table's columns are properties of a track, each of which can be switched on or off, moved and resized. With a catalog the track list is the catalog's: one row for each sound, so a second copy of the same rip is not a second row, with more about each file than MPD's listing carries, and a click on a heading sorts by it. Without one the list is MPD's own, the catalog-only columns are blank and no heading sorts. Only the rows on screen are in the page, and what is picked is kept as runs of rows, so select all on seventy thousand tracks is one run. A folder view shows the library as MPD indexes it.
+
+**Radio** plays the stations declared in `radio.stations`. **Rooms**, with multiroom on, is the house: each room's role, its fader, the buttons that group rooms, and the calibration (see Multiroom). **QR** shows the code for the guest page.
 
 **Party mode**, with `party.enable`, gives guests the queue, read only, with a vote against each track. When `party.vetoes` different guests have voted against a track it leaves the queue. The tally is an MPD sticker, so every browser sees the same count and nothing on the Pi keeps score. It is not a voting system: a guest who clears their browser storage can vote again.
+
+## The catalog
+
+`services.nixtune-catalog` (`nixosModules.catalog`, `packages/nixtune-catalog`, Haskell) keeps the music library as a PostgreSQL database. It is separate from MPD's own database, which still does the playing, and nothing needs it to play music. It runs on whichever machine is given the job: the player, or another machine that can read the same library. A player on an SD card is better served by a catalog kept elsewhere, because a database writes constantly and an SD card wears.
+
+It walks every directory in `roots`, which it only reads, and keeps a row for every audio file: where it is, every tag it carries, its format, and an id made from its sound alone, the SHA-256 of the audio packets, so a retag leaves the id unchanged and two copies of one rip share it. A root that is missing or empty marks nothing as gone, so a NAS that is down does not empty the catalog.
+
+`cpu.percent` is its share of the whole machine while anything else is using it; when the machine has been quiet for `cpu.idleFor` seconds it goes up to `cpu.idlePercent`. `hours` limits it to part of the day and `maxReadMbps` limits what it reads from the library. The unit also runs at the kernel's lowest priority for processor and disk.
+
+With `analysis.enable`, on x86 only, every recording is analysed with Essentia's music extractor for tempo, key and timbre, and measured for loudness the way broadcasters do (EBU R 128). One recording takes a good part of a minute of one processor, so a large library is weeks of work at a small share; the work is kept as it goes.
+
+With `api.enable`, a second service answers a player's page over plain HTTP on `api.address` and `api.port`, reading only. It listens on its own machine until `api.address` says otherwise, and the module opens no firewall port. A player reaches it through its own nginx once `services.nixtune.catalog.url` names it. The catalog must read the same library, from the same root, as the player's MPD, because the page asks about files by the names MPD gives them.
+
+`fetch.command` is a hook for tracks somebody wants that the library lacks: a program of your own, run once a pass for each wanted row, told what is wanted through `NIXTUNE_WANTED_*` variables and where to put it through `NIXTUNE_INTAKE`. The catalog knows nothing about where a track comes from.
+
+A status file in the Prometheus text format, `/run/nixtune-catalog/catalog.prom`, says how far the catalog has got, for the node exporter's textfile collector. `nix/module/catalog.nix` documents all of this at its top.
+
+A catalog on a machine beside the player:
+
+```nix
+{
+  imports = [ nixtune.nixosModules.catalog ];
+
+  services.nixtune-catalog = {
+    enable = true;
+    roots = [ "/srv/music" ];
+    cpu.percent = 25;
+    analysis.enable = true;
+    api = {
+      enable = true;
+      address = "0.0.0.0";
+    };
+  };
+  networking.firewall.allowedTCPPorts = [ 8611 ];
+}
+```
+
+and on the player, `services.nixtune.catalog.url = "http://that-machine.lan:8611";`.
 
 ## YouTube
 
@@ -1117,7 +1217,7 @@ With `youtube.enable`, the host page's Queue tab has a field for a YouTube link.
 
 The downloads are part of the library. Every one is tagged with album artist `youtube.artist`, "YouTube" unless you set another, and the page pins that artist to the top of the artist column. The album is YouTube's album name when it has one and the channel name otherwise. Search finds them like anything else. Retag a file with a real album artist and it moves into the rest of the library; rename it, but keep the `[<id>]` in the name, or the same link fetches it again.
 
-The helper is a socket-activated systemd unit with the same shape as the volume helper, reached at `/youtube`. It never hands the browser's URL to yt-dlp: it takes the video or playlist id out of a youtube.com or youtu.be link and builds the URL from the id alone, and refuses anything else. yt-dlp runs with `--ignore-config`, a length limit that also refuses live streams, a size limit, a fifteen-minute limit per video, and one download at a time. Anyone who can reach the page can use it.
+The helper is a socket-activated systemd unit, reached through the page's nginx at `/youtube`. It never hands the browser's URL to yt-dlp: it takes the video or playlist id out of a youtube.com or youtu.be link and builds the URL from the id alone, and refuses anything else. yt-dlp runs with `--ignore-config`, a length limit that also refuses live streams, a size limit, a fifteen-minute limit per video, and one download at a time. Anyone who can reach the page can use it.
 
 Setting it up:
 
@@ -1137,6 +1237,8 @@ YouTube changes what yt-dlp has to do every few weeks. When fetches start failin
 
 `mpd.exposeOnLan = true` opens port 6600 on every address, and Home Assistant's MPD integration connects to it. On a host with a sound output that port is nixtune-deck's Conductor, so Home Assistant's skips, pauses and seeks fade like the page's, its volume slider moves the deck's level (it no longer mutes a DAC2 HD), and the track and position it shows are what the room is hearing. Transport, the queue and saved playlists work as before. The Conductor listens on IPv4 only, so point Home Assistant at the player's IPv4 address or a name that resolves to it.
 
+For an automation that keeps its own time, the Conductor's `nixtune_fade LEVEL MS`, `nixtune_mute MS` and `nixtune_unmute MS` move the level over exactly the milliseconds given, so a room's sound can go down with its lights and come back to where it was (see Volume, and every change of what is audible). They work the same on a room in a multiroom group.
+
 ## First boot on wifi
 
 The wifi passphrase is a secret, and a secret encrypted to the host needs the host's key, which does not exist until the image has booted once. So the first boot is on ethernet, the host key is read, the secret is written, and the next deploy brings the wifi profile. Steps 3 to 6 of the walkthrough above are exactly that.
@@ -1148,31 +1250,35 @@ The page is built from `packages/nixtune-web/spago.lock` with nothing but nixpkg
 ## Known issues
 
 - `packages.<system>.upmpdcli` has placeholder hashes and does not build, so `renderers.upnp` cannot be enabled.
-- The CI workflow now runs `nix flake check` on an x86_64 runner and an aarch64 runner. No run of it has passed yet.
+- The CI workflow runs `nix flake check` on an x86_64 runner and an aarch64 runner. No run of it has passed yet.
 - The flake's nixpkgs is pinned because nixpkgs' prebuilt purs segfaults on newer revisions.
 - MPD's `setvol` mutes the DAC2 HD. With the deck in front of MPD no client can reach it; on a host with no page (no deck) a client that sets volume still mutes the room.
-- The streaming deck has been tested against a simulated MPD and card and end to end against a fake MPD streaming through its feed, not yet on the DAC2 HD. While it streams it is the audio path: if it stops, MPD stops playing with an output error, systemd restarts the deck within a second, and play has to be pressed again.
+- While the deck streams it is the audio path: if it stops, MPD stops playing with an output error, systemd restarts the deck within a second, and play has to be pressed again.
 - The deck's Conductor listens on IPv4 only.
-- A multiroom group plays past the deck. Multiroom was designed when MPD wrote the card, and to stream to other rooms the coordinator still switches MPD from its direct output, which is now the deck's pipe, to the stream. In a group there is therefore no fade on a skip or a pause, no crossfade at a track's end, and the deck's level is not applied: the card's control is at 0 dB, so a room in a group plays at full level. One room alone is not affected. `.inference/nixtune.allium` decision 48 b is the design that fixes it: the deck's mix feeds the stream, so every room hears the same fade at the same moment, and each room's level is applied at its own card. Do not form a group on rooms that run the deck until that is built.
+- Multiroom first ran on two real rooms on 2026-12-14, a Pi 5 with a DAC2 HD and a Pi 5 on HDMI, and has had one day of use. A group forms and plays, each room's fader moves its own level, and a delay was calibrated by ear. Several fixes made that day are tested in the suites and have not yet been heard on the rooms: the level matching between a room alone and in a group, the fade in of a player's first sound, the hush before a player is let go, a pause in a group, and a change of leader. `.inference/nixtune-multiroom.allium` records each with what would close it.
+- A room that leads goes from its deck's rate to the stream's on its card (96 kHz to 48 kHz on a DAC), when the Sendspin player opens it. Whether the DAC2 HD pops at that change has not been settled; no fade in the samples reaches it.
+- Starting and ending a calibration clears every player's buffer, which cuts whatever is sounding. It is the one place left where a group's sound stops without a fade.
+- On an HDMI room the calibration's clicks were not heard until a bed of noise was added under them, on the reasoning that an HDMI sink mutes on digital silence and opens too slowly for a click. That change has not been heard yet.
+- `multiroom.acoustics` must be the same table on every room, and nothing checks that it is.
+- On 2026-12-14 the reference player's DAC2 HD was missing from the kernel after a reboot (`/proc/asound/cards` listed nothing) although its driver had loaded. The cause has not been found.
+- The multiroom VM test runs rooms with no sound card, which switch MPD's outputs; the route real rooms take, through the deck, has no VM test.
 - While AirPlay has the card, pressing play on the page starts MPD with nowhere to play: the deck cannot open the card and takes the track in silently. Stop the AirPlay stream first.
 - The deck crossfades every two tracks at their natural end, including consecutive tracks of a live album or a classical work, as MPD's own crossfade did. Setting the crossfade to 0 turns it off.
 - In a pretend setup the start of a natural crossfade carried a few tens of milliseconds of the old track at the very start of the new one's fade in, about 0.3 dB louder for that moment. This is to be measured on the player.
-- Bit-perfect hosts (`seamless.enable` off) still use MPD's own crossfade, which dips 3 dB at its middle.
+- Bit-perfect hosts (`seamless.enable` off) still use MPD's own crossfade, which dips 3 dB at its middle, and have no fades and no level of their own in a multiroom group.
 - shairport-sync is given the hardware mixer, and nobody has yet checked whether its writes hold on the DAC2 HD.
-- Only the Raspberry Pi 5 with the DAC2 HD has run on hardware, on nixos-hardware. nixtune's own raspberry-pi modules, every other board, output and HiFiBerry card have been evaluated, not booted or played through (see Hardware).
+- Only the Raspberry Pi 5 has run on hardware, with the DAC2 HD and with HDMI, on nixos-hardware. nixtune's own raspberry-pi modules, every other board, output and HiFiBerry card have been evaluated, not booted or played through (see Hardware).
 - nixos-raspberrypi builds its kernels with its own nixpkgs, nixos-26.05, and nixos-unstable's modules read two kernel attributes that release does not set. nixtune's raspberry-pi modules add them (`nix/raspberry-pi.nix`) without changing the kernel's derivation, so it still comes from the cache. The shim steps aside on its own once nixos-raspberrypi moves to a nixpkgs that sets them.
-- nixtune carries a patch to shairport-sync for AirPlay 2's ports. It is tested against socket binding on Linux (a free port is found in the range, a full range fails cleanly, a port in TIME_WAIT is reused, a UDP port is never shared) and builds with no warnings. On the reference player, on 2026-11-18, two Apple devices streamed over IPv6 and took over from each other repeatedly, with every shairport-sync socket on 7000 or in 6200 to 6231. That test also showed upstream never closes each connection's event and data listening sockets, which would fill a 32-port range; the patch now closes them when a connection ends, and that part has not yet run on a player. `sudo ss -tlpn | grep -c convolver` on the player counts shairport-sync's listeners (it reports itself as `convolver`); the count should fall back toward 2 when senders disconnect instead of climbing.
+- nixtune carries a patch to shairport-sync for AirPlay 2's ports. It is tested against socket binding on Linux and builds with no warnings. On the reference player, on 2026-11-18, two Apple devices streamed over IPv6 and took over from each other repeatedly, with every shairport-sync socket on 7000 or in 6200 to 6231. That test also showed upstream never closes each connection's event and data listening sockets, which would fill a 32-port range; the patch now closes them when a connection ends, and that part has not yet run on a player. `sudo ss -tlpn | grep -c convolver` on the player counts shairport-sync's listeners (it reports itself as `convolver`); the count should fall back toward 2 when senders disconnect instead of climbing.
 - HDMI audio needs the TV or receiver connected and on when the Pi boots. What happens when it is turned on after boot has not been measured.
 - `audio = "headphones"` builds for a Compute Module 4, which has no headphone jack, because `pi4` covers it; MPD then finds no card.
-- The page reads the whole queue and the whole of an open playlist at once. Both are fine at a few hundred tracks and are meant to become windowed reads.
+- The catalog's analysis runs on x86 only, because the extractor is a 2015 binary.
 - Nothing on the root filesystem is ephemeral yet; `persistPaths` is published for when it is.
-- Multiroom has been run in VMs, two rooms on snd-aloop, and not yet on two Pis. How the DAC2 HD behaves when it is handed between MPD and the player at real switch times is not yet known.
-- The page has no rooms panel: grouping is done with `nixtune-room ctl` or the `/room` websocket, and a following room's page shows its own paused queue rather than the source's.
-- How closely two rooms keep time has not been measured. `multiroom.acoustics` is declared by hand; the calibration by ear from the page is specified and not built.
+- A following room's page shows its own paused queue rather than the leader's.
 - Adding or removing a room means new keys for the whole home and a deploy of every room.
-- The player's start and stop hooks run as separate processes. When a player is handed straight from one room's server to another's, their reports to the coordinator can arrive out of order, and the coordinator may then hand the DAC back without waiting.
+- The player's start and stop hooks run as separate processes. When a player is handed straight from one room's server to another's, their reports to the coordinator can arrive out of order, and the coordinator may then hand the card back without waiting.
 - AirPlay is the only interruption a room understands. A Sendspin server that is not one of the declared rooms cannot reach the player at all yet.
-- A group streams PCM; FLAC in the stream, track metadata to followers, and one library shared by every room are planned.
+- A group streams PCM; FLAC in the stream, track metadata to followers, a volume trim per room declared like the delays, and one library shared by every room are planned.
 - The Sendspin protocol is a preview, and a new sendspin-cli or aiosendspin release can change the wire format or the player's state files. Move to a new release only as described under Maintenance.
 
 ## Notes
