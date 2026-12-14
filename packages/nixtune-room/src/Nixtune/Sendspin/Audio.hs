@@ -27,6 +27,7 @@ module Nixtune.Sendspin.Audio
   , clickLength
   , clickSample
   , clickChunk
+  , bedSample
   )
 where
 
@@ -35,13 +36,13 @@ import Data.ByteString qualified as ByteString
 import Data.ByteString.Internal qualified as Internal
 import Data.ByteString.Unsafe (unsafeIndex)
 import Data.Foldable (find)
-import Data.Bits (shiftL, shiftR, (.|.))
+import Data.Bits (shiftL, shiftR, xor, (.&.), (.|.))
 import Data.Int (Int64, Int8)
 import Data.Sequence (Seq, ViewL (..), viewl, (|>))
 import Data.Sequence qualified as Seq
 import Data.Text (Text)
 import Data.Text qualified as Text
-import Data.Word (Word8)
+import Data.Word (Word32, Word8)
 import Foreign.Ptr (Ptr, plusPtr)
 import Foreign.Storable (poke)
 import Nixtune.Sendspin.Message (PcmFormat (..), SupportedFormat (..))
@@ -245,8 +246,28 @@ clickSample p
     attack = min 1 (fromIntegral p / 250)
     decay = exp (negate (fromIntegral p) / 2500)
 
+-- | The bed under the click track at a time: white noise 42 dB under
+-- the click, the same in every room, from -1 to 1. It is there so the
+-- track is never digital silence. An HDMI sink (a monitor, an audio
+-- extractor, a receiver) mutes its output on digital silence and takes
+-- longer to open again than a click lasts, so a track of clicks in
+-- silence is never heard through one, while music is: on labtunes
+-- (vc4-hdmi) on 2026-12-14 the clicks were unheard at any level and the
+-- music played. The bed is also how a room is known to be playing the
+-- track at all: turned up, it is a faint hiss.
+bedSample :: Int64 -> Double
+bedSample t =
+  let h = (fromIntegral t * 2654435761 + 40503) :: Word32
+      x = (h `xor` (h `shiftR` 15)) * 2246822519
+      y = x `xor` (x `shiftR` 13)
+   in fromIntegral (y .&. 0xffff) / 32768 - 1
+
+-- | How far under the click's peak the bed's is, as a factor: 42 dB.
+bedLevel :: Double
+bedLevel = 1 / 128
+
 -- | A chunk of the click track for one player: so many frames from a
--- timestamp, silent but for the clicks, in the player's PCM format. A
+-- timestamp, the bed and on it the clicks, in the player's PCM format. A
 -- room's lead is how long before the focus room's click its own leaves
 -- its speakers; the focus room's is 0. The click is placed to the
 -- sample, so a change of lead is heard at the very next click.
@@ -257,7 +278,7 @@ clickChunk f ts frames lead =
           | i >= frames = pure ()
           | otherwise = do
               let t = ts + fromIntegral i * 1000000 `div` fromIntegral (pcmRate f)
-                  v = clickSample ((t + lead) `mod` clickPeriod)
+                  v = clickSample ((t + lead) `mod` clickPeriod) + bedLevel * bedSample t
                   n = round (v * peak) :: Int
               sequence_
                 [ poke (dst `plusPtr` ((i * channels + c) * width + b)) (fromIntegral (n `shiftR` (8 * b)) :: Word8)

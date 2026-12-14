@@ -17,6 +17,11 @@ cd24 = StreamFormat 44100 24 2
 pcm :: Int -> PcmFormat
 pcm = PcmFormat 44100 `flip` 2
 
+-- | Runs of equal neighbours.
+group' :: [Int] -> [[Int]]
+group' [] = []
+group' (x : xs) = let (same, rest) = span (== x) xs in (x : same) : group' rest
+
 spec :: Spec
 spec = do
   describe "packing" $ do
@@ -71,28 +76,40 @@ spec = do
          in fadeIn (pcm 16) total raw === raw
 
   describe "the click track" $ do
-    let frame16 bytes i = ByteString.take 4 (ByteString.drop (i * 4) bytes)
-        silentAt bytes i = frame16 bytes i == ByteString.replicate 4 0
-        firstSound bytes = head ([i | i <- [0 .. ByteString.length bytes `div` 4 - 1], not (silentAt bytes i)] <> [-1])
+    let left16 bytes i = let lo = fromIntegral (ByteString.index bytes (i * 4)) :: Int; hi = fromIntegral (ByteString.index bytes (i * 4 + 1)) in (lo + hi * 256 + 32768) `mod` 65536 - 32768
+        -- The bed never passes 128 of 16383; the click does within its
+        -- first few samples.
+        firstSound bytes = head ([i | i <- [0 .. ByteString.length bytes `div` 4 - 1], abs (left16 bytes i) > 600] <> [-1])
     it "puts the focus room's click on the whole multiples of the period" $ do
       -- 20 ms from 5 ms before a multiple: the click starts at frame
       -- 221, the first whose time is at or after it (220.5 frames in).
       let chunk = clickChunk (pcm 16) (3 * clickPeriod - 5000) 882 0
       ByteString.length chunk `shouldBe` 882 * 4
-      firstSound chunk `shouldSatisfy` (\i -> i >= 221 && i <= 222)
+      firstSound chunk `shouldSatisfy` (\i -> i >= 221 && i <= 224)
     it "plays another room's click earlier by its lead, to the sample" $ do
       let near = clickChunk (pcm 16) (3 * clickPeriod - 15000) 882 0
           ahead = clickChunk (pcm 16) (3 * clickPeriod - 15000) 882 10000
       -- 10 ms at 44.1 kHz is 441 frames.
       firstSound near - firstSound ahead `shouldBe` 441
-    it "is silent between clicks" $
-      clickChunk (pcm 24) (clickPeriod `div` 2) 882 0 `shouldBe` ByteString.replicate (882 * 6) 0
+    it "is never digital silence between clicks: a bed of noise 42 dB under the click" $ do
+      let chunk = clickChunk (pcm 16) (clickPeriod `div` 2) 882 0
+          ls = [left16 chunk i | i <- [0 .. 881]]
+      maximum (map abs ls) `shouldSatisfy` (\m -> m > 100 && m <= 128)
+      length (filter (== 0) ls) `shouldSatisfy` (< 20)
+      -- No run of zeros long enough for a sink to call silence.
+      maximum (0 : map length (filter ((== 0) . head) (group' ls))) `shouldSatisfy` (< 4)
+      abs (fromIntegral (sum ls) / 882 :: Double) `shouldSatisfy` (< 12)
+    it "has the same bed whatever chunks it is cut into" $ do
+      let whole = clickChunk (pcm 24) 1000000 882 0
+          a = clickChunk (pcm 24) 1000000 441 0
+          b = clickChunk (pcm 24) 1010000 441 0
+      a <> b `shouldBe` whole
     it "is the same in both channels and never clips" $
       property $ \(NonNegative k) ->
         let chunk = clickChunk (pcm 16) (fromIntegral (k :: Int) * 20000) 882 0
             s16 i = let lo = fromIntegral (ByteString.index chunk i) :: Int; hi = fromIntegral (ByteString.index chunk (i + 1)) in (lo + hi * 256 + 32768) `mod` 65536 - 32768
             frames = [(s16 (i * 4), s16 (i * 4 + 2)) | i <- [0 .. 881]]
-         in conjoin [all (uncurry (==)) frames === True, all (\(l, _) -> abs l <= 16383) frames === True]
+         in conjoin [all (uncurry (==)) frames === True, all (\(l, _) -> abs l <= 16383 + 128) frames === True]
     it "starts sharply and has died away by its end" $ do
       abs (clickSample 250) `shouldSatisfy` (> 0.5)
       abs (clickSample (clickLength - 1)) `shouldSatisfy` (< 0.02)

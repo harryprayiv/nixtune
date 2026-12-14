@@ -1068,8 +1068,8 @@ default KnownIssue handover_pops = {
 default KnownIssue click_sender_not_run_against_a_player = {
     name: "the click track was heard in one room of two",
     status: open,
-    effect: "RUN 2026-12-14 between nixtune and labtunes: the clicks were heard on nixtune and not on labtunes. The sender treats the two rooms alike, so the difference is after it. The clicks were 18 dB down in both rooms (KnownIssue level_control_unheard) and at half of full scale under each room's own fader, so on labtunes they may only have been too quiet. If they are still unheard there with the level put right and the room's fader up: an HDMI sink that mutes on digital silence and takes longer to open than a 12 ms click lasts is the next thing to rule out",
-    closes_when: "a calibration is run between two rooms, the clicks are heard in both and are heard to move with the slider"
+    effect: "RUN 2026-12-14 between nixtune (DAC2 HD) and labtunes (vc4-hdmi): the clicks were heard on nixtune and not on labtunes, twice. The second time both players' own volume was confirmed at 100 (rule PlayerVolumeIsUnity, settings-daemon.json read on both rooms) and labtunes was turned right up, so it was not level. The sender treats the two rooms alike and labtunes plays the group's music, so the difference is after the sender, and the one thing only labtunes has is HDMI. The click track was digital silence with 12 ms of click every 750 ms; an HDMI sink mutes on digital silence and takes longer to open again than that. Not proven: what the sink on labtunes does was not measured. Changed the same day: the track now lies on a bed of white noise 42 dB under the click, so it is never silence, and a room turned up gives a faint hiss that shows it is playing the track at all. Not yet heard",
+    closes_when: "a calibration is run between two rooms, the clicks are heard in both and are heard to move with the slider. If labtunes gives the hiss and no click, or neither, this hypothesis is wrong and the player's journal on labtunes during a calibration is the next thing to read"
 }
 
 default KnownIssue conductor_route_not_rehearsed = {
