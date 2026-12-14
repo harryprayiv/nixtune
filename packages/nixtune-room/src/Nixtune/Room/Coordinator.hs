@@ -197,7 +197,16 @@ handle cfg now ev st = case ev of
     _ -> (st, mempty)
   MpdPlaying b ->
     ( st {mpdPlaying = b}
-    , afterwards [FlushAndSeekBack | mpdPlaying st, not b, streaming st]
+    , -- PauseClears is for a room where MPD writes the stream itself:
+      -- its pause is a hard stop, and what was sent and not yet heard
+      -- is thrown away and MPD moved back by it. On a room whose deck
+      -- carries the sound a pause is the deck's fade out, which is IN
+      -- the stream and comes after MPD has stopped (the deck fades out
+      -- of what it holds ahead). Clearing there cut every room off at
+      -- once and then, when a fade outlasted the two seconds the server
+      -- discards for, played them the end of it: heard on 2026-12-14.
+      -- The stream is left alone and every room hears the fade.
+      afterwards [FlushAndSeekBack | mpdPlaying st, not b, streaming st, routing cfg == ByOutputs]
     )
   Tick -> tick cfg now st
 

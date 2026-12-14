@@ -191,6 +191,11 @@ spec = do
       let (st, es) = conducted lab (labHoldingKitchen <> [(2000, PlayerGone kitchen), (13000, Tick)])
       last es `shouldBe` [Act Hush, Act ReleaseOwnPlayer, Act (Route CardDeck False), StatusChanged]
       path st `shouldBe` Direct
+    it "leaves the stream alone at a pause: the deck's fade out is in it, for every room to hear" $ do
+      let (_, es) = conducted lab (labHoldingKitchen <> [(1000, MpdPlaying False)])
+      concat es `shouldNotContain` [FlushAndSeekBack]
+      let (_, es') = scenario lab (labHoldingKitchen <> [(1000, MpdPlaying False)])
+      last es' `shouldContain` [FlushAndSeekBack]
     it "does not hush for AirPlay, which cuts in at once" $ do
       let (_, es) = conducted lab (labHoldingKitchen <> [(1000, req 3 (ReqInterruptionStarts AirPlay))])
       [a | Act a <- last es, a == Hush] `shouldBe` []

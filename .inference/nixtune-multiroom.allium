@@ -1472,11 +1472,42 @@ rule AudienceGoneForGood {
 -- M11.
 rule PauseClears {
     when: MpdStateChanges(source, playing, paused)
-    requires: source.fifo_output_enabled
+    requires: source.fifo_output_enabled and source.routing = outputs
     let unheard = LastChunkEnd(source) - ServerNow(source)
     ensures:
         SendspinServerClears(source)
         MpdReceives(source, seekcur(-unheard))
+}
+
+rule PauseFadesInTheStream {
+    when: MpdStateChanges(source, playing, paused)
+    requires: source.routing = conductor
+    ensures: not SendspinServerClears(source)
+
+    @guidance
+        -- ENVELOPES ARE THE CONDUCTOR'S. On a room whose deck carries
+        -- the sound, every change in what a listener hears is an
+        -- envelope the deck makes: in the samples of its mix, which is
+        -- the group's stream, or on the card's control (rules
+        -- LevelAtTheCard, HushBeforeRelease). The server carries the
+        -- stream and does not cut it. A pause is the deck's fade out,
+        -- made from what the deck holds ahead after MPD has already
+        -- stopped; it goes down the stream and every room hears it, a
+        -- send-ahead later than the press.
+        -- HEARD 2026-12-14, before this rule: rule PauseClears, written
+        -- for MPD's own fifo output, still ran on these rooms. MPD's
+        -- pause arrived at the start of the deck's fade, the server
+        -- cleared every player (a cut) and discarded the stream for two
+        -- seconds, and Kissaten mode's 2.5 s fade outlasted that, so its
+        -- last half second was then played: a cut, then a scrap of music
+        -- fading down. It also moved MPD back by sound the deck had
+        -- already accounted for.
+        -- WHAT THE SERVER STILL DOES TO THE SOUND ITSELF, outside the
+        -- deck: the fade in of a player's first chunks (rule
+        -- FirstSoundFadesIn), and a clear of every player when a
+        -- calibration's click track starts and ends (rule
+        -- CalibrationAdjusts), which cuts whatever is sounding. The
+        -- second is a known cut and not yet an envelope.
 }
 
 rule JumpClears {
