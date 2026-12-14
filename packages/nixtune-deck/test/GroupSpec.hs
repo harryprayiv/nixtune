@@ -15,6 +15,9 @@
 --       same motion afterwards.
 --   G5  A card that comes back to the deck starts from nothing over the
 --       same ramp, with the level in the samples again.
+--   G6  Before a sounding player is let go, the control goes down to
+--       silence in small steps (a hush) and the coordinator is answered
+--       when it is there. The room's level is kept through it.
 module GroupSpec (spec) where
 
 import Data.ByteString.Char8 qualified as B
@@ -164,6 +167,38 @@ spec = do
       map snd (wCardLevels w1) `shouldBe` [card 60, card 60]
       let alone = groupAsk CardOurs False (groupAsk CardOurs False (playing defaultSetup {suTarget = 60}))
       wCardLevels alone `shouldBe` []
+
+  describe "a hush, before a sounding player is let go (G6)" $ do
+    let held = ticks 40 (groupAsk CardPlayers False (playing defaultSetup {suTarget = 60}))
+        hushAsk = deliver (ClientHush (ClientId 9))
+
+    it "takes the control down to silence in small steps, and answers only then" $ do
+      let during = ticks 20 (hushAsk held)
+          after = ticks 30 (hushAsk held)
+          ds = map snd (drop 1 (wCardLevels after))
+      answered during `shouldBe` ["OK\n"]
+      answered after `shouldBe` ["OK\n", "OK\n"]
+      last ds `shouldBe` muteDb
+      and (zipWith (>) ds (drop 1 ds)) `shouldBe` True
+      -- No step of more than 4 dB while anything can still be heard.
+      all (\(a, b) -> a - b <= 4) [(a, b) | (a, b) <- zip ds (drop 1 ds), a > -45, b > muteDb] `shouldBe` True
+      length ds `shouldSatisfy` (>= 20)
+
+    it "keeps the room's level: the deck's card comes back with it in the samples" $ do
+      let w0 = ticks 30 (hushAsk held)
+          t0 = wTime w0
+          w1 = ticks 300 (pageCut ["play"] (ticks 5 (groupAsk CardOurs False w0)))
+      last (peaksSince (t0 + 500) w1) `shouldSatisfy` (\p -> abs (p - dbToAmp (percentToDb 60)) < 1.0e-6)
+
+    it "is ended by the coordinator saying the card is still the player's" $ do
+      let w0 = ticks 30 (hushAsk held)
+          w1 = groupAsk CardPlayers False w0
+      snd (last (wCardLevels w1)) `shouldBe` card 60
+
+    it "is answered at once where the level is not on the control" $ do
+      let w = hushAsk (playing defaultSetup {suTarget = 60})
+      answered w `shouldBe` ["OK\n"]
+      wCardLevels w `shouldBe` []
 
   describe "a leveling deck" $
     it "refuses, since MPD's outputs are the coordinator's to switch there" $ do

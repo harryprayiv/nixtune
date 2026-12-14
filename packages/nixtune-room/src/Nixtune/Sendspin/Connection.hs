@@ -71,6 +71,8 @@ data ConnState = ConnState
   , csPlayer :: Maybe PlayerState
   , csStreaming :: Bool
   , csReleased :: Bool
+  , csFaded :: Int
+  -- ^ Frames of this stream's fade-in already sent to the player.
   }
 
 data PlayerConn = PlayerConn
@@ -91,7 +93,7 @@ newPlayerConn n r own =
     -- About a second of 20 ms chunks; a player that falls further behind
     -- than that misses chunks rather than holding up the others.
     <*> newTBQueueIO 50
-    <*> newTVarIO (ConnState Nothing 0 False False Nothing False False)
+    <*> newTVarIO (ConnState Nothing 0 False False Nothing False False 0)
     <*> newEmptyTMVarIO
 
 data Events = Events

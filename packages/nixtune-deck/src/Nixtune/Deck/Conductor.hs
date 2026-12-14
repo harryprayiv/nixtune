@@ -32,7 +32,10 @@
 --   never sees it, and MPD's outputs never change for a group. It is
 --   answered @OK@ once it is so, which for a card that is no longer the
 --   deck's is once the card is free; a deck that does not carry the
---   sound refuses it.
+--   sound refuses it. @nixtune_group hush@ is sent before a sounding
+--   Sendspin player is let go: the player stops where it is, so the deck
+--   takes the card's control down to silence first, and answers @OK@
+--   when it is there. The next @nixtune_group CARD STREAM@ ends the hush.
 -- * @nixtune_fade LEVEL MS@, @nixtune_mute MS@ and @nixtune_unmute MS@,
 --   the Conductor's own like @nixtune_yield@, move the level over
 --   exactly the milliseconds given, whatever the mode, for a client that
@@ -216,12 +219,13 @@ request con cid client backend nextLine lines' l = do
     "currentsong" | Just block <- au >>= heardCurrent -> say (block <> "OK\n")
     _ | verb == yieldVerb -> waitFor (ClientYield cid)
     _ | verb == groupVerb -> case args of
+      ["hush"] -> waitFor (ClientHush cid)
       [c, s]
         | Just card <- lookup c [("deck", CardOurs), ("player", CardPlayers), ("away", CardAway)]
         , Just stream <- lookup s [("on", True), ("off", False)] ->
             waitFor (ClientGroup cid card stream)
       _ -> do
-        sendBytes client ("ACK [2@0] {" <> groupVerb <> "} takes deck, player or away, then on or off\n")
+        sendBytes client ("ACK [2@0] {" <> groupVerb <> "} takes deck, player or away, then on or off; or hush\n")
         pure True
     _ | verb == fadeVerb -> case args of
       [v, m]

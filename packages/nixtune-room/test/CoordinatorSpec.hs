@@ -187,10 +187,13 @@ spec = do
     it "as a follower, asks for the card first and pauses MPD behind it, never switching MPD's outputs" $ do
       let (_, es) = conducted kitchen (take 2 kitchenFollowingLab)
       last es `shouldBe` [Act (Route CardPlayer False), Act (AskHold lab), PauseMpd, StatusChanged]
-    it "gives the card back to the deck only after its own player is let go" $ do
+    it "gives the card back to the deck only after its own player is hushed and let go" $ do
       let (st, es) = conducted lab (labHoldingKitchen <> [(2000, PlayerGone kitchen), (13000, Tick)])
-      last es `shouldBe` [Act ReleaseOwnPlayer, Act (Route CardDeck False), StatusChanged]
+      last es `shouldBe` [Act Hush, Act ReleaseOwnPlayer, Act (Route CardDeck False), StatusChanged]
       path st `shouldBe` Direct
+    it "does not hush for AirPlay, which cuts in at once" $ do
+      let (_, es) = conducted lab (labHoldingKitchen <> [(1000, req 3 (ReqInterruptionStarts AirPlay))])
+      [a | Act a <- last es, a == Hush] `shouldBe` []
     it "leaves the card away from the deck while AirPlay has it, and takes it back after" $ do
       let (_, es) =
             conducted kitchen [(0, MpdPlaying True), (10, req 1 (ReqInterruptionStarts AirPlay)), (20, MpdPlaying False), (5000, req 2 (ReqInterruptionEnds AirPlay))]

@@ -92,6 +92,22 @@ spec = describe "keys" $ do
               map Key.toText (KeyMap.keys rs)
                 `shouldMatchList` [pskId k | ((_, p), k) <- Map.toList (psks hk), p == kitchen]
         _ -> expectationFailure "store has no records"
+  it "puts the player's own volume at 100, whatever it was, and keeps its other settings" $
+    withTempDir "nixtune-room" $ \dir -> do
+      hk <- generateHome home
+      cfg <- kitchenConfig hk dir
+      let settings = dir </> "state" </> "settings-daemon.json"
+          volumeIn bytes = case Aeson.decode bytes of
+            Just (Object o) -> (KeyMap.lookup "player_volume" o, KeyMap.lookup "player_muted" o, KeyMap.lookup "use_mpris" o)
+            _ -> (Nothing, Nothing, Nothing)
+      -- A player that has never run has no settings, and would start at 25.
+      provisionPlayer cfg (dir </> "state") `shouldReturn` Right ()
+      fresh <- Lazy.readFile settings
+      volumeIn fresh `shouldBe` (Just (Aeson.Number 100), Just (Aeson.Bool False), Nothing)
+      Lazy.writeFile settings "{\"player_volume\": 25, \"player_muted\": true, \"use_mpris\": false}"
+      provisionPlayer cfg (dir </> "state") `shouldReturn` Right ()
+      again <- Lazy.readFile settings
+      volumeIn again `shouldBe` (Just (Aeson.Number 100), Just (Aeson.Bool False), Just (Aeson.Bool False))
   it "refuses a player key that does not match the declaration" $
     withTempDir "nixtune-room" $ \dir -> do
       hk <- generateHome home

@@ -14,6 +14,7 @@
 module Nixtune.Room.Provision
   ( provisionPlayer
   , storeJson
+  , unityVolume
   , fixedTimestamp
   )
 where
@@ -81,6 +82,17 @@ storeJson records lastServer =
     , "last_playback_server_id" .= lastServer
     ]
 
+-- | sendspin-cli's settings for its daemon, in the player's state
+-- directory.
+settingsFile :: FilePath
+settingsFile = "settings-daemon.json"
+
+-- | The player's settings with its own volume at 100 and not muted,
+-- which is no change to the samples; everything else as it was.
+unityVolume :: Aeson.Object -> Aeson.Object
+unityVolume =
+  KeyMap.insert "player_volume" (Number 100) . KeyMap.insert "player_muted" (Bool False)
+
 writePrivate :: FilePath -> Lazy.ByteString -> IO ()
 writePrivate path bytes = do
   let tmp = path <> ".tmp"
@@ -127,4 +139,13 @@ provisionPlayer cfg stateDir = do
       createDirectoryIfMissing True stateDir
       writePrivate (stateDir </> "identity-daemon.json") (Aeson.encode (object ["private_key" .= base64Url key]))
       writePrivate (stateDir </> "pairing-store-daemon.json") (Aeson.encode (storeJson records lastServer))
+      -- The player's own volume is taken out of the chain: the room's
+      -- level is the deck's alone, on the card's control. sendspin-cli
+      -- starts a new player at 25, which is 18 dB down, and keeps
+      -- whatever a server last set; both are overwritten at every start.
+      oldSettings <- try (Lazy.readFile (stateDir </> settingsFile)) :: IO (Either IOException Lazy.ByteString)
+      let kept = case oldSettings of
+            Right bytes | Just (Object o) <- Aeson.decode bytes -> o
+            _ -> KeyMap.empty
+      writePrivate (stateDir </> settingsFile) (Aeson.encode (Object (unityVolume kept)))
       pure (Right ())

@@ -11,6 +11,11 @@
 -- the card from the deck asks the Conductor before any player is held,
 -- and a change that gives it back lets the player go first.
 --
+-- A player that is let go stops where it is, in the middle of the
+-- music. So before one is, the Conductor is asked for a hush ('Hush'):
+-- it takes the card's control down to silence and answers when it is
+-- there. Not for an interruption (AirPlay), which cuts in at once.
+--
 -- BY MPD'S OUTPUTS, on a room where MPD writes the card itself
 -- (seamless off, bit-perfect):
 --
@@ -57,6 +62,9 @@ data Action
   | -- | Ask this room's deck: whose the card is, and whether its mix goes
     -- to the room's stream.
     Route CardOwner Bool
+  | -- | Ask this room's deck to take the card's control down to silence,
+    -- ahead of letting the room's player go.
+    Hush
   deriving stock (Eq, Show)
 
 -- | From the outputs a room has to the outputs it should have.
@@ -75,7 +83,8 @@ plan routing (_oldPath, old) (newPath, new) = case routing of
     let (card, stream) = route new
         ask = [Route card stream | route new /= route old]
      in concat
-          [ [a | a <- ask, card /= CardDeck]
+          [ [Hush | fst (route old) == CardPlayer, not (null releaseOld), not interrupted]
+          , [a | a <- ask, card /= CardDeck]
           , releaseOld
           , acquireNew
           , [a | a <- ask, card == CardDeck]

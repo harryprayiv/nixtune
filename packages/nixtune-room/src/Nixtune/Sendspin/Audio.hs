@@ -21,6 +21,8 @@ module Nixtune.Sendspin.Audio
   , Outstanding
   , noOutstanding
   , admit
+  , fadeInFrames
+  , fadeIn
   , clickPeriod
   , clickLength
   , clickSample
@@ -33,8 +35,8 @@ import Data.ByteString qualified as ByteString
 import Data.ByteString.Internal qualified as Internal
 import Data.ByteString.Unsafe (unsafeIndex)
 import Data.Foldable (find)
-import Data.Bits (shiftR)
-import Data.Int (Int64)
+import Data.Bits (shiftL, shiftR, (.|.))
+import Data.Int (Int64, Int8)
 import Data.Sequence (Seq, ViewL (..), viewl, (|>))
 import Data.Sequence qualified as Seq
 import Data.Text (Text)
@@ -115,6 +117,46 @@ pack box f out input = case (sBits f, pcmBits out, box) of
              in go 0
     write :: Ptr Word8 -> Int -> [Word8] -> IO ()
     write dst at bytes = sequence_ [poke (dst `plusPtr` (at + n)) b | (n, b) <- zip [0 ..] bytes]
+
+-- | How many frames a player's first sound takes to come up: 300 ms.
+fadeInFrames :: PcmFormat -> Int
+fadeInFrames f = pcmRate f * 3 `div` 10
+
+-- | A chunk for a player that has just started to stream, with so many
+-- frames of its fade-in already sent: each sample scaled along a raised
+-- cosine from nothing to whole over 'fadeInFrames'. A player joins a
+-- stream wherever the music is, and without this its first sample is
+-- the middle of a waveform, heard as a pop. The same chunk once the
+-- fade is over.
+fadeIn :: PcmFormat -> Int -> ByteString -> ByteString
+fadeIn f done input
+  | done >= total = input
+  | otherwise =
+      Internal.unsafeCreate (frames * channels * width) $ \dst ->
+        let go i
+              | i >= frames = pure ()
+              | otherwise = do
+                  let u = min 1 (fromIntegral (done + i) / fromIntegral total) :: Double
+                      g = (1 - cos (pi * u)) / 2
+                  sequence_
+                    [ let at = (i * channels + c) * width
+                          n = round (fromIntegral (sampleAt at) * g) :: Int
+                       in sequence_ [poke (dst `plusPtr` (at + b)) (fromIntegral (n `shiftR` (8 * b)) :: Word8) | b <- [0 .. width - 1]]
+                    | c <- [0 .. channels - 1]
+                    ]
+                  go (i + 1)
+         in go 0
+  where
+    total = fadeInFrames f
+    width = if pcmBits f == 24 then 3 else 2
+    channels = pcmChannels f
+    frames = ByteString.length input `div` (channels * width)
+    -- Little-endian and signed: the top byte carries the sign.
+    sampleAt :: Int -> Int
+    sampleAt at =
+      let low = foldr (\b acc -> acc `shiftL` 8 .|. fromIntegral (unsafeIndex input (at + b))) 0 [0 .. width - 2]
+          top = fromIntegral (fromIntegral (unsafeIndex input (at + width - 1)) :: Int8) :: Int
+       in top `shiftL` (8 * (width - 1)) .|. low
 
 framesDuration :: Int -> Int64 -> Int64
 framesDuration rate n = n * 1000000 `div` fromIntegral rate

@@ -258,7 +258,8 @@ onState env pc available player = do
       (Just f, False)
         | available && not (csStreaming st) && isJust ps -> do
             writeTQueue (pcControl pc) (OutJson True (streamStartPcm f))
-            writeTVar (pcState pc) st' {csStreaming = True}
+            -- Its first sound comes up from nothing ('fadeIn').
+            writeTVar (pcState pc) st' {csStreaming = True, csFaded = 0}
             pure (Just True)
         | not available && csStreaming st -> do
             void (flushTBQueue (pcAudio pc))
@@ -449,7 +450,16 @@ emit env raw = do
           full <- isFullTBQueue (pcAudio pc)
           if full
             then pure [pcRoom pc]
-            else writeTBQueue (pcAudio pc) (OutChunk ts dur samples) >> pure []
+            else do
+              -- A player that has just started gets its first chunks
+              -- faded in; lazily, so the work is done by its sender.
+              let fading = [pf | Just pf <- [csFormat st], csFaded st < fadeInFrames pf]
+              case fading of
+                pf : _ -> do
+                  writeTVar (pcState pc) st {csFaded = csFaded st + ByteString.length samples `div` (pcmChannels pf * (if pcmBits pf == 24 then 3 else 2))}
+                  writeTBQueue (pcAudio pc) (OutChunk ts dur (fadeIn pf (csFaded st) samples))
+                [] -> writeTBQueue (pcAudio pc) (OutChunk ts dur samples)
+              pure []
         _ -> pure []
 -- ---------------------------------------------------------------------
 -- The click track of a calibration

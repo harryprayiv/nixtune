@@ -73,6 +73,11 @@
 --     on the card's control instead, along the same motion.
 --   * The card is away: the deck touches neither card nor control.
 --
+-- A Sendspin player that is let go stops where it is. So before one
+-- that is sounding is let go, the coordinator asks for a hush
+-- (nixtune_group hush): the control goes down to silence over 'hushMs',
+-- and the coordinator is answered when it is there.
+--
 -- A change is carried out with the output closed. If the card is
 -- sounding when it is asked for, the sound is taken down over
 -- 'handoverMs' and the card played out and let go first, and the
@@ -113,6 +118,7 @@ import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Ord (Down (..))
 import Data.Sequence (Seq, ViewL (..), viewl, (|>))
 import Data.Sequence qualified as Seq
+import Nixtune.Deck.Curves (sCurve)
 import Nixtune.Deck.Fades
 import Nixtune.Deck.Level
 import Nixtune.Deck.MpdText (PlayState (..), Status (..))
@@ -253,6 +259,12 @@ data Engine = Engine
     eRouteWaiters :: ![ClientId]
   , -- | The ramp of a handover under way.
     eRamp :: !(Maybe Ramp)
+  , -- | When the coordinator asked for the control to be taken down to
+    -- silence ahead of letting the Sendspin player go (nixtune_group
+    -- hush), on the wall clock. It lasts until the next nixtune_group.
+    eHush :: !(Maybe Int)
+  , -- | The clients to answer when the control is silent.
+    eHushWaiters :: ![ClientId]
   , eHolders :: !(M.Map ConnId Int)
   , eNextJob :: !Int
   , eNextSrc :: !Int
@@ -346,6 +358,8 @@ new cfg settings target now =
           , eRoutePending = Nothing
           , eRouteWaiters = []
           , eRamp = Nothing
+          , eHush = Nothing
+          , eHushWaiters = []
           , eHolders = M.empty
           , eNextJob = 1
           , eNextSrc = 1
@@ -523,6 +537,7 @@ nextWake :: Engine -> Maybe Int
 nextWake e =
   let soon =
         [eNow e + tickMs | isJust (eMotion e) && levelMode e == AtControl]
+          <> [eNow e + tickMs | Just t0 <- [eHush e], eNow e - t0 < hushMs]
           <> [since + mpdPatience | Running _ _ since <- [ePhase e]]
           <> [since + mpdPatience | Draining since <- [ePhase e]]
           <> [t + holdPatience | t <- M.elems (eHolders e)]
@@ -655,6 +670,14 @@ advance now = do
           , eRestSince = if done then now else eRestSince st
           }
       writeLevel
+  -- A hush under way moves the control at every tick, and is answered
+  -- when the control is silent.
+  h <- get
+  forM_ (eHush h) $ \t0 -> do
+    writeLevel
+    when (now - t0 >= hushMs && not (null (eHushWaiters h))) $ do
+      modify $ \st -> st {eHushWaiters = []}
+      forM_ (eHushWaiters h) $ \c -> emit (Answer c "OK\n")
 
 -- ---------------------------------------------------------------------
 -- Events
@@ -679,11 +702,13 @@ take' now = \case
   ClientCut c framing ls -> cut (FromClient c) framing ls
   ClientYield c -> yield c
   ClientGroup c card stream -> group c card stream
+  ClientHush c -> hush c
   ClientGone c -> modify $ \st ->
     st
       { eWaiters = [w | w@(c', _, _) <- eWaiters st, c' /= c]
       , eCardWaiters = [w | w@(c', _) <- eCardWaiters st, c' /= c]
       , eRouteWaiters = filter (/= c) (eRouteWaiters st)
+      , eHushWaiters = filter (/= c) (eHushWaiters st)
       , -- A yield's pause stays: MPD must still be paused.
         eQueue = Seq.filter (\q -> qOrigin q /= FromClient c || isJust (qYield q)) (eQueue st)
       }
@@ -805,7 +830,10 @@ group c card stream = do
           -- Said again, as the coordinator does every few seconds: the
           -- level is written to the control again, so a control that a
           -- restarted player made anew, at full level, is put right.
+          -- It also ends a hush that nothing followed: the player was
+          -- not let go after all.
           when (card == CardPlayers) $ do
+            endHush
             modify $ \st -> st {eWritten = Nothing}
             writeLevel
           ok
@@ -824,6 +852,48 @@ group c card stream = do
                   journal "group: taking the card's sound down for a handover"
                   modify $ \st -> st {eRamp = Just (Ramp (eClock st) (msFrames st handoverMs) True)}
 
+-- | The coordinator is about to let a sounding Sendspin player go, which
+-- stops where it is: the card's control goes down to silence over
+-- 'hushMs' first, and the coordinator is answered when it is there. The
+-- level the room is set to is kept, and moves as it is asked to
+-- meanwhile, unheard. Where the level is not on the control (the card
+-- is not the player's, or the deck does not carry the sound) there is
+-- nothing to take down and the answer is at once.
+hush :: ClientId -> M ()
+hush c = do
+  e <- get
+  let ok = emit (Answer c "OK\n")
+      onControl = isStreaming e && levelMode e == AtControl
+  case eHush e of
+    _ | not onControl || isMute (ePos e) -> do
+      when onControl $ modify $ \st -> st {eHush = Just (fromMaybe (eNow st - hushMs) (eHush st))}
+      ok
+    Just t0 | eNow e - t0 >= hushMs -> ok
+    Just _ -> modify $ \st -> st {eHushWaiters = eHushWaiters st <> [c]}
+    Nothing -> do
+      journal "group: taking the card's control down before the player is let go"
+      modify $ \st -> st {eHush = Just (eNow st), eHushWaiters = eHushWaiters st <> [c]}
+
+-- | A hush is over: whoever still waits on it is answered.
+endHush :: M ()
+endHush = do
+  e <- get
+  forM_ (eHushWaiters e) $ \c -> emit (Answer c "OK\n")
+  modify $ \st -> st {eHush = Nothing, eHushWaiters = []}
+
+-- | The level as the card's control gets it: the room's level, or on
+-- its way from there down to silence during a hush, along an S-curve in
+-- decibels to the floor and then nothing.
+heardDb :: Engine -> Double
+heardDb e = case eHush e of
+  Nothing -> ePos e
+  Just t0
+    | isMute (ePos e) || u >= 1 -> muteDb
+    | otherwise -> from + (floorDb - from) * sCurve u
+    where
+      u = fromIntegral (eNow e - t0) / fromIntegral hushMs :: Double
+      from = max floorDb (ePos e)
+
 -- | With the output closed, make what the coordinator asked for so, and
 -- answer it. The level changes hands with the card: on the player's
 -- card it is written to the control before the answer, so the player's
@@ -834,6 +904,7 @@ settleRoute = do
   e <- get
   forM_ (eRoutePending e) $ \(card, stream) -> when (eOutput e == Closed) $ do
     let before = levelMode e
+    endHush
     modify $ \st -> st {eCard = card, eStream = stream, eRoutePending = Nothing, eRouteWaiters = []}
     after <- gets levelMode
     when (before /= after) $ do
@@ -1444,7 +1515,10 @@ reportLevel = do
 writeLevel :: M ()
 writeLevel = do
   e <- get
-  let rounded = if isMute (ePos e) then muteDb else fromIntegral (round (ePos e * 2) :: Int) / 2
+  let pos = case cfgMode (eCfg e) of
+        Streaming _ -> heardDb e
+        Leveling _ -> ePos e
+      rounded = if isMute pos then muteDb else fromIntegral (round (pos * 2) :: Int) / 2
   case cfgMode (eCfg e) of
     Streaming _ ->
       when (levelMode e == AtControl && eWritten e /= Just rounded) $ do

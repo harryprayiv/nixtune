@@ -192,12 +192,17 @@ setOutput d name enabled = do
 -- as with any output that could not be switched; the coordinator says it
 -- again at its next tick.
 askConductor :: Daemon -> CardOwner -> Bool -> IO ()
-askConductor d card stream = do
-  let line = "nixtune_group " <> cardWord <> (if stream then " on" else " off")
-      cardWord = case card of
-        CardDeck -> "deck"
-        CardPlayer -> "player"
-        CardAway -> "away"
+askConductor d card stream = conductorLine d ("nixtune_group " <> cardWord <> (if stream then " on" else " off"))
+  where
+    cardWord = case card of
+      CardDeck -> "deck"
+      CardPlayer -> "player"
+      CardAway -> "away"
+
+-- | Send the deck's Conductor one of its own commands and wait for the
+-- answer.
+conductorLine :: Daemon -> Text -> IO ()
+conductorLine d line = do
   r <- trySync (Mpd.command (mpdCommands d) line)
   case r of
     Right (Done _) -> pure ()
@@ -236,6 +241,8 @@ runAction d = \case
   EnableFifo -> setOutput d (fifoOutput (mpd (config d))) True
   DisableFifo -> setOutput d (fifoOutput (mpd (config d))) False
   Route card stream -> askConductor d card stream
+  -- Answered once the card's control is silent, a quarter of a second.
+  Hush -> conductorLine d "nixtune_group hush"
   HoldOwnPlayer -> serverHoldOwn (server d)
   ReleaseOwnPlayer -> serverReleaseOwn (server d) >> awaitPlayerClosed d
   AskRelease r -> askNow d r (ReqRelease (self' d)) >> awaitPlayerClosed d

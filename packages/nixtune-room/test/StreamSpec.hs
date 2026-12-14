@@ -37,6 +37,39 @@ spec = do
         let raw = ByteString.replicate (frames * inputFrameBytes cd24) 7
          in ByteString.length (pack FullScale32 cd24 (pcm 24) raw) === frames * 6
 
+  describe "a player's first sound" $ do
+    let total = fadeInFrames (pcm 16)
+        s16 bytes i = let lo = fromIntegral (ByteString.index bytes i) :: Int; hi = fromIntegral (ByteString.index bytes (i + 1)) in (lo + hi * 256 + 32768) `mod` 65536 - 32768
+        s24 bytes i = let b n = fromIntegral (ByteString.index bytes (i + n)) :: Int in (b 0 + b 1 * 256 + b 2 * 65536 + 8388608) `mod` 16777216 - 8388608
+        -- A steady 16-bit sample of 20000 (0x4e20), and its negative.
+        steady n = ByteString.concat (replicate (n * 2) (ByteString.pack [0x20, 0x4e]))
+        steadyDown n = ByteString.concat (replicate (n * 2) (ByteString.pack [0xe0, 0xb1]))
+    it "takes 300 ms" $ total `shouldBe` 13230
+    it "starts from nothing and rises without a step to the whole sample" $ do
+      let out = fadeIn (pcm 16) 0 (steady total)
+          left = [s16 out (i * 4) | i <- [0 .. total - 1]]
+      take 1 left `shouldBe` [0]
+      and (zipWith (<=) left (drop 1 left)) `shouldBe` True
+      maximum (zipWith (flip (-)) left (drop 1 left)) `shouldSatisfy` (<= 4)
+      last left `shouldSatisfy` (>= 19999)
+    it "keeps the sign of a sample and treats both channels alike" $ do
+      let out = fadeIn (pcm 16) (total `div` 2) (steadyDown 4)
+      [s16 out (i * 2) | i <- [0 .. 7]] `shouldSatisfy` all (\v -> v < -9000 && v > -11000)
+    it "carries on across chunks from the frames already sent" $ do
+      let whole = fadeIn (pcm 16) 0 (steady 882)
+          a = fadeIn (pcm 16) 0 (steady 441)
+          b = fadeIn (pcm 16) 441 (steady 441)
+      a <> b `shouldBe` whole
+    it "scales 24-bit samples in three bytes" $ do
+      let raw = ByteString.concat (replicate 4 (ByteString.pack [0x00, 0x00, 0xc0]))
+          out = fadeIn (pcm 24) (fadeInFrames (pcm 24) `div` 2) raw
+      -- 0xc00000 is -4194304; half way up the fade is half of it.
+      [s24 out (i * 3) | i <- [0 .. 3]] `shouldSatisfy` all (\v -> abs (v + 2097152) < 2000)
+    it "leaves the samples alone once it is over" $
+      property $ \ws ->
+        let raw = ByteString.pack (take (4 * (length ws `div` 4)) ws)
+         in fadeIn (pcm 16) total raw === raw
+
   describe "the click track" $ do
     let frame16 bytes i = ByteString.take 4 (ByteString.drop (i * 4) bytes)
         silentAt bytes i = frame16 bytes i == ByteString.replicate 4 0

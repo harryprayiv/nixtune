@@ -46,6 +46,7 @@ module Nixtune.Deck.Vocabulary
   , shortestCrossfadeMs
   , naturalEndSlack
   , handoverMs
+  , hushMs
   ) where
 
 import Data.ByteString.Char8 qualified as B
@@ -230,6 +231,12 @@ naturalEndSlack = 0.5
 handoverMs :: Int
 handoverMs = 40
 
+-- | How long the card's control takes to reach silence before a
+-- sounding Sendspin player is let go: long enough to be a fade and not
+-- a step, short enough that nobody waits for it.
+hushMs :: Int
+hushMs = 250
+
 -- ---------------------------------------------------------------------
 -- Talking to the engine
 -- ---------------------------------------------------------------------
@@ -256,6 +263,11 @@ data Event
     -- once that is so: for a card that is no longer the deck's, once it
     -- is free.
     ClientGroup ClientId CardOwner Bool
+  | -- | The multiroom coordinator is about to let a sounding Sendspin
+    -- player go. The player stops where it is, so the deck takes the
+    -- card's control down to silence first, over 'hushMs', and answers
+    -- when it is there.
+    ClientHush ClientId
   | -- | A Conductor client went away.
     ClientGone ClientId
   | -- | The deck's idle connection to MPD came up or went down.

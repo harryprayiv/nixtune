@@ -46,6 +46,17 @@
 --     played that way.
 --   * Calibration is built (rule CalibrationAdjusts), and a hold that
 --     comes to nothing says why (rule HoldSaysWhy).
+-- FIRST GROUP ON HARDWARE, 2026-12-14: nixtune (DAC2 HD) led labtunes
+-- (vc4-hdmi) and both played, each fader moving its own room. Three
+-- faults were heard and are KnownIssues level_control_unheard (every
+-- room 18 dB down in a group), handover_pops and
+-- click_sender_not_run_against_a_player (clicks heard in one room of
+-- two). From them:
+--   * The Sendspin player's own volume is out of the chain, always 100
+--     (rule PlayerVolumeIsUnity). A room's level is in one place only.
+--   * A player's first sound comes up over 300 ms (rule
+--     FirstSoundFadesIn) and a sounding player is hushed on the card's
+--     control before it is let go (rule HushBeforeRelease).
 -- A room where MPD writes the card itself (seamless off) is switched as
 -- this file first described, by MPD's two outputs, and has no level in a
 -- group unless its card has a control.
@@ -1041,23 +1052,30 @@ config {
 }
 
 default KnownIssue level_control_unheard = {
-    name: "the level of a room in a group has not been heard on a card",
+    name: "the level of a room in a group was 18 dB under the same room alone",
     status: open,
-    effect: "rule LevelAtTheCard is tested against a stand-in for amixer: the level is written before the answer, moves in half decibels and is written again at every repeat. It has not run on a card. On the DAC2 HD it writes the card's own control, which the deck already writes when it levels. On a card with no control (HDMI, labtunes) it writes the softvol control the player's ALSA device adds, and that device (plug, softvol, plug, the card) has not been opened on any hardware: if ALSA refuses it the room's player does not start and the room cannot join a group, and if the control is missing when a group starts the room plays at full level until the coordinator's next repeat, two seconds",
-    closes_when: "on labtunes, `amixer -D hw:CARD=<card> sget nixtune` shows the control after boot, the room joins a group at its own level, and its fader moves the level while it follows"
+    effect: "HEARD 2026-12-14 on nixtune (DAC2 HD) leading labtunes (vc4-hdmi): the group played, each room's fader moved its own level, and every room was far quieter than alone at the same fader, so the kitchen had to be turned up towards 100. Cause, found in sendspin-cli's source: the player applies its own volume to the samples, (volume/100)^1.5, and a player that has never been told otherwise starts at 25, which is 0.125 or 18.06 dB down; nothing in nixtune ever set it. Fixed the same day by rule PlayerVolumeIsUnity, tested against a settings file and not yet heard. The first softvol device for a card with no control (plug, softvol, plug, plug, iec958) aborted alsa-lib on labtunes (pcm_params.c, snd_interval_empty; the player dumped core 175 times); the one-plug device that replaced it ran there the same day",
+    closes_when: "at the same fader a room is as loud leading or following as alone, on the DAC2 HD and on labtunes"
+}
+
+default KnownIssue handover_pops = {
+    name: "a pop when a room starts to lead",
+    status: open,
+    effect: "HEARD 2026-12-14 on nixtune when it started to lead labtunes. A Sendspin player joins the stream wherever the music is, so its first sample is the middle of a waveform; and a player that is let go stops where it is. Fixed the same day by rules FirstSoundFadesIn and HushBeforeRelease, tested in the server's and the deck's suites and by a run of the real deck between stand-ins, and not yet heard. Not covered: the DAC2 HD's own change of rate (96 kHz alone, 48 kHz in a group) as the player opens it, which no sample-level fade reaches; and a pause in a group, whose fade the players have partly not played when their buffers are cleared",
+    closes_when: "a room starts to lead, a room follows, and each leaves again, all while playing, with no pop on either card"
 }
 
 default KnownIssue click_sender_not_run_against_a_player = {
-    name: "the click track has not been sent to a real player",
+    name: "the click track was heard in one room of two",
     status: open,
-    effect: "the click itself, its placing to the sample, the coordinator's rules and the page are tested; the server's loop that sends it (a chunk every 20 ms to two players) has been compiled and read, and not run against sendspin-cli, which needs a sound card this was not built on",
-    closes_when: "a calibration is run between two rooms and the clicks are heard to move with the slider"
+    effect: "RUN 2026-12-14 between nixtune and labtunes: the clicks were heard on nixtune and not on labtunes. The sender treats the two rooms alike, so the difference is after it. The clicks were 18 dB down in both rooms (KnownIssue level_control_unheard) and at half of full scale under each room's own fader, so on labtunes they may only have been too quiet. If they are still unheard there with the level put right and the room's fader up: an HDMI sink that mutes on digital silence and takes longer to open than a 12 ms click lasts is the next thing to rule out",
+    closes_when: "a calibration is run between two rooms, the clicks are heard in both and are heard to move with the slider"
 }
 
 default KnownIssue conductor_route_not_rehearsed = {
     name: "the rehearsal VMs switch MPD's outputs, not the deck",
     status: open,
-    effect: "nix/tests/multiroom.nix runs rooms with no sound card, where no deck runs and the coordinator switches MPD's outputs. The route every real room takes (rule DeckRoutes) is covered by the deck's and the coordinator's own tests and by one run of the real deck between stand-ins, and by no VM",
+    effect: "nix/tests/multiroom.nix runs rooms with no sound card, where no deck runs and the coordinator switches MPD's outputs. The route every real room takes (rule DeckRoutes) is covered by the deck's and the coordinator's own tests, by runs of the real deck between stand-ins, and since 2026-12-14 by nixtune and labtunes themselves, where a group formed and played through it; and by no VM",
     closes_when: "the rehearsal's rooms run the deck on snd-aloop and group through the Conductor"
 }
 
@@ -1196,6 +1214,28 @@ rule PlayerCredentialsProvisioned {
         -- key derived from the private key is not peers.<room>.playerKey.
         -- Checked 2026-11-01 by loading the written files with
         -- aiosendspin's own FileClientPairingStore and Identity.
+}
+
+rule PlayerVolumeIsUnity {
+    when: PlayerUnitStarts(room)
+    ensures:
+        PlayerOwnVolume(room) = 100
+        PlayerOwnMute(room) = false
+
+    @guidance
+        -- ONE LEVEL, IN ONE PLACE. A room's level is the deck's: in the
+        -- samples while the card is the deck's, on the card's control
+        -- while it is the player's (rule LevelAtTheCard), the same
+        -- decibels either way. Nothing else in the chain may scale the
+        -- samples, or a room is not as loud in a group as alone.
+        -- sendspin-cli's player has a volume of its own, applied to the
+        -- samples as (volume/100)^1.5, kept in settings-daemon.json; a
+        -- player with no settings starts at 25 (18 dB down), and it
+        -- keeps whatever a server last commanded. provision-player
+        -- writes player_volume 100 and player_muted false into that
+        -- file at every start, keeping its other keys; at 100 the
+        -- player leaves the samples alone. nixtune's server never
+        -- commands a volume.
 }
 
 rule ServerCredentialsLoaded {
@@ -1634,6 +1674,40 @@ rule LevelAtTheCard {
         -- put right within a reconcile interval. Back on the deck's own
         -- card the level is in the samples and the card's control is
         -- put to 0 dB as the card opens.
+}
+
+rule FirstSoundFadesIn {
+    when: PlayerStartsStreaming(source, room)
+    ensures: FirstChunksFaded(source, room, 300.milliseconds)
+
+    @guidance
+        -- A player joins a stream wherever the music is. The server
+        -- scales the first 300 ms it sends each player that starts to
+        -- stream along a raised cosine from nothing, per player, so a
+        -- room that joins a group already playing comes up and the
+        -- rooms already in it hear nothing of it. Music that starts
+        -- with the group needs none: the deck's own fade in is in the
+        -- stream.
+}
+
+rule HushBeforeRelease {
+    when: RoomOutputsChange(room)
+    requires: room.card = player and PlayerIsLetGo(room) and room.interruption = null
+    ensures:
+        ConductorAskedToHush(room)
+        PlayerReleasedOrHeld(room)
+
+    @guidance
+        -- A player that is let go stops where it is. Before one is, the
+        -- coordinator asks the deck (nixtune_group hush), which takes
+        -- the card's control from the room's level down to silence over
+        -- 250 ms, an S-curve in decibels written every 10 ms, and
+        -- answers when it is there. The room's level is kept. The next
+        -- nixtune_group ends the hush: the card goes back to the deck
+        -- with the level in the samples and the control at 0 dB, or
+        -- stays the player's with the level written again.
+        -- Not for an interruption: AirPlay cuts in at once
+        -- (nixtune.allium, the hard-cut takeover).
 }
 
 rule HoldSaysWhy {

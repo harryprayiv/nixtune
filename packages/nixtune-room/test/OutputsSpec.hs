@@ -47,6 +47,7 @@ apply s a = case a of
   AskRelease _ -> Right s {simHolder = Nothing}
   AskSuspend _ -> Right s {simHolder = Nothing}
   Route _ _ -> Left "the Conductor asked on a room that switches MPD's outputs"
+  Hush -> Left "a hush asked on a room that switches MPD's outputs"
 
 -- | The same for a room whose deck carries the sound. What the deck was
 -- last asked for stands for MPD's two outputs: the card is the deck's
@@ -68,6 +69,12 @@ applyRoute s a = case a of
     | otherwise -> Right s {simHolder = Just (ByPeer r)}
   AskRelease _ -> Right s {simHolder = Nothing}
   AskSuspend _ -> Right s {simHolder = Nothing}
+  -- A hush is only ever asked while the room's player is held and the
+  -- card is not the deck's: there is a player sounding to take down.
+  Hush
+    | simAlsa s -> Left "a hush asked while the card is the deck's"
+    | simHolder s == Nothing -> Left "a hush asked with no player held"
+    | otherwise -> Right s
   _ -> Left ("MPD's outputs switched on a room whose deck carries the sound: " <> show a)
 
 actionsOf :: [Effect] -> [Action]
