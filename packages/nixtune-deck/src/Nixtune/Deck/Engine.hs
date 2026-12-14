@@ -57,6 +57,28 @@
 -- forgotten. The kept level is not stored, so a restart while muted
 -- forgets it and an unmute then leaves the room silent.
 --
+-- IN A GROUP OF ROOMS (multiroom) the coordinator says, through the
+-- Conductor's nixtune_group, whose the card is and whether the mix goes
+-- to the room's stream. MPD's output never changes: it is this deck in
+-- every case.
+--
+--   * The card is the deck's and the stream is off: a room alone, all of
+--     the above.
+--   * The stream is on: the mix, with every fade and crossfade in it and
+--     no level, is written to the room's stream, where the room's
+--     Sendspin server reads it, and not to the card. Every room of the
+--     group then hears the same fade at the same moment.
+--   * The card is the Sendspin player's: the deck leaves it alone, and
+--     the room's level, which the player's samples never pass, is moved
+--     on the card's control instead, along the same motion.
+--   * The card is away: the deck touches neither card nor control.
+--
+-- A change is carried out with the output closed. If the card is
+-- sounding when it is asked for, the sound is taken down over
+-- 'handoverMs' and the card played out and let go first, and the
+-- coordinator is answered when the card is free. A card that comes back
+-- to the deck starts over the same ramp.
+--
 -- EVERY WAIT HAS AN END. MPD gets 'mpdPatience' to answer a cut, and a
 -- hold lapses 'holdPatience' after the last word from its page.
 module Nixtune.Deck.Engine
@@ -79,6 +101,8 @@ module Nixtune.Deck.Engine
   , clockFrames
   , levelDb
   , moving
+  , cardOwner
+  , streamOn
   ) where
 
 import Control.Monad (ap, forM_, guard, unless, when)
@@ -151,6 +175,36 @@ data Voice = Voice
   , vLeftMs :: !Int
   }
 
+-- | Where the level is applied.
+data LevelMode
+  = -- | To the samples the deck writes the card.
+    InSamples
+  | -- | On the card's control: leveling, and streaming while the card is
+    -- the Sendspin player's.
+    AtControl
+  | -- | Nowhere: the deck's mix goes out without a level and the card is
+    -- not the room's to set.
+    Parked
+  deriving stock (Eq, Show)
+
+-- | A straight ramp on everything the deck writes, across a handover of
+-- the card: down to nothing before the card is let go, up from nothing
+-- when it comes back.
+data Ramp = Ramp
+  { rampStart :: !Int
+  , rampLen :: !Int
+  , rampDown :: !Bool
+  }
+  deriving stock (Eq, Show)
+
+rampGain :: Ramp -> Int -> Double
+rampGain r clock =
+  let x = max 0 (min 1 (fromIntegral (clock - rampStart r) / fromIntegral (max 1 (rampLen r)))) :: Double
+   in if rampDown r then 1 - x else x
+
+rampOver :: Ramp -> Int -> Bool
+rampOver r clock = clock >= rampStart r + rampLen r
+
 -- | A cut waiting its turn with MPD: who asked, how it was framed, its
 -- commands, and, for a yield's pause, whether MPD was playing and what
 -- the room was hearing when the sound was cut, which is where a resume
@@ -188,6 +242,17 @@ data Engine = Engine
   , -- | Clients that asked for the card and are answered when it is
     -- free, each with whether MPD was playing.
     eCardWaiters :: ![(ClientId, Bool)]
+  , -- | Whose the card is (nixtune_group).
+    eCard :: !CardOwner
+  , -- | Whether the mix goes to the room's stream and not to the card.
+    eStream :: !Bool
+  , -- | What the coordinator asked for that is not so yet: it waits for
+    -- the output to close.
+    eRoutePending :: !(Maybe (CardOwner, Bool))
+  , -- | The clients to answer when it is so.
+    eRouteWaiters :: ![ClientId]
+  , -- | The ramp of a handover under way.
+    eRamp :: !(Maybe Ramp)
   , eHolders :: !(M.Map ConnId Int)
   , eNextJob :: !Int
   , eNextSrc :: !Int
@@ -276,6 +341,11 @@ new cfg settings target now =
           , eYield = Nothing
           , eLent = False
           , eCardWaiters = []
+          , eCard = CardOurs
+          , eStream = False
+          , eRoutePending = Nothing
+          , eRouteWaiters = []
+          , eRamp = Nothing
           , eHolders = M.empty
           , eNextJob = 1
           , eNextSrc = 1
@@ -343,17 +413,38 @@ falling s = case srcEnv s of
   Ramping env -> envelopeFalls env
   _ -> False
 
--- | Whether the card should be open: something has sound to play, or
--- MPD is streaming and sound is on its way.
+-- | Whether the output should be open: something has sound to play, or
+-- MPD is streaming and sound is on its way, and there is somewhere for
+-- it to go: the card when it is the deck's, or the room's stream. Not
+-- while a change of either is waiting for the output to close.
 outputWanted :: Engine -> Bool
 outputWanted e =
   isStreaming e
     && not (eLent e)
+    && isNothing (eRoutePending e)
+    && (eStream e || eCard e == CardOurs)
     && ( any (\s -> srcAvail s > 0) (M.elems (eSources e))
           || (eFeedOpen e && mpdPlaying e)
        )
 
--- | Whether the card is open and the mixing loop is to run.
+-- | Whose the card is.
+cardOwner :: Engine -> CardOwner
+cardOwner = eCard
+
+-- | Whether the mix goes to the room's stream.
+streamOn :: Engine -> Bool
+streamOn = eStream
+
+-- | Where the level is applied now.
+levelMode :: Engine -> LevelMode
+levelMode e = case cfgMode (eCfg e) of
+  Leveling _ -> AtControl
+  Streaming _
+    | eCard e == CardPlayers -> AtControl
+    | eStream e || eCard e == CardAway -> Parked
+    | otherwise -> InSamples
+
+-- | Whether the output is open and the mixing loop is to run.
 outputOpened :: Engine -> Bool
 outputOpened e = eOutput e == Opened
 
@@ -417,7 +508,7 @@ pace e = if kissaten (eSettings e) then Gliding (glide (eSettings e)) else Promp
 -- leveling.
 levelClock :: Engine -> Double
 levelClock e =
-  if isStreaming e
+  if levelMode e == InSamples
     then fromIntegral (eClock e) / fromIntegral (rate e)
     else fromIntegral (eNow e) / 1000
 
@@ -431,7 +522,7 @@ lookaheadFrames e = msFrames e (max (fadeOutMs e) (naturalMs e) + marginMs)
 nextWake :: Engine -> Maybe Int
 nextWake e =
   let soon =
-        [eNow e + tickMs | isJust (eMotion e) && not (isStreaming e)]
+        [eNow e + tickMs | isJust (eMotion e) && levelMode e == AtControl]
           <> [since + mpdPatience | Running _ _ since <- [ePhase e]]
           <> [since + mpdPatience | Draining since <- [ePhase e]]
           <> [t + holdPatience | t <- M.elems (eHolders e)]
@@ -480,11 +571,18 @@ mix n = do
       clock' = clock + n
       t1 = fromIntegral clock' / fromIntegral (rate e)
       pos0 = ePos e
+      inSamples = levelMode e == InSamples
+      -- The level rides the samples only on the deck's own card. On the
+      -- room's stream the mix goes out whole, and the level is each
+      -- room's own, at its card; it moves on the wall clock then
+      -- ('advance').
       (pos1, motion1) = case eMotion e of
-        Just m -> (levelAt m t1, if motionDone m t1 then Nothing else Just m)
-        Nothing -> (pos0, Nothing)
-      m0 = dbToAmp pos0
-      m1 = dbToAmp pos1
+        Just m | inSamples -> (levelAt m t1, if motionDone m t1 then Nothing else Just m)
+        other -> (pos0, other)
+      h0 = maybe 1 (`rampGain` clock) (eRamp e)
+      h1 = maybe 1 (`rampGain` clock') (eRamp e)
+      m0 = (if inSamples then dbToAmp pos0 else 1) * h0
+      m1 = (if inSamples then dbToAmp pos1 else 1) * h1
       fi = msFrames e (fadeInMs e)
       one (sid, s) =
         let s1 = case srcEnv s of
@@ -515,6 +613,14 @@ mix n = do
       , eSources = M.fromList kept
       }
   forM_ gone (emit . Forget)
+  -- A handover's ramp that has run out: down, the card is let go once it
+  -- has played what it holds, and the change waiting on it is made when
+  -- it has closed; up, the sound is whole again.
+  forM_ (eRamp e) $ \r -> when (rampOver r clock') $ do
+    modify $ \st -> st {eRamp = Nothing}
+    when (rampDown r) $ do
+      modify $ \st -> st {eOutput = Closing}
+      emit CloseOutput
   pure plan
 
 -- | The law a source starting to sound fades in by: a crossfade if
@@ -534,10 +640,12 @@ advance :: Int -> M ()
 advance now = do
   modify $ \st -> st {eNow = now}
   e <- get
-  if isStreaming e
-    then when (eOutput e /= Opened && (ePos e /= percentToDb (eTargetPct e) || isJust (eMotion e))) $
-      modify $ \st -> st {ePos = percentToDb (eTargetPct st), eMotion = Nothing}
-    else forM_ (eMotion e) $ \m -> do
+  let snap = when (ePos e /= percentToDb (eTargetPct e) || isJust (eMotion e)) $
+        modify $ \st -> st {ePos = percentToDb (eTargetPct st), eMotion = Nothing}
+  case levelMode e of
+    InSamples -> when (eOutput e /= Opened) snap
+    Parked -> snap
+    AtControl -> forM_ (eMotion e) $ \m -> do
       let t = levelClock e
           done = motionDone m t
       modify $ \st ->
@@ -570,10 +678,12 @@ take' now = \case
     asked origin req
   ClientCut c framing ls -> cut (FromClient c) framing ls
   ClientYield c -> yield c
+  ClientGroup c card stream -> group c card stream
   ClientGone c -> modify $ \st ->
     st
       { eWaiters = [w | w@(c', _, _) <- eWaiters st, c' /= c]
       , eCardWaiters = [w | w@(c', _) <- eCardWaiters st, c' /= c]
+      , eRouteWaiters = filter (/= c) (eRouteWaiters st)
       , -- A yield's pause stays: MPD must still be paused.
         eQueue = Seq.filter (\q -> qOrigin q /= FromClient c || isJust (qYield q)) (eQueue st)
       }
@@ -586,9 +696,10 @@ take' now = \case
   Drained -> drained
   OutputClosed -> do
     ws <- gets eCardWaiters
-    modify $ \st -> st {eOutput = Closed, eCardWaiters = []}
+    modify $ \st -> st {eOutput = Closed, eCardWaiters = [], eRamp = Nothing}
     unless (null ws) $ journal "yield: the card is free"
     forM_ ws $ \(c, was) -> emit (Answer c (yieldReply was))
+    settleRoute
 
 asked :: Origin -> Request -> M ()
 asked origin = \case
@@ -657,7 +768,10 @@ setTarget given p = do
   e <- get
   let p' = max 0 (min 100 p)
       goal = percentToDb p'
-      silent = isStreaming e && eOutput e /= Opened
+      silent = case levelMode e of
+        InSamples -> eOutput e /= Opened
+        Parked -> True
+        AtControl -> False
       motion = if silent then Nothing else moveTo (fromMaybe (pace e) given) (eMotion e) (ePos e) (levelClock e) goal
   modify $ \st ->
     st
@@ -667,7 +781,84 @@ setTarget given p = do
       , eMotion = motion
       , ePos = if silent || isNothing motion then goal else ePos st
       }
-  when (not (isStreaming e) && isNothing motion) writeLevel
+  when (levelMode e == AtControl && isNothing motion) writeLevel
+
+-- ---------------------------------------------------------------------
+-- A group of rooms
+-- ---------------------------------------------------------------------
+
+-- | The coordinator says whose the card is and whether the mix goes to
+-- the room's stream. Asking for what is already so is answered at once,
+-- which is how the coordinator keeps a deck that restarted in step. A
+-- leveling deck carries no sound and has no part in it: MPD's outputs
+-- are the coordinator's to switch there, and it is told so.
+group :: ClientId -> CardOwner -> Bool -> M ()
+group c card stream = do
+  e <- get
+  let want = (card, stream)
+      ok = emit (Answer c "OK\n")
+  if not (isStreaming e)
+    then refuse (FromClient c) "this deck does not carry the sound"
+    else
+      if isNothing (eRoutePending e) && want == (eCard e, eStream e)
+        then do
+          -- Said again, as the coordinator does every few seconds: the
+          -- level is written to the control again, so a control that a
+          -- restarted player made anew, at full level, is put right.
+          when (card == CardPlayers) $ do
+            modify $ \st -> st {eWritten = Nothing}
+            writeLevel
+          ok
+        else do
+          modify $ \st -> st {eRoutePending = Just want, eRouteWaiters = eRouteWaiters st <> [c]}
+          case eOutput e of
+            Closed -> settleRoute
+            Closing -> pure ()
+            Opened
+              | eStream e -> do
+                  -- The stream has no card to play out: it just stops.
+                  modify $ \st -> st {eOutput = Closing}
+                  emit CloseOutput
+              | isJust (eRamp e) && maybe False rampDown (eRamp e) -> pure ()
+              | otherwise -> do
+                  journal "group: taking the card's sound down for a handover"
+                  modify $ \st -> st {eRamp = Just (Ramp (eClock st) (msFrames st handoverMs) True)}
+
+-- | With the output closed, make what the coordinator asked for so, and
+-- answer it. The level changes hands with the card: on the player's
+-- card it is written to the control before the answer, so the player's
+-- first sound is at the room's level; back on the deck's card it is in
+-- the samples again and the control is put to 0 dB when the card opens.
+settleRoute :: M ()
+settleRoute = do
+  e <- get
+  forM_ (eRoutePending e) $ \(card, stream) -> when (eOutput e == Closed) $ do
+    let before = levelMode e
+    modify $ \st -> st {eCard = card, eStream = stream, eRoutePending = Nothing, eRouteWaiters = []}
+    after <- gets levelMode
+    when (before /= after) $ do
+      -- A motion under way was on the other clock; the level is put
+      -- where it was asked to be.
+      modify $ \st ->
+        st
+          { ePos = percentToDb (eTargetPct st)
+          , eMotion = Nothing
+          , eWritten = Nothing
+          , eRestSince = eNow st
+          }
+      writeLevel
+    -- The deck's own card comes back over a short ramp, so sound already
+    -- going does not start on a step.
+    modify $ \st ->
+      st {eRamp = if card == CardOurs && not stream then Just (Ramp (eClock st) (msFrames st handoverMs) False) else Nothing}
+    emit (SetOutlet (if stream then ToTheStream else ToTheCard))
+    journal ("group: the card is " <> ownerWord card <> ", the stream is " <> (if stream then "on" else "off"))
+    forM_ (eRouteWaiters e) $ \c -> emit (Answer c "OK\n")
+  where
+    ownerWord = \case
+      CardOurs -> "the deck's"
+      CardPlayers -> "the player's"
+      CardAway -> "away"
 
 linked :: Bool -> M ()
 linked up = do
@@ -1203,7 +1394,8 @@ output = do
     (Closed, True) -> do
       modify $ \st -> st {eOutput = Opened}
       emit OpenOutput
-    (Opened, False) -> do
+    -- A handover's ramp down closes the card itself, when it has run out.
+    (Opened, False) | not (maybe False rampDown (eRamp e)) -> do
       modify $ \st -> st {eOutput = Closing}
       emit CloseOutput
     _ -> pure ()
@@ -1246,14 +1438,19 @@ reportLevel = do
           emit (Broadcast (levelLine e))
         else modify $ \st -> st {eLevelDue = Just (eLevelAt st + levelEvery)}
 
--- | Leveling: write the card (in its own half-decibel steps) or MPD's
--- volume when the level has moved far enough to change it.
+-- | Write the level to the card's control (in its own half-decibel
+-- steps) or to MPD's volume when it has moved far enough to change it:
+-- leveling, and streaming while the card is the Sendspin player's.
 writeLevel :: M ()
 writeLevel = do
   e <- get
+  let rounded = if isMute (ePos e) then muteDb else fromIntegral (round (ePos e * 2) :: Int) / 2
   case cfgMode (eCfg e) of
-    Leveling sink -> do
-      let rounded = if isMute (ePos e) then muteDb else fromIntegral (round (ePos e * 2) :: Int) / 2
+    Streaming _ ->
+      when (levelMode e == AtControl && eWritten e /= Just rounded) $ do
+        modify $ \st -> st {eWritten = Just rounded}
+        emit (SetCard rounded)
+    Leveling sink ->
       when (eWritten e /= Just rounded) $ case sink of
         ToCard -> do
           modify $ \st -> st {eWritten = Just rounded}
@@ -1262,7 +1459,6 @@ writeLevel = do
           let job = JobId (eNextJob e)
           modify $ \st -> st {eWritten = Just rounded, eNextJob = eNextJob st + 1}
           emit (Run job (DoVolume (dbToPercent rounded)))
-    Streaming _ -> pure ()
 
 -- | MPD's own crossfade. While the deck streams it does every crossfade
 -- itself, so MPD's is held at 0. Leveling, MPD crossfades a track's end

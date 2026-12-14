@@ -2,6 +2,7 @@ module WireSpec (spec) where
 
 import Data.Set qualified as Set
 import Generators
+import Nixtune.Room.Clock (Millis (..))
 import Nixtune.Room.Protocol
 import Nixtune.Room.Wire
 import Test.Hspec
@@ -19,6 +20,7 @@ genStatus =
     <*> elements ["direct", "own-server", "peer-server", "off", "interrupted"]
     <*> oneof [pure Nothing, Just <$> arbitraryBoundedEnum]
     <*> maybeRoom
+    <*> oneof [pure Nothing, Just <$> ((,,) <$> elements home <*> elements home <*> (Millis <$> chooseInt (0, 5000)))]
   where
     maybeRoom = oneof [pure Nothing, Just <$> elements home]
 
@@ -35,6 +37,8 @@ genReq =
     , pure ReqUnpin
     , ReqInterruptionStarts <$> arbitraryBoundedEnum
     , ReqInterruptionEnds <$> arbitraryBoundedEnum
+    , ReqCalibrate <$> elements home <*> elements home <*> (Millis <$> chooseInt (0, 5000))
+    , pure ReqCalibrateOff
     ]
 
 spec :: Spec
@@ -54,6 +58,14 @@ spec = describe "line protocol" $ do
     parseCommand "interruption-starts bluetooth" `shouldSatisfy` either (const True) (const False)
     parseCommand "rm -rf /" `shouldSatisfy` either (const True) (const False)
     parseCommand "player-output open" `shouldSatisfy` either (const True) (const False)
+    parseCommand "calibrate kitchen lab 5001" `shouldSatisfy` either (const True) (const False)
+    parseCommand "calibrate kitchen lab -3" `shouldSatisfy` either (const True) (const False)
+    parseCommand "calibrate kitchen 12" `shouldSatisfy` either (const True) (const False)
+  it "reads the clock request" $
+    parseCommand (renderCommand CmdClock) `shouldBe` Right CmdClock
+  it "reads the status of a room built before calibration, which has no such field" $
+    parseStatus "status room=lab intent=own source=- audience=kitchen suspended=- moved-to=- path=own-server interrupted-by=- focus=lab"
+      `shouldBe` Right (WireStatus lab "own" Nothing (Set.fromList [kitchen]) mempty Nothing "own-server" Nothing (Just lab) Nothing)
   it "writes the status line the spec shows" $
-    renderStatus (WireStatus lab "own" Nothing (Set.fromList [kitchen]) mempty Nothing "own-server" Nothing (Just lab))
-      `shouldBe` "status room=lab intent=own source=- audience=kitchen suspended=- moved-to=- path=own-server interrupted-by=- focus=lab"
+    renderStatus (WireStatus lab "own" Nothing (Set.fromList [kitchen]) mempty Nothing "own-server" Nothing (Just lab) (Just (lab, kitchen, Millis 9)))
+      `shouldBe` "status room=lab intent=own source=- audience=kitchen suspended=- moved-to=- path=own-server interrupted-by=- focus=lab calibrating=lab:kitchen:9"

@@ -213,18 +213,66 @@ type RoomStatus =
   , path :: String
   , interruptedBy :: Maybe String
   , focus :: Maybe String
+  -- A calibration running on this room's server: the room the listener
+  -- stands in, the other room, and how many milliseconds before the
+  -- first room's click the other's leaves its speakers.
+  , calibrating :: Maybe { focus :: String, room :: String, travel :: Int }
   }
 
--- | One room's coordinator, as the Rooms view holds it: which socket it
--- | is on (the socket is in Wires), the last status it pushed, and the
--- | last thing it said to a request.
+-- | One room, as the Rooms view holds it: which socket its coordinator
+-- | is on (the sockets are in Wires), the last status it pushed, and
+-- | the last thing it said to a request; and its deck's socket, the
+-- | level the deck last said the room is at, and the level a hand on
+-- | this page's fader for it is asking for meanwhile.
 type RoomLink =
   { name :: String
   , serial :: Int
   , ready :: Boolean
   , status :: Maybe RoomStatus
   , note :: Maybe String
+  , deckSerial :: Int
+  , deckReady :: Boolean
+  , level :: Maybe Int
+  , wanted :: Maybe Int
   }
+
+-- | A room nothing has been heard from yet.
+roomLink :: String -> Int -> RoomLink
+roomLink name serial = { name, serial, ready: false, status: Nothing, note: Nothing, deckSerial: 0, deckReady: false, level: Nothing, wanted: Nothing }
+
+-- | A calibration this page is running: the other room, the travel time
+-- | being tried, and what is known of the leader's clock.
+-- |
+-- |   offset   this page's clock minus the leader's, in ms, from the
+-- |            exchange that took the least time; Nothing until one has
+-- |            come back
+-- |   took     how long that exchange took, in ms
+-- |   stamp    when the balls were last set going, on this page's clock;
+-- |            each is set going afresh, in step, when this moves
+-- |   beat     which keep-alive this is, so an old one's turn is ignored
+-- |   seen     whether the leader has said it is calibrating; once it
+-- |            has, its saying it no longer is ends this
+type RoomCal =
+  { other :: String
+  , travel :: Int
+  , offset :: Maybe Number
+  , took :: Number
+  , stamp :: Number
+  , beat :: Int
+  , seen :: Boolean
+  }
+
+-- | The click track's period in ms (nixtune-room's clickPeriod).
+clickMs :: Number
+clickMs = 750.0
+
+-- | The travel times a calibration's slider covers, in ms. Under zero is
+-- | for a room whose own chain is the late one (a television on HDMI).
+calLeast :: Int
+calLeast = -150
+
+calMost :: Int
+calMost = 300
 
 -- | What the host's Queue view shows: the queue itself, the playlists
 -- | saved on the player, one of them open for editing, by name, or the
@@ -362,12 +410,16 @@ type Wires =
   , deck :: Maybe WebSocket
   , helper :: Maybe WebSocket
   , rooms :: Array { name :: String, serial :: Int, socket :: WebSocket }
+  -- Each room's deck, for its level, and when each room was last asked
+  -- for its clock, on this page's clock in ms.
+  , roomDecks :: Array { name :: String, serial :: Int, socket :: WebSocket }
+  , clockAsked :: Array { name :: String, at :: Number }
   , pointer :: Array H.SubscriptionId
   , opened :: Int
   }
 
 noWires :: Wires
-noWires = { cmd: Nothing, idle: Nothing, lib: Nothing, deck: Nothing, helper: Nothing, rooms: [], pointer: [], opened: 0 }
+noWires = { cmd: Nothing, idle: Nothing, lib: Nothing, deck: Nothing, helper: Nothing, rooms: [], roomDecks: [], clockAsked: [], pointer: [], opened: 0 }
 
 -- | What the component holds: the page's state, which the core's step
 -- | takes and gives back and every view is drawn from, and the wires.
@@ -622,6 +674,8 @@ type State =
   , roomBring :: Maybe { origin :: String, source :: String }
   , roomArmed :: Maybe { room :: String, press :: Int }
   , roomTick :: Int
+  -- A calibration this page is running, if one is.
+  , roomCal :: Maybe RoomCal
   }
 
 initial :: State
@@ -729,6 +783,7 @@ initial =
   , roomBring: Nothing
   , roomArmed: Nothing
   , roomTick: 0
+  , roomCal: Nothing
   }
 
 data Action
@@ -930,6 +985,19 @@ data Action
   | RoomBring String
   | RoomSilence String
   | RoomEverywhere
+  -- A room's deck: its socket opening and closing, a line off it; a
+  -- room's fader on this page moved, and let go.
+  | RoomDeckOpened String Int
+  | RoomDeckClosed String Int
+  | RoomDeckChunk String Int String
+  | RoomLevel String String
+  | RoomLevelDone String
+  -- Calibration: begun with another room, its slider moved, a nudge of
+  -- so many milliseconds, and ended.
+  | RoomCalStart String
+  | RoomCalTravel String
+  | RoomCalNudge Int
+  | RoomCalStop
 
 -- | The monad every handler and helper runs in.
 type M o m = H.HalogenM Whole Action () o m

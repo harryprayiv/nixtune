@@ -5,7 +5,7 @@
 -- another port, where only the deck connects.
 --
 -- Almost everything passes straight through, one request and its reply
--- at a time, byte for byte. The Conductor steps in for seven things, so
+-- at a time, byte for byte. The Conductor steps in for eight things, so
 -- that every client changes what the room hears the way the page does:
 --
 -- * A command that changes what the room hears while MPD is playing (a
@@ -26,6 +26,13 @@
 --   along the same motion as a level from the page: in Kissaten mode,
 --   the glide chosen there ("Nixtune.Deck.Level"). MPD's own volume
 --   would mute the DAC2 HD.
+-- * @nixtune_group CARD STREAM@, its own as well, is how the multiroom
+--   coordinator says whose the card is (deck, player or away) and
+--   whether the deck's mix goes to the room's stream (on or off). MPD
+--   never sees it, and MPD's outputs never change for a group. It is
+--   answered @OK@ once it is so, which for a card that is no longer the
+--   deck's is once the card is free; a deck that does not carry the
+--   sound refuses it.
 -- * @nixtune_fade LEVEL MS@, @nixtune_mute MS@ and @nixtune_unmute MS@,
 --   the Conductor's own like @nixtune_yield@, move the level over
 --   exactly the milliseconds given, whatever the mode, for a client that
@@ -51,6 +58,7 @@ module Nixtune.Deck.Conductor
   , fadeVerb
   , muteVerb
   , unmuteVerb
+  , groupVerb
   , askYield
   , rewriteStatus
   , heardCurrent
@@ -207,6 +215,14 @@ request con cid client backend nextLine lines' l = do
           | otherwise -> say (replyRaw rp)
     "currentsong" | Just block <- au >>= heardCurrent -> say (block <> "OK\n")
     _ | verb == yieldVerb -> waitFor (ClientYield cid)
+    _ | verb == groupVerb -> case args of
+      [c, s]
+        | Just card <- lookup c [("deck", CardOurs), ("player", CardPlayers), ("away", CardAway)]
+        , Just stream <- lookup s [("on", True), ("off", False)] ->
+            waitFor (ClientGroup cid card stream)
+      _ -> do
+        sendBytes client ("ACK [2@0] {" <> groupVerb <> "} takes deck, player or away, then on or off\n")
+        pure True
     _ | verb == fadeVerb -> case args of
       [v, m]
         | Just n <- readInt v
@@ -283,6 +299,15 @@ request con cid client backend nextLine lines' l = do
 -- | The Conductor's own command for giving the card to something else.
 yieldVerb :: B.ByteString
 yieldVerb = "nixtune_yield"
+
+-- | The Conductor's own command for a room in a group of rooms, which
+-- the multiroom coordinator sends: @nixtune_group CARD STREAM@, where
+-- CARD is deck, player or away (whose the card is) and STREAM is on or
+-- off (whether the deck's mix goes to the room's stream and not to the
+-- card). Answered @OK@ once it is so, which for a card that is no longer
+-- the deck's is once the card is free.
+groupVerb :: B.ByteString
+groupVerb = "nixtune_group"
 
 -- | The Conductor's own command for a level over a given time.
 fadeVerb :: B.ByteString

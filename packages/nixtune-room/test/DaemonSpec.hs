@@ -22,11 +22,12 @@ import Nixtune.Room.Config
 import Nixtune.Room.Coordinator (Event (..))
 import Nixtune.Room.Daemon qualified as Daemon
 import Nixtune.Room.Name (RoomName)
+import Nixtune.Room.Outputs (Routing (..))
 import Nixtune.Room.Peer qualified as Peer
 import Nixtune.Room.Protocol
 import Nixtune.Room.Server (SendspinServer (..))
 import Nixtune.Room.Wire (WireStatus (..))
-import Nixtune.Sendspin.Audio (StreamFormat (..))
+import Nixtune.Sendspin.Audio (Container (..), StreamFormat (..))
 import System.FilePath ((</>))
 import System.Timeout (timeout)
 import TempDir (withTempDir)
@@ -52,6 +53,7 @@ fakeServer delay post =
       , serverReleaseOwn = pure ()
       , serverSetDelays = \_ -> pure ()
       , serverFlushAndSeekBack = pure ()
+      , serverClicks = \_ -> pure ()
       }
 
 data Home = Home
@@ -60,6 +62,7 @@ data Home = Home
   , ports :: Map.Map RoomName Int
   , dirOf :: FilePath
   , peerMs :: Int64
+  , homeRouting :: Routing
   }
 
 configFor :: Home -> RoomName -> FakeMpd -> RoomConfig
@@ -72,9 +75,9 @@ configFor h r m =
     , acousticsMs = Map.empty
     , timing = Timing 300 2000 2000 10000 100 (peerMs h)
     , listen = Listen "127.0.0.1" (Map.findWithDefault 0 r (ports h)) (dirOf h </> ("control-" <> show (Map.findWithDefault 0 r (ports h)) <> ".sock"))
-    , mpd = MpdConfig "127.0.0.1" (fakePort m) "dac" "multiroom"
+    , mpd = MpdConfig "127.0.0.1" (fakePort m) "dac" "multiroom" (homeRouting h)
     , secrets = Secrets "" "" Map.empty Map.empty
-    , sendspin = SendspinConfig 8928 "/sendspin" (dirOf h </> "fifo") (StreamFormat 44100 24 2)
+    , sendspin = SendspinConfig 8928 "/sendspin" (dirOf h </> "fifo") (StreamFormat 44100 24 2) FullScale32
     }
 
 quiet :: Text -> IO ()
@@ -86,13 +89,20 @@ withHome = withHomeOf 50000 2000
 -- | Two daemons whose players report available after the given delay in
 -- microseconds, with the given peer timeout in milliseconds.
 withHomeOf :: Int -> Int64 -> (Home -> Daemon.Daemon -> Daemon.Daemon -> IO a) -> IO a
-withHomeOf delay timeoutMs act = withTempDir "nixtune-room" $ \dir -> do
+withHomeOf = withHomeBy ByOutputs
+
+-- | Two daemons on rooms whose deck carries the sound.
+withConductors :: (Home -> Daemon.Daemon -> Daemon.Daemon -> IO a) -> IO a
+withConductors = withHomeBy ByConductor 50000 2000
+
+withHomeBy :: Routing -> Int -> Int64 -> (Home -> Daemon.Daemon -> Daemon.Daemon -> IO a) -> IO a
+withHomeBy how delay timeoutMs act = withTempDir "nixtune-room" $ \dir -> do
   km <- startFakeMpd True
   lm <- startFakeMpd True
   kp <- freePort
   lp <- freePort
   lv <- freePort
-  let h = Home km lm (Map.fromList [(kitchen, kp), (lab, lp), (livingRoom, lv)]) dir timeoutMs
+  let h = Home km lm (Map.fromList [(kitchen, kp), (lab, lp), (livingRoom, lv)]) dir timeoutMs how
   -- The daemons' log goes nowhere: a refused or unanswered request is
   -- logged, and hspec's report is the output that matters here.
   kd <- Daemon.start quiet (configFor h kitchen km) (fakeServer delay)
@@ -189,6 +199,40 @@ spec = describe "two daemons" $ do
       askRoom h kitchen (ReqFollow livingRoom) `shouldReturn` Right (Left SourceUnreachable)
       k <- Daemon.currentStatus kd
       wsPath k `shouldBe` "direct"
+  it "on rooms whose deck carries the sound, asks the Conductor and never switches MPD's outputs" $
+    withConductors $ \h kd ld -> do
+      -- A room boots alone: the card is the deck's, its stream is off.
+      has "nixtune_group deck off" (kitchenMpd h) `shouldReturn` True
+      askRoom h kitchen (ReqFollow lab) `shouldReturn` Right (Right ())
+      _ <- eventually kd ((== "peer-server") . wsPath)
+      _ <- eventually ld ((== "own-server") . wsPath)
+      -- The kitchen's card goes to its player; the lab's too, with its
+      -- deck's mix on the room's stream.
+      has "nixtune_group player off" (kitchenMpd h) `shouldReturn` True
+      has "nixtune_group player on" (labMpd h) `shouldReturn` True
+      has "pause 1" (kitchenMpd h) `shouldReturn` True
+      has "pause 1" (labMpd h) `shouldReturn` False
+      -- The card is asked for before MPD is paused, so joining does not
+      -- wait for the listener's fade out.
+      kl <- mpdLog (kitchenMpd h)
+      dropWhile (/= "nixtune_group player off") kl `shouldContain` ["pause 1"]
+      askRoom h kitchen ReqOwn `shouldReturn` Right (Right ())
+      _ <- eventually kd ((== "direct") . wsPath)
+      _ <- eventually ld ((== "direct") . wsPath)
+      back <- settled (mpdLog (labMpd h)) ((== "nixtune_group deck off") . last)
+      last back `shouldBe` "nixtune_group deck off"
+      kl' <- mpdLog (kitchenMpd h)
+      ll' <- mpdLog (labMpd h)
+      filter (\l -> "enableoutput" `Text.isPrefixOf` l || "disableoutput" `Text.isPrefixOf` l) (kl' <> ll') `shouldBe` []
+  it "answers the clock a page draws a calibration by" $
+    withHome $ \h _ _ -> do
+      let path = dirOf h </> ("control-" <> show (Map.findWithDefault 0 lab (ports h)) <> ".sock")
+      a <- controlRequest path "clock"
+      threadDelay 20000
+      b <- controlRequest path "clock"
+      let micros t = read (Text.unpack (Text.drop 6 t)) :: Int
+      Text.take 6 a `shouldBe` "clock "
+      micros b - micros a `shouldSatisfy` (\d -> d >= 20000 && d < 500000)
   it "answers a hook on the control socket" $
     withHome $ \h _ ld -> do
       let path = dirOf h </> ("control-" <> show (Map.findWithDefault 0 lab (ports h)) <> ".sock")

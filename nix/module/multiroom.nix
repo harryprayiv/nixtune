@@ -12,9 +12,32 @@
 #                   credentials are written from the secret files before
 #                   every start (rule PlayerCredentialsProvisioned).
 #
-# MPD gains a fifo output named "multiroom", off until the coordinator
-# turns it on. A room alone keeps today's path exactly: MPD straight to
-# the DAC (M4).
+# WHO SWITCHES WHAT (nixtune.allium decision 48 b, built 2026-12-14).
+#
+# On a room whose deck carries the sound (services.nixtune.seamless, the
+# default), MPD's one output is the deck in every case and nothing about
+# MPD changes for a group. The coordinator asks the deck's Conductor,
+# with nixtune_group, whose the card is and whether the deck's mix goes
+# to the room's stream:
+#
+#   alone             the card is the deck's, the stream is off
+#   feeding a group   the deck writes its mix, every fade and crossfade
+#                     in it and no level, to the fifo below, where the
+#                     room's Sendspin server reads it; the card is the
+#                     room's player's
+#   following         the card is the room's player's, the stream is off
+#
+# The level stays each room's own. In a group the player's samples do
+# not pass the deck, so the deck moves the level on a control instead:
+# the card's own where it has one (services.nixtune.output.mixer), and
+# on a card with none (HDMI, the headphone jack) one that the player's
+# ALSA device adds, a softvol named "nixtune". The fader, Home Assistant
+# and the timed fades move it exactly as they move the level of a room
+# alone.
+#
+# On a room where MPD writes the card itself (seamless off), MPD gains a
+# fifo output named "multiroom", off until the coordinator turns it on,
+# and the coordinator switches MPD's two outputs as it always did.
 #
 # Unlike the rest of the module, the options are declared here rather than
 # in default.nix: they are one subsystem, off by default, and default.nix
@@ -84,6 +107,30 @@ let
 
   alsaOutputName = if out.kind == "alsa" then out.card else "null";
 
+  # Whether the deck carries this room's sound, and so whether the
+  # coordinator asks the Conductor or switches MPD's outputs.
+  deckCarries = cfg.deck.streaming;
+
+  streamParts = lib.splitString ":" mr.streamFormat;
+  streamRate = lib.elemAt streamParts 0;
+  streamBits = lib.elemAt streamParts 1;
+  streamChannels = lib.elemAt streamParts 2;
+  seamlessParts = lib.splitString ":" cfg.seamless.format;
+  seamlessRate = lib.toInt (lib.elemAt seamlessParts 0);
+
+  # A group's stream is at 44.1 or 48 kHz, which is what every Sendspin
+  # player takes. A deck on a DAC mixes at two or four times that, and
+  # brings its mix down to the stream's rate on the way out: only by a
+  # whole factor, so the stream's rate is the one of the two that the
+  # deck's rate is a multiple of.
+  streamFamily = if lib.mod seamlessRate 44100 == 0 then "44100" else "48000";
+  streamFactor = seamlessRate / lib.toInt streamRate;
+
+  # On a card with no control of its own the player's device carries
+  # one, so that the room has a level in a group at all.
+  softLevel = deckCarries && out.mixer == null;
+  levelControl = "nixtune";
+
   # sendspin-cli finds its device among the ones PortAudio lists, by name
   # prefix; a bare hw:CARD=...,DEV=... name is not among them, and its
   # fallback for one needs aplay and then cannot check the stream's format
@@ -95,20 +142,54 @@ let
   # which for HDMI is the iec958 plugin.
   playerConverts = out.kind == "alsa" && out.convert && mr.playerCard == out.card;
 
-  playerAsoundrc = pkgs.writeText "nixtune-player-asoundrc" (
+  playerDevice =
     if playerConverts then
+      ''
+        type plug
+        slave.pcm "${out.device}"
+      ''
+    else
+      ''
+        type hw
+        card "${toString mr.playerCard}"
+        device ${toString mr.playerCardDevice}
+      '';
+
+  # With softLevel, the player's stream passes ALSA's softvol on its way
+  # to the card: a control named "nixtune" on the card, which exists
+  # from the first time the device is opened and which the deck writes
+  # with amixer like any card's own. Half-decibel steps down to -90 dB;
+  # its lowest step is silence. The plug in front converts the stream to
+  # a format softvol takes, and the one behind converts for the card.
+  playerAsoundrc = pkgs.writeText "nixtune-player-asoundrc" (
+    if softLevel then
       ''
         pcm.nixtune {
           type plug
-          slave.pcm "${out.device}"
+          slave.pcm "nixtune_level"
+        }
+        pcm.nixtune_level {
+          type softvol
+          slave.pcm "nixtune_card"
+          control {
+            name "${levelControl}"
+            card "${toString mr.playerCard}"
+          }
+          min_dB -90.0
+          max_dB 0.0
+          resolution 181
+        }
+        pcm.nixtune_card {
+          type plug
+          slave.pcm {
+            ${playerDevice}
+          }
         }
       ''
     else
       ''
         pcm.nixtune {
-          type hw
-          card "${toString mr.playerCard}"
-          device ${toString mr.playerCardDevice}
+          ${playerDevice}
         }
       ''
   );
@@ -140,6 +221,7 @@ let
         port = cfg.mpd.port;
         alsaOutput = alsaOutputName;
         fifoOutput = "multiroom";
+        routing = if deckCarries then "conductor" else "outputs";
       };
       secrets = {
         serverKey = mr.secrets.serverKeyFile;
@@ -152,6 +234,9 @@ let
         playerPath = "/sendspin";
         inherit fifo;
         format = mr.streamFormat;
+        # A 24-bit sample from the deck is a full-scale 32-bit one; from
+        # MPD's fifo output it is 24 bits in the low three bytes.
+        container = if deckCarries then "s32" else "s24in32";
       };
     }
   );
@@ -242,11 +327,46 @@ in
         "44100:16:2"
         "48000:16:2"
       ];
-      default = "44100:24:2";
+      default = if deckCarries then "${streamFamily}:24:2" else "44100:24:2";
+      defaultText = lib.literalExpression ''"48000:24:2" where the deck mixes at 48, 96 or 192 kHz, "44100:24:2" at 44.1, 88.2 or 176.4 kHz and where MPD writes the card'';
       description = ''
-        What MPD resamples to in group mode only, streamed as PCM (M19).
-        44.1 kHz because most of the library is 44.1 kHz and is then not
-        resampled; 24 bits so 16-bit files pass through unchanged.
+        What a group's stream is sent as, PCM (M19). The same on every
+        room: a room's player takes the stream of whichever room leads.
+
+        On a room whose deck carries the sound, the deck's mix goes out at
+        this rate: its own (services.nixtune.seamless.format), or a half
+        or a quarter of it, which the deck brings it down to. So a DAC at
+        96 kHz and an HDMI output at 48 kHz both give a 48 kHz stream.
+        The channels are the deck's. Rooms whose decks run at rates of
+        the two families (44.1 and 48 kHz) cannot share a stream: set
+        seamless.format on one of them.
+
+        Where MPD writes the card, MPD resamples to this in group mode
+        only. 24 bits so nothing is lost on the way.
+      '';
+    };
+
+    deck = mkOption {
+      type = types.attrs;
+      readOnly = true;
+      internal = true;
+      default = {
+        # The room's stream, which the deck writes while the room feeds
+        # a group.
+        stream = fifo;
+        rate = streamRate;
+        sample = if streamBits == "24" then "s32" else "s16";
+        inherit runtimeDir;
+        # Where the deck writes the room's level while the card is the
+        # player's.
+        control = {
+          card = if softLevel then toString mr.playerCard else out.card;
+          name = if softLevel then levelControl else out.mixer;
+        };
+      };
+      description = ''
+        What nixtune-deck needs to play its part in a group. Read by
+        volume.nix.
       '';
     };
 
@@ -361,6 +481,20 @@ in
           assertion = lib.attrNames mr.secrets.playerPskFiles == lib.attrNames mr.peers;
           message = "services.nixtune.multiroom.secrets.playerPskFiles needs exactly one file per room in peers.";
         }
+        {
+          assertion =
+            !deckCarries
+            || (
+              lib.mod seamlessRate (lib.toInt streamRate) == 0
+              && lib.elem streamFactor [
+                1
+                2
+                4
+              ]
+              && streamChannels == lib.elemAt seamlessParts 2
+            );
+          message = "services.nixtune.multiroom.streamFormat (${mr.streamFormat}) must have the channels of services.nixtune.seamless.format (${cfg.seamless.format}) and its rate, or a half or a quarter of it: the deck brings its mix down to the group's stream by a whole factor only.";
+        }
       ];
 
       users.groups.nixtune-room = { };
@@ -391,17 +525,22 @@ in
         "p ${fifo} 0660 nixtune-room nixtune-room -"
       ];
 
-      services.mpd.settings.audio_output = lib.mkAfter [
-        {
-          type = "fifo";
-          name = "multiroom";
-          path = fifo;
-          format = mr.streamFormat;
-          # The coordinator turns it on when the room's first follower
-          # arrives and off after the last leaves (RoomBoots, M4).
-          enabled = "no";
-        }
-      ];
+      # Only where MPD writes the card itself. A room whose deck carries
+      # the sound has one MPD output, the deck, and the deck writes the
+      # fifo.
+      services.mpd.settings.audio_output = lib.mkIf (!deckCarries) (
+        lib.mkAfter [
+          {
+            type = "fifo";
+            name = "multiroom";
+            path = fifo;
+            format = mr.streamFormat;
+            # The coordinator turns it on when the room's first follower
+            # arrives and off after the last leaves (RoomBoots, M4).
+            enabled = "no";
+          }
+        ]
+      );
 
       systemd.services.nixtune-room = {
         description = "nixtune: multiroom coordinator and Sendspin server";
@@ -460,7 +599,14 @@ in
             # run reported before it died. "-": a coordinator that is not
             # up yet starts with that belief anyway.
             "-${ctl} player-output closed"
-          ];
+          ]
+          # softvol makes its control the first time its device is opened,
+          # and makes it at full level. A second of silence through it
+          # here makes the control before any group does, so the deck has
+          # it to put the room's level on before the player's first sound.
+          # "-": with the card in use the open fails, and the control is
+          # then there from an earlier start, or alsactl has restored it.
+          ++ lib.optional softLevel "-${pkgs.alsa-utils}/bin/aplay -q -D nixtune -t raw -f S16_LE -c ${streamChannels} -r ${streamRate} -d 1 /dev/zero";
           ExecStart = lib.concatStringsSep " " [
             "${mr.playerPackage}/bin/sendspin daemon"
             "--settings-dir ${playerState}"

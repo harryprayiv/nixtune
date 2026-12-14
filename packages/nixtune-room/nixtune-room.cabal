@@ -103,6 +103,7 @@ test-suite nixtune-room-test
   main-is:          Main.hs
   ghc-options:      -threaded
   other-modules:
+    ConfigSpec
     CoordinatorSpec
     DaemonSpec
     FakeMpd

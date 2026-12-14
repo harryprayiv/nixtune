@@ -165,6 +165,11 @@ data World = World
     wSplits :: [(SrcId, SrcId, Int)]
   , -- | Every crossfade length MPD was asked for.
     wXfades :: [Int]
+  , -- | Where the mix is written, and every change of it with its time.
+    wOutlet :: Outlet
+  , wOutlets :: [(Int, Outlet)]
+  , -- | Every level written to the card's control, with its time.
+    wCardLevels :: [(Int, Double)]
   }
 
 start :: Setup -> World
@@ -208,6 +213,9 @@ start su =
           , wSilent = suSilentMpd su
           , wSplits = []
           , wXfades = []
+          , wOutlet = ToTheCard
+          , wOutlets = []
+          , wCardLevels = []
           }
    in report 1 (deliver (PageOpened (ConnId 1)) (deliver (Link True) (effects fx w0)))
 
@@ -274,11 +282,15 @@ effects fx w0 = foldl one w0 fx
       Split from to k ->
         let (front, back) = takePipe k (M.findWithDefault Seq.empty from (wBuffers w))
          in w {wBuffers = M.insert to back (M.insert from (Seq.fromList front) (wBuffers w)), wSplits = wSplits w <> [(from, to, k)]}
+      SetOutlet o -> w {wOutlet = o, wOutlets = wOutlets w <> [(wTime w, o)]}
       OpenOutput -> w {wOutput = True}
-      CloseOutput -> w {wOutput = False, wEvents = wEvents w <> [(wTime w + 150, OutputClosed)]}
+      -- A card plays out its buffer first; the room's stream has none.
+      CloseOutput ->
+        let wait = if wOutlet w == ToTheCard then 150 else 0
+         in w {wOutput = False, wEvents = wEvents w <> [(wTime w + wait, OutputClosed)]}
       -- Killed, not played out: free in the time a process takes to die.
       DropOutput -> w {wOutput = False, wDrops = wDrops w + 1, wEvents = wEvents w <> [(wTime w + 10, OutputClosed)]}
-      SetCard _ -> w
+      SetCard d -> w {wCardLevels = wCardLevels w <> [(wTime w, d)]}
       Publish au -> w {wAudible = Just au}
       Journal _ -> w
 

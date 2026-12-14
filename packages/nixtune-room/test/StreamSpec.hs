@@ -1,6 +1,6 @@
--- | The server's pure parts: packing MPD's samples, timestamps, the
--- group's send-ahead, buffer accounting, the format a player gets, and
--- the wire framing.
+-- | The server's pure parts: packing the room's samples, timestamps, the
+-- group's send-ahead, buffer accounting, the format a player gets, the
+-- click track of a calibration, and the wire framing.
 module StreamSpec (spec) where
 
 import Data.ByteString qualified as ByteString
@@ -20,16 +20,50 @@ pcm = PcmFormat 44100 `flip` 2
 spec :: Spec
 spec = do
   describe "packing" $ do
-    it "packs 24 bits in 32-bit containers into 3 bytes, little-endian" $
-      pack cd24 (pcm 24) (ByteString.pack [1, 2, 3, 0, 4, 5, 6, 0xff])
+    it "packs MPD's 24 bits in 32-bit containers into 3 bytes, little-endian" $
+      pack Low24In32 cd24 (pcm 24) (ByteString.pack [1, 2, 3, 0, 4, 5, 6, 0xff])
         `shouldBe` ByteString.pack [1, 2, 3, 4, 5, 6]
     it "keeps the top 16 bits for a player that takes only 16" $
-      pack cd24 (pcm 16) (ByteString.pack [1, 2, 3, 0, 4, 5, 6, 0xff])
+      pack Low24In32 cd24 (pcm 16) (ByteString.pack [1, 2, 3, 0, 4, 5, 6, 0xff])
+        `shouldBe` ByteString.pack [2, 3, 5, 6]
+    it "takes the top three bytes of the deck's full-scale 32-bit samples" $
+      pack FullScale32 cd24 (pcm 24) (ByteString.pack [9, 1, 2, 3, 9, 4, 5, 6])
+        `shouldBe` ByteString.pack [1, 2, 3, 4, 5, 6]
+    it "takes the top two bytes of the deck's samples for a player that takes only 16" $
+      pack FullScale32 cd24 (pcm 16) (ByteString.pack [9, 1, 2, 3, 9, 4, 5, 6])
         `shouldBe` ByteString.pack [2, 3, 5, 6]
     it "makes three bytes of every four" $
       property $ \(Positive frames) ->
         let raw = ByteString.replicate (frames * inputFrameBytes cd24) 7
-         in ByteString.length (pack cd24 (pcm 24) raw) === frames * 6
+         in ByteString.length (pack FullScale32 cd24 (pcm 24) raw) === frames * 6
+
+  describe "the click track" $ do
+    let frame16 bytes i = ByteString.take 4 (ByteString.drop (i * 4) bytes)
+        silentAt bytes i = frame16 bytes i == ByteString.replicate 4 0
+        firstSound bytes = head ([i | i <- [0 .. ByteString.length bytes `div` 4 - 1], not (silentAt bytes i)] <> [-1])
+    it "puts the focus room's click on the whole multiples of the period" $ do
+      -- 20 ms from 5 ms before a multiple: the click starts at frame
+      -- 221, the first whose time is at or after it (220.5 frames in).
+      let chunk = clickChunk (pcm 16) (3 * clickPeriod - 5000) 882 0
+      ByteString.length chunk `shouldBe` 882 * 4
+      firstSound chunk `shouldSatisfy` (\i -> i >= 221 && i <= 222)
+    it "plays another room's click earlier by its lead, to the sample" $ do
+      let near = clickChunk (pcm 16) (3 * clickPeriod - 15000) 882 0
+          ahead = clickChunk (pcm 16) (3 * clickPeriod - 15000) 882 10000
+      -- 10 ms at 44.1 kHz is 441 frames.
+      firstSound near - firstSound ahead `shouldBe` 441
+    it "is silent between clicks" $
+      clickChunk (pcm 24) (clickPeriod `div` 2) 882 0 `shouldBe` ByteString.replicate (882 * 6) 0
+    it "is the same in both channels and never clips" $
+      property $ \(NonNegative k) ->
+        let chunk = clickChunk (pcm 16) (fromIntegral (k :: Int) * 20000) 882 0
+            s16 i = let lo = fromIntegral (ByteString.index chunk i) :: Int; hi = fromIntegral (ByteString.index chunk (i + 1)) in (lo + hi * 256 + 32768) `mod` 65536 - 32768
+            frames = [(s16 (i * 4), s16 (i * 4 + 2)) | i <- [0 .. 881]]
+         in conjoin [all (uncurry (==)) frames === True, all (\(l, _) -> abs l <= 16383) frames === True]
+    it "starts sharply and has died away by its end" $ do
+      abs (clickSample 250) `shouldSatisfy` (> 0.5)
+      abs (clickSample (clickLength - 1)) `shouldSatisfy` (< 0.02)
+      clickSample clickLength `shouldBe` 0
   describe "format" $ do
     let fmt c b = SupportedFormat c (PcmFormat 44100 b 2)
     it "takes the player's PCM entry at the stream's depth" $

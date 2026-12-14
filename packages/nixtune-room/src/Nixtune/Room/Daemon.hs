@@ -41,7 +41,9 @@ import Nixtune.Room.Config
 import Nixtune.Room.Coordinator (Effect (..), Event (..), step)
 import Nixtune.Room.Coordinator qualified as Coordinator
 import Nixtune.Room.Name (RoomName, roomNameText)
-import Nixtune.Room.Outputs (Action (..))
+import Nixtune.Room.Outputs (Action (..), Routing (..))
+import Nixtune.Room.State (CardOwner (..))
+import Nixtune.Sendspin.Connection (nowMicros)
 import Nixtune.Room.Peer qualified as Peer
 import Nixtune.Room.Protocol (Refusal (..), ReplyTo (..), Request (..))
 import Nixtune.Room.Server (SendspinServer (..))
@@ -104,8 +106,12 @@ start logTo cfg makeServer = do
       <*> makeServer (atomically . writeTQueue q)
       <*> pure logTo
       <*> newTVarIO False
-  setOutput d (alsaOutput (mpd cfg)) True
-  setOutput d (fifoOutput (mpd cfg)) False
+  case mpdRouting (mpd cfg) of
+    ByOutputs -> do
+      setOutput d (alsaOutput (mpd cfg)) True
+      setOutput d (fifoOutput (mpd cfg)) False
+    -- A room boots alone: the card is the deck's and its stream is off.
+    ByConductor -> askConductor d CardDeck False
   playing <- mpdPlaying d
   postEvent d (MpdPlaying playing)
   pure d
@@ -179,6 +185,25 @@ setOutput d name enabled = do
           Failed e -> say d (verb <> name <> " failed: " <> e)
           Done _ -> pure ()
 
+-- | Ask the deck's Conductor whose the card is and whether the deck's
+-- mix goes to the room's stream (nixtune-deck's nixtune_group). The
+-- answer comes once that is so: for a card that is no longer the deck's,
+-- once the card is free. A refusal is journalled and the plan goes on,
+-- as with any output that could not be switched; the coordinator says it
+-- again at its next tick.
+askConductor :: Daemon -> CardOwner -> Bool -> IO ()
+askConductor d card stream = do
+  let line = "nixtune_group " <> cardWord <> (if stream then " on" else " off")
+      cardWord = case card of
+        CardDeck -> "deck"
+        CardPlayer -> "player"
+        CardAway -> "away"
+  r <- trySync (Mpd.command (mpdCommands d) line)
+  case r of
+    Right (Done _) -> pure ()
+    Right (Failed e) -> say d (line <> " was refused: " <> e)
+    Left e -> say d (line <> " failed: " <> Text.pack (describe e))
+
 self' :: Daemon -> RoomName
 self' = room . config
 
@@ -210,6 +235,7 @@ runAction d = \case
   DisableAlsa -> setOutput d (alsaOutput (mpd (config d))) False
   EnableFifo -> setOutput d (fifoOutput (mpd (config d))) True
   DisableFifo -> setOutput d (fifoOutput (mpd (config d))) False
+  Route card stream -> askConductor d card stream
   HoldOwnPlayer -> serverHoldOwn (server d)
   ReleaseOwnPlayer -> serverReleaseOwn (server d) >> awaitPlayerClosed d
   AskRelease r -> askNow d r (ReqRelease (self' d)) >> awaitPlayerClosed d
@@ -264,6 +290,7 @@ runEffect d = \case
   ServerHold r -> serverHold (server d) r
   ServerRelease r -> serverRelease (server d) r
   SendDelays m -> serverSetDelays (server d) m
+  ServerClicks leads -> serverClicks (server d) leads
   Probe r -> void . forkIO $ do
     view <- case peerOf (config d) r of
       Nothing -> pure Nothing
@@ -280,6 +307,9 @@ handleLine :: Daemon -> (Text -> IO ()) -> (Int -> IO ()) -> Text -> IO ()
 handleLine d send onSubscribe line = case parseCommand line of
   Left e -> send ("error " <> e)
   Right CmdStatus -> send . renderStatus =<< currentStatus d
+  -- The clock the server stamps audio with, and lays the click track of
+  -- a calibration on.
+  Right CmdClock -> send . ("clock " <>) . Text.pack . show =<< nowMicros
   Right (CmdPlayerOutput _) -> send "error player-output is for the control socket"
   Right CmdSubscribe -> do
     n <- atomically $ do

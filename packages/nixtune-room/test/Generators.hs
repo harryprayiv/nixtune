@@ -8,9 +8,11 @@ module Generators
   , attic
   , home
   , testConfig
+  , conductorConfig
   , Run (..)
   , Stepped (..)
   , runEvents
+  , runEventsWith
   , genRun
   )
 where
@@ -22,6 +24,7 @@ import Data.Text (Text)
 import Nixtune.Room.Clock (Duration (..), Instant (..), Millis (..), milliseconds, minutes, seconds)
 import Nixtune.Room.Coordinator
 import Nixtune.Room.Name (RoomName, mkRoomName)
+import Nixtune.Room.Outputs (Routing (..))
 import Nixtune.Room.Protocol
 import Nixtune.Room.State (RoomState, initialState)
 import Test.QuickCheck
@@ -55,7 +58,15 @@ testConfig =
     , orphanTimeout = minutes 3
     , playerReadyTimeout = seconds 10
     , maxSuspension = minutes 30
+    , routing = ByOutputs
+    , calibrationPatience = seconds 20
     }
+
+-- | The same home on rooms whose deck carries the sound: the deck's
+-- Conductor is asked for the card and the stream, and MPD's outputs are
+-- never switched.
+conductorConfig :: Config
+conductorConfig = testConfig {routing = ByConductor}
 
 -- | A run: the room, and timed events in order. Each request carries its
 -- own ReplyTo, numbered from 1.
@@ -75,11 +86,14 @@ data Stepped = Stepped
   deriving stock (Show)
 
 runEvents :: Run -> [Stepped]
-runEvents (Run name evs) = go (initialState name) evs
+runEvents = runEventsWith testConfig
+
+runEventsWith :: Config -> Run -> [Stepped]
+runEventsWith cfg (Run name evs) = go (initialState name) evs
   where
     go _ [] = []
     go st ((t, e) : rest) =
-      let (st', es) = step testConfig t e st
+      let (st', es) = step cfg t e st
        in Stepped st e t st' es : go st' rest
 
 genRoomName :: Gen RoomName
@@ -98,6 +112,8 @@ genRequest =
     , pure ReqUnpin
     , ReqInterruptionStarts <$> arbitraryBoundedEnum
     , ReqInterruptionEnds <$> arbitraryBoundedEnum
+    , ReqCalibrate <$> genRoomName <*> genRoomName <*> (Millis <$> chooseInt (0, 60))
+    , pure ReqCalibrateOff
     ]
 
 genEvent :: Gen (Int -> Event)
@@ -108,6 +124,7 @@ genEvent =
     , (2, (\r v _ -> PeerProbed r v) <$> genRoomName <*> genView)
     , (3, (\r _ -> PlayerAvailable r) <$> genRoomName)
     , (2, (\r _ -> PlayerGone r) <$> genRoomName)
+    , (1, (\r f _ -> PlayerFailing r f) <$> genRoomName <*> arbitraryBoundedEnum)
     , (2, (\b _ -> MpdPlaying b) <$> arbitrary)
     , (4, pure (const Tick))
     ]

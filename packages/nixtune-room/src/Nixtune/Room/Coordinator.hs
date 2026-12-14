@@ -6,7 +6,10 @@
 -- Rule names in the comments are those of nixtune-multiroom.allium.
 -- Stage 1 covers the requests a room makes about itself, a source's
 -- audience, reconciliation and orphaning, interruptions, and the focus.
--- MOVE and the shared library come in a later stage.
+-- Calibration (rule CalibrationAdjusts) and the reason a player could
+-- not be held came on 2026-12-14, with switching through the deck's
+-- Conductor ("Nixtune.Room.Outputs"). MOVE and the shared library come
+-- in a later stage.
 module Nixtune.Room.Coordinator
   ( Config (..)
   , PeerView (..)
@@ -14,6 +17,7 @@ module Nixtune.Room.Coordinator
   , Effect (..)
   , step
   , focusMembers
+  , clickLeads
   )
 where
 
@@ -22,11 +26,11 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust)
 import Data.Set (Set)
 import Data.Set qualified as Set
-import Nixtune.Room.Clock (Duration, Instant, Millis, after)
+import Nixtune.Room.Clock (Duration, Instant, Millis (..), after)
 import Nixtune.Room.Focus (Acoustics, alignedDelays, chooseFocus)
 import Nixtune.Room.Name (RoomName)
-import Nixtune.Room.Outputs (Action (..), plan)
-import Nixtune.Room.Protocol (Interrupter, Refusal (..), ReplyTo, Request (..))
+import Nixtune.Room.Outputs (Action (..), Routing (..), plan)
+import Nixtune.Room.Protocol (Interrupter, PlayerFault (..), Refusal (..), ReplyTo, Request (..))
 import Nixtune.Room.State
 
 data Config = Config
@@ -39,6 +43,11 @@ data Config = Config
   , maxSuspension :: Duration
   -- ^ How long a suspended member keeps its place. A follower that is
   -- interrupted and then reboots never comes back to say so.
+  , routing :: Routing
+  -- ^ Whether the room's sound is switched by asking the deck's
+  -- Conductor or by turning MPD's outputs on and off.
+  , calibrationPatience :: Duration
+  -- ^ How long a calibration runs after it was last asked for.
   }
   deriving stock (Eq, Show)
 
@@ -59,6 +68,9 @@ data Event
     PlayerAvailable RoomName
   | -- | This room's server: the named room's player went away.
     PlayerGone RoomName
+  | -- | This room's server: what is wrong with the named room's player,
+    -- found while trying to hold it.
+    PlayerFailing RoomName PlayerFault
   | -- | MPD's player state changed: playing or not.
     MpdPlaying Bool
   | Tick
@@ -79,6 +91,10 @@ data Effect
   | ServerHold RoomName
   | ServerRelease RoomName
   | SendDelays (Map RoomName Millis)
+  | -- | The click track of a calibration, to the rooms named, each with
+    -- how long before the focus room's click its own leaves its
+    -- speakers; Nothing for the music again.
+    ServerClicks (Maybe (Map RoomName Millis))
   | Probe RoomName
   | StatusChanged
   deriving stock (Eq, Show)
@@ -104,12 +120,39 @@ step :: Config -> Instant -> Event -> RoomState -> (RoomState, [Effect])
 step cfg now ev st0 =
   let (st1, out1) = handle cfg now ev st0
       (st2, out2) = settle st1
-      (st3, delays) = align cfg st2
-      Out pre post = out1 <> out2
-      actions = map Act (plan (path st0, outputs st0) (path st3, outputs st3))
+      (st2', out3) = calibrationHolds st2
+      (st3, delays) = align cfg st2'
+      Out pre post = out1 <> out2 <> out3
+      actions = map Act (plan (routing cfg) (path st0, outputs st0) (path st3, outputs st3))
+      -- Said again at every tick, so a deck that restarted in the middle
+      -- of a group is put back in step. A deck already there answers at
+      -- once and changes nothing.
+      again = [Act (uncurry Route (route (outputs st3))) | ev == Tick, routing cfg == ByConductor, null actions]
    in ( st3
-      , pre <> actions <> post <> delays <> [StatusChanged | st3 /= st0]
+      , pre <> actions <> post <> delays <> again <> [StatusChanged | st3 /= st0]
       )
+
+-- | A calibration holds only while both its rooms are playing this
+-- room's stream. When one leaves, or the room is interrupted, the
+-- clicks stop and the music comes back.
+calibrationHolds :: RoomState -> (RoomState, Out)
+calibrationHolds st = case calibration st of
+  Just c
+    | isInterrupted st || not (all (`Set.member` focusMembers st) [calFocus c, calRoom c]) -> endCalibration st
+  _ -> (st, mempty)
+
+endCalibration :: RoomState -> (RoomState, Out)
+endCalibration st = case calibration st of
+  Nothing -> (st, mempty)
+  Just c ->
+    ( st {calibration = Nothing}
+    , afterwards (ServerClicks Nothing : [ResumeMpd | calResume c])
+    )
+
+-- | Who gets the click track, and how far ahead of the focus room's
+-- each room's click leaves its speakers.
+clickLeads :: Calibration -> Map RoomName Millis
+clickLeads c = Map.fromList [(calFocus c, Millis 0), (calRoom c, calTravel c)]
 
 -- | Silent with nobody listening is not a resting state: own, paused.
 settle :: RoomState -> (RoomState, Out)
@@ -134,6 +177,10 @@ align cfg st
     ms = focusMembers st
     wanted
       | not (streaming st) = Map.empty
+      -- During a calibration the travel under test is in the click
+      -- track itself, exact to the sample and at once, so the players
+      -- keep only their declared output delays.
+      | Just c <- calibration st = alignedDelays (peers cfg) Map.empty (calFocus c) ms
       | otherwise = case chooseFocus (self st) (pin st) ms of
           Nothing -> Map.empty
           Just f -> alignedDelays (peers cfg) (acoustics cfg) f ms
@@ -145,6 +192,9 @@ handle cfg now ev st = case ev of
   PeerProbed src view -> probed now src view st
   PlayerAvailable f -> playerAvailable cfg f st
   PlayerGone f -> playerGone now f st
+  PlayerFailing f fault -> case Map.lookup f (members st) of
+    Just (Joining _ _) -> (st {faults = Map.insert f fault (faults st)}, mempty)
+    _ -> (st, mempty)
   MpdPlaying b ->
     ( st {mpdPlaying = b}
     , afterwards [FlushAndSeekBack | mpdPlaying st, not b, streaming st]
@@ -182,7 +232,13 @@ request cfg now r req st = case req of
             , pendingFollow = Just (PendingFollow r t (intent st))
             , sourceUnreachableSince = Nothing
             }
-        , before [PauseMpd | mpdPlaying st, not (streaming st)]
+        , -- Where MPD writes the card, MPD is paused first, which is
+          -- what frees the card. Where the deck does, the deck is asked
+          -- for the card first and gives it up over the handover ramp,
+          -- and MPD is paused behind it: paused first, the room would
+          -- sit through the listener's whole fade out before it joined.
+          (if routing cfg == ByConductor then afterwards else before)
+            [PauseMpd | mpdPlaying st, not (streaming st)]
         )
   -- OwnRequested
   ReqOwn
@@ -205,6 +261,7 @@ request cfg now r req st = case req of
         ( st
             { members = Map.insert f (Joining (after (playerReadyTimeout cfg) now) r) (members st)
             , audienceEmptySince = Nothing
+            , faults = Map.delete f (faults st)
             }
         , supersede f st <> afterwards [ServerHold f]
         )
@@ -235,6 +292,31 @@ request cfg now r req st = case req of
   ReqInterruptionStarts by -> interruptionStarts r by st
   -- InterruptionEnds
   ReqInterruptionEnds by -> interruptionEnds r by st
+  -- CalibrationAdjusts
+  ReqCalibrate f o travel
+    | not (known cfg f) || not (known cfg o) -> refuse UnknownRoom
+    | f == o -> refuse IsSelf
+    | isInterrupted st -> refuse RoomInterrupted
+    | not (all (`Set.member` focusMembers st) [f, o]) -> refuse NotInGroup
+    | otherwise ->
+        let Millis t = travel
+            c =
+              Calibration
+                { calFocus = f
+                , calRoom = o
+                , calTravel = Millis (max 0 (min 5000 t))
+                , calUntil = after (calibrationPatience cfg) now
+                , calResume = maybe (mpdPlaying st) calResume (calibration st)
+                }
+            starting = calibration st == Nothing
+         in ( st {calibration = Just c}
+            , before [PauseMpd | starting, mpdPlaying st]
+                <> afterwards [ServerClicks (Just (clickLeads c))]
+                <> reply r (Right ())
+            )
+  ReqCalibrateOff ->
+    let (st', out) = endCalibration st
+     in (st', out <> reply r (Right ()))
   where
     refuse why = (st, reply r (Left why))
     ok s = (s, reply r (Right ()))
@@ -321,18 +403,36 @@ playerAvailable cfg f st = case Map.lookup f (members st) of
     | known cfg f && f /= self st -> (held, mempty)
     | otherwise -> (st, afterwards [ServerRelease f])
   where
-    held = st {members = Map.insert f Held (members st), audienceEmptySince = Nothing}
+    held =
+      st
+        { members = Map.insert f Held (members st)
+        , audienceEmptySince = Nothing
+        , faults = Map.delete f (faults st)
+        }
+
+-- | What a hold that came to nothing is refused with: what the server
+-- found wrong with the player, or only that it never reported ready.
+notReady :: RoomName -> RoomState -> Refusal
+notReady f st = case Map.lookup f (faults st) of
+  Just FaultUnreachable -> PlayerUnreachable
+  Just FaultUnpaired -> PlayerUnpaired
+  Nothing -> PlayerNotReady
 
 -- | AudienceLeaves. A suspended member keeps its place.
 playerGone :: Instant -> RoomName -> RoomState -> (RoomState, Out)
 playerGone now f st = case Map.lookup f (members st) of
-  Just (Joining _ r) -> (removed, reply r (Left PlayerNotReady))
+  Just (Joining _ r) -> (removed, reply r (Left (notReady f st)))
   Just Held -> (removed, mempty)
   Just (Suspended _) -> (st, mempty)
   Nothing -> (st, mempty)
   where
     ms = Map.delete f (members st)
-    removed = st {members = ms, audienceEmptySince = emptiedAt now ms (audienceEmptySince st)}
+    removed =
+      st
+        { members = ms
+        , audienceEmptySince = emptiedAt now ms (audienceEmptySince st)
+        , faults = Map.delete f (faults st)
+        }
 
 tick :: Config -> Instant -> RoomState -> (RoomState, Out)
 tick cfg now st0 =
@@ -343,7 +443,12 @@ tick cfg now st0 =
         Just src
           | not (isInterrupted st3) && not (isJust (pendingFollow st3)) -> afterwards [Probe src]
         _ -> mempty
-   in (st3, out1 <> out2 <> out3 <> out4)
+      -- A calibration nobody has asked for lately is over: its page went
+      -- away.
+      (st4, out5) = case calibration st3 of
+        Just c | calUntil c <= now -> endCalibration st3
+        _ -> (st3, mempty)
+   in (st4, out1 <> out2 <> out3 <> out4 <> out5)
 
 -- | Joining members past their deadline are refused PlayerNotReady;
 -- suspended members past maxSuspension are dropped.
@@ -354,12 +459,18 @@ expireMembers cfg now st =
       expired (Suspended since) = after (maxSuspension cfg) since <= now
       expired Held = False
       out = foldMap goneOut (Map.toList gone)
-      goneOut (f, Joining _ r) = reply r (Left PlayerNotReady) <> afterwards [ServerRelease f]
+      goneOut (f, Joining _ r) = reply r (Left (notReady f st)) <> afterwards [ServerRelease f]
       goneOut _ = mempty
       emptySince
         | Map.null gone = audienceEmptySince st
         | otherwise = emptiedAt now kept (audienceEmptySince st)
-   in (st {members = kept, audienceEmptySince = emptySince}, out)
+   in ( st
+          { members = kept
+          , audienceEmptySince = emptySince
+          , faults = Map.withoutKeys (faults st) (Map.keysSet gone)
+          }
+      , out
+      )
 
 -- | AudienceGoneForGood. A silent room is settled to own and paused by
 -- 'settle'; a following room's MPD is paused because nobody hears it.

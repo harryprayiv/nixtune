@@ -12,6 +12,7 @@ module Nixtune.Deck.Run
   ( main
   , Options (..)
   , StreamOptions (..)
+  , GroupOptions (..)
   , parseOptions
   ) where
 
@@ -36,6 +37,7 @@ import Nixtune.Deck.Pages
 import Nixtune.Deck.Requests (Settings)
 import Nixtune.Deck.Level (isMute)
 import Nixtune.Deck.Store qualified as Store
+import Nixtune.Deck.StreamOut
 import System.Environment (getArgs)
 import System.Exit (exitFailure)
 import System.IO (BufferMode (..), hPutStrLn, hSetBuffering, stderr, stdout)
@@ -65,6 +67,23 @@ data Options = Options
     optStream :: Maybe StreamOptions
   , -- | The card's control, when it has one.
     optControl :: Maybe Card.Control
+  , -- | Present on a room that can play in a group (multiroom).
+    optGroup :: Maybe GroupOptions
+  }
+
+-- | The command line's part for a room in a group of rooms.
+data GroupOptions = GroupOptions
+  { -- | The room's stream: the named pipe the room's Sendspin server
+    -- reads.
+    goStream :: FilePath
+  , -- | The stream's rate: the deck's own, or a half or a quarter of it.
+    goRate :: Int
+  , -- | The stream's sample format.
+    goSample :: Sample
+  , -- | The control the room's level is written to while the card is the
+    -- Sendspin player's: the card's own, or the one the player's ALSA
+    -- device adds on a card that has none.
+    goControl :: Maybe Card.Control
   }
 
 -- | The command line's part for carrying the samples.
@@ -93,9 +112,16 @@ usage =
     , "                 [--feed PATH --rate N --channels N --sample s32|s16 --device ALSA-DEVICE"
     , "                  --aplay PATH --buffer-ms N]"
     , "                 [--amixer PATH --card ALSA-ID --control NAME]"
+    , "                 [--group-stream PATH --group-rate N --group-sample s32|s16"
+    , "                  [--group-amixer PATH --group-card ALSA-ID --group-control NAME]]"
     , ""
     , "  With --feed the deck streams: MPD's pipe output feeds it and it writes the card."
     , "  Without it the deck levels: the card's control (with --amixer) or MPD's volume."
+    , "  With --group-stream the room can play in a group: the multiroom coordinator asks"
+    , "  for the card and the stream with nixtune_group, the mix goes to the stream while"
+    , "  the room feeds a group, and the level goes to the group control while the card"
+    , "  is the Sendspin player's. --group-rate is the deck's --rate or a half or a quarter"
+    , "  of it; the mix is brought down to it."
     , ""
     , "nixtune-deck feed --socket PATH"
     , "  What MPD's pipe output runs: hands its standard input to the deck."
@@ -137,7 +163,24 @@ parseOptions ws = do
   control <- case get "amixer" of
     Nothing -> Right Nothing
     Just am -> Just <$> (Card.Control am <$> need "card" <*> need "control")
-  Right (Options pages conductor mpd dir fo fi xf stream control)
+  grp <- case get "group-stream" of
+    Nothing -> Right Nothing
+    Just path -> do
+      gr <- num "group-rate"
+      smp <- need "group-sample" >>= \case
+        "s32" -> Right S32
+        "s16" -> Right S16
+        v -> Left ("--group-sample is s32 or s16, not " <> v)
+      ctl <- case get "group-amixer" of
+        Nothing -> Right Nothing
+        Just am -> Just <$> (Card.Control am <$> need "group-card" <*> need "group-control")
+      case stream of
+        Just so
+          | gr > 0 && soRate so `mod` gr == 0 && soRate so `div` gr `elem` [1, 2, 4] -> Right ()
+          | otherwise -> Left ("--group-rate must be --rate or a half or a quarter of it, not " <> show gr <> " for " <> show (soRate so))
+        Nothing -> Right ()
+      Right (Just (GroupOptions path gr smp ctl))
+  Right (Options pages conductor mpd dir fo fi xf stream control grp)
   where
     pairsOf (('-' : '-' : k) : v : rest) = ((k, v) :) <$> pairsOf rest
     pairsOf [] = Right []
@@ -184,6 +227,11 @@ data Env = Env
   , envCard :: Maybe CardOut
   , envWriter :: Maybe Card.Writer
   , envPin :: Maybe Card.Control
+  , -- | Where the mix is written: the card, or the room's stream.
+    envOutlet :: IORef Outlet
+  , -- | The room's stream, its sample format, and how the mix is brought
+    -- down to its rate when that is not the deck's own.
+    envStream :: Maybe (StreamOut, Sample, Maybe Down)
   , envGrant :: TVar Grant
   , envDrain :: TVar Int
   , envAudible :: TVar (Maybe Audible)
@@ -226,8 +274,11 @@ runDeck o = do
   -- held at 0 dB (put there each time the deck opens the card, since an
   -- AirPlay session sets it to AirPlay's volume) and the level is applied
   -- to the samples.
-  writer <- case (optStream o, optControl o) of
-    (Nothing, Just ctl) -> Just <$> Card.newWriter ctl
+  -- In a group, with the card the Sendspin player's, the level is written
+  -- to the group control the same way.
+  writer <- case (optStream o, optControl o, optGroup o >>= goControl) of
+    (Nothing, Just ctl, _) -> Just <$> Card.newWriter ctl
+    (Just _, _, Just ctl) -> Just <$> Card.newWriter ctl
     _ -> pure Nothing
   let pin = case optStream o of
         Just _ -> optControl o
@@ -253,6 +304,15 @@ runDeck o = do
       FeedDrained -> post Drained
     newCardOut (Card (soAplay so) (soDevice so) (soSample so) (soRate so) (soChannels so) (soBufferMs so * 1000))
   buffers <- newBuffers
+  outlet <- newIORef ToTheCard
+  streamOut <- case (optStream o, optGroup o) of
+    (Just so, Just g) -> do
+      out <- newStreamOut (goStream g) (goRate g) (sampleBytes (goSample g) * soChannels so) (journal . B.pack)
+      down <- case soRate so `div` goRate g of
+        1 -> pure Nothing
+        factor -> Just <$> newDown factor (soChannels so)
+      pure (Just (out, goSample g, down))
+    _ -> pure Nothing
   seed <- newIORef 2463534242
   reopen <- newIORef 0
   let env =
@@ -265,6 +325,8 @@ runDeck o = do
           , envCard = card
           , envWriter = writer
           , envPin = pin
+          , envOutlet = outlet
+          , envStream = streamOut
           , envGrant = grantV
           , envDrain = drainV
           , envAudible = audible
@@ -341,18 +403,29 @@ block env e = do
   parts <- forM plan $ \p -> do
     slices <- takeFrames (envBuffers env) (peSource p) (peFrames p * envFrameBytes env)
     pure (slices, peFrom p, peTo p)
-  bytes <- mixFrames (envSample env) (envSeed env) (envChannels env) n parts
-  forM_ (envCard env) $ \card -> do
-    isOpen <- cardIsOpen card
-    unless isOpen $ do
-      due <- readIORef (envReopenAt env)
-      when (now >= due) $ do
-        writeIORef (envReopenAt env) (now + 1000)
-        ok <- cardOpen card
-        unless ok (journal "could not start aplay; trying again in a second")
-    written <- cardWrite card bytes
-    -- Without a card to pace the loop, real time does.
-    unless written (threadDelay (n * 1000000 `div` envRate env))
+  outlet <- readIORef (envOutlet env)
+  case (outlet, envStream env, envCard env) of
+    -- The room's stream: the same mix, in the stream's format, paced by
+    -- the clock since a pipe has none.
+    (ToTheStream, Just (out, sample, down), _) -> do
+      bytes <- case down of
+        Nothing -> mixFrames sample (envSeed env) (envChannels env) n parts
+        Just d -> mixFramesDown d sample (envSeed env) n parts
+      streamWrite out bytes
+    (ToTheStream, Nothing, _) -> threadDelay (n * 1000000 `div` envRate env)
+    (ToTheCard, _, Nothing) -> pure ()
+    (ToTheCard, _, Just card) -> do
+      bytes <- mixFrames (envSample env) (envSeed env) (envChannels env) n parts
+      isOpen <- cardIsOpen card
+      unless isOpen $ do
+        due <- readIORef (envReopenAt env)
+        when (now >= due) $ do
+          writeIORef (envReopenAt env) (now + 1000)
+          ok <- cardOpen card
+          unless ok (journal "could not start aplay; trying again in a second")
+      written <- cardWrite card bytes
+      -- Without a card to pace the loop, real time does.
+      unless written (threadDelay (n * 1000000 `div` envRate env))
   effects env closing
   pure e'
 
@@ -369,12 +442,19 @@ effects env = mapM_ one
       Drain -> atomically (modifyTVar' (envDrain env) (+ 1))
       Forget sid -> dropSource (envBuffers env) sid
       Split from to frames -> splitSource (envBuffers env) from to (frames * envFrameBytes env)
-      OpenOutput -> forM_ (envCard env) $ \card -> do
-        forM_ (envPin env) $ \ctl -> do
-          r <- Card.pinControl ctl
-          either (\why -> journal ("could not set the card's control to 0 dB: " <> B.pack why)) pure r
-        ok <- cardOpen card
-        unless ok (journal "could not start aplay")
+      SetOutlet o -> writeIORef (envOutlet env) o
+      OpenOutput -> do
+        outlet <- readIORef (envOutlet env)
+        case outlet of
+          ToTheStream -> forM_ (envStream env) (\(out, _, _) -> streamRestart out)
+          ToTheCard -> forM_ (envCard env) $ \card -> do
+            forM_ (envPin env) $ \ctl -> do
+              r <- Card.pinControl ctl
+              either (\why -> journal ("could not set the card's control to 0 dB: " <> B.pack why)) pure r
+            ok <- cardOpen card
+            unless ok (journal "could not start aplay")
+      -- The card may be closed or dropped whatever the outlet is now: a
+      -- card that was never opened answers at once.
       CloseOutput -> case envCard env of
         Just card -> cardClose card (atomically (writeTQueue (envQueue env) (InEvent OutputClosed)))
         Nothing -> atomically (writeTQueue (envQueue env) (InEvent OutputClosed))

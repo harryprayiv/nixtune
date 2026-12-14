@@ -17,6 +17,9 @@ module Nixtune.Room.State
   , Path (..)
   , Holder (..)
   , Outputs (..)
+  , CardOwner (..)
+  , Calibration (..)
+  , route
   , initialState
   , path
   , outputs
@@ -33,7 +36,7 @@ import Data.Maybe (isJust)
 import Data.Set (Set)
 import Nixtune.Room.Clock (Instant, Millis)
 import Nixtune.Room.Name (RoomName)
-import Nixtune.Room.Protocol (Interrupter (..), ReplyTo)
+import Nixtune.Room.Protocol (Interrupter (..), PlayerFault, ReplyTo)
 
 -- | The one fact a room's coordinator writes about its own speaker. A
 -- following room names its source inside the constructor, so a source
@@ -78,6 +81,21 @@ data PendingFollow = PendingFollow
   }
   deriving stock (Eq, Show)
 
+-- | A calibration under way on this room's server: the click track to
+-- the focus room and one other, the other's clicks leaving its speakers
+-- 'calTravel' before the focus room's.
+data Calibration = Calibration
+  { calFocus :: RoomName
+  , calRoom :: RoomName
+  , calTravel :: Millis
+  , calUntil :: Instant
+  -- ^ When it ends unless asked for again: a page that went away must
+  -- not leave the house clicking.
+  , calResume :: Bool
+  -- ^ Whether MPD was playing when it began, to play again after.
+  }
+  deriving stock (Eq, Show)
+
 data RoomState = RoomState
   { self :: RoomName
   , intent :: Intent
@@ -93,6 +111,10 @@ data RoomState = RoomState
   , pendingFollow :: Maybe PendingFollow
   , appliedDelays :: Map RoomName Millis
   -- ^ The output delays this room's server last sent its players.
+  , faults :: Map RoomName PlayerFault
+  -- ^ What this room's server last found wrong with a member's player
+  -- while trying to hold it.
+  , calibration :: Maybe Calibration
   }
   deriving stock (Eq, Show)
 
@@ -110,6 +132,8 @@ initialState name =
     , sourceUnreachableSince = Nothing
     , pendingFollow = Nothing
     , appliedDelays = Map.empty
+    , faults = Map.empty
+    , calibration = Nothing
     }
 
 -- | What feeds the DAC.
@@ -168,6 +192,29 @@ data Outputs = Outputs
   , player :: Maybe Holder
   }
   deriving stock (Eq, Show)
+
+-- | Whose the card is, as the deck is told (nixtune-deck's
+-- nixtune_group).
+data CardOwner
+  = -- | The deck's: the room plays its own MPD alone.
+    CardDeck
+  | -- | The room's Sendspin player's: the room plays a group's stream.
+    CardPlayer
+  | -- | An interrupting renderer's, or nobody's.
+    CardAway
+  deriving stock (Eq, Show)
+
+-- | What the room's deck is asked for: whose the card is, and whether
+-- its mix goes to the room's stream. The same facts as 'Outputs', for a
+-- room whose deck carries the sound and whose MPD outputs never change.
+route :: Outputs -> (CardOwner, Bool)
+route o = (owner, fifoOutput o)
+  where
+    owner
+      | alsaOutput o = CardDeck
+      | otherwise = case player o of
+          Just _ -> CardPlayer
+          Nothing -> CardAway
 
 outputs :: RoomState -> Outputs
 outputs st =

@@ -17,6 +17,8 @@ module Nixtune.Deck.Vocabulary
   , Mode (..)
   , StreamFormat (..)
   , Sink (..)
+  , CardOwner (..)
+  , Outlet (..)
 
     -- * Talking to the engine
   , Event (..)
@@ -43,6 +45,7 @@ module Nixtune.Deck.Vocabulary
   , yieldReply
   , shortestCrossfadeMs
   , naturalEndSlack
+  , handoverMs
   ) where
 
 import Data.ByteString.Char8 qualified as B
@@ -94,6 +97,32 @@ data Sink
     ToCard
   | -- | MPD's volume, on a card with no control.
     ToMpd
+  deriving stock (Eq, Show)
+
+-- | Whose the card is. The multiroom coordinator says, through the
+-- Conductor (nixtune_group); a room alone never leaves 'CardOurs'.
+data CardOwner
+  = -- | The deck's: it writes the card whenever there is sound.
+    CardOurs
+  | -- | The room's Sendspin player's, while the room plays a group's
+    -- stream. The deck leaves the card alone and sets the room's level
+    -- on the card's control, since the player's samples do not pass
+    -- through the deck.
+    CardPlayers
+  | -- | Somebody else's (a renderer that interrupted a room in a group),
+    -- or nobody's (a room that feeds its group and stays silent). The
+    -- deck touches neither the card nor its control.
+    CardAway
+  deriving stock (Eq, Show)
+
+-- | Where the deck's mix is written.
+data Outlet
+  = -- | The card, through aplay, with the level in the samples.
+    ToTheCard
+  | -- | The room's multiroom stream, where the room's Sendspin server
+    -- reads it: the same mix with every fade and crossfade in it and no
+    -- level, since each room applies its own at its card.
+    ToTheStream
   deriving stock (Eq, Show)
 
 -- | The stream the deck carries.
@@ -194,6 +223,13 @@ shortestCrossfadeMs = 300
 naturalEndSlack :: Double
 naturalEndSlack = 0.5
 
+-- | The ramp at a handover of the card between the deck and the room's
+-- Sendspin player: long enough that the sound does not stop or start on
+-- a step in the waveform, short enough that it is not heard as a fade.
+-- The coordinator waits for it, so it is not the listener's fade either.
+handoverMs :: Int
+handoverMs = 40
+
 -- ---------------------------------------------------------------------
 -- Talking to the engine
 -- ---------------------------------------------------------------------
@@ -215,6 +251,11 @@ data Event
     -- dropped, and the client is answered as soon as the card is free,
     -- without waiting for MPD, which is paused meanwhile.
     ClientYield ClientId
+  | -- | The multiroom coordinator, as a Conductor client, says whose the
+    -- card is and whether the mix goes to the room's stream. Answered
+    -- once that is so: for a card that is no longer the deck's, once it
+    -- is free.
+    ClientGroup ClientId CardOwner Bool
   | -- | A Conductor client went away.
     ClientGone ClientId
   | -- | The deck's idle connection to MPD came up or went down.
@@ -301,15 +342,19 @@ data Effect
   | -- | Split a source: the first so many frames of its unplayed sound
     -- stay with it, and the rest becomes the second source's.
     Split SrcId SrcId Int
-  | -- | Start writing the card.
+  | -- | Where the mix is written from the next time the output opens.
+    -- Only ever sent while the output is closed.
+    SetOutlet Outlet
+  | -- | Start writing the outlet: the card, or the room's stream.
     OpenOutput
-  | -- | Stop writing the card and let it go.
+  | -- | Stop writing the outlet; a card is let go once it has played out.
     CloseOutput
   | -- | Let the card go at once: what it still holds is thrown away,
     -- not played out. For a yield.
     DropOutput
-  | -- | Leveling: the card's level in dB, or silence
-    -- ('Nixtune.Deck.Level.muteDb').
+  | -- | The level on the card's control in dB, or silence
+    -- ('Nixtune.Deck.Level.muteDb'): leveling, and streaming while the
+    -- card is the Sendspin player's.
     SetCard Double
   | -- | What the Conductor is to tell its clients about the room.
     Publish Audible

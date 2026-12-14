@@ -1,10 +1,12 @@
 -- | The arithmetic of the audio stream, kept pure: which PCM format a
--- player gets, packing MPD's samples for it, when each chunk plays, the
--- group's send-ahead, and the player's buffer accounting.
+-- player gets, packing the room's samples for it, when each chunk plays,
+-- the group's send-ahead, the player's buffer accounting, and the click
+-- track of a calibration.
 --
 -- Times are microseconds on the server's monotonic clock.
 module Nixtune.Sendspin.Audio
   ( StreamFormat (..)
+  , Container (..)
   , parseStreamFormat
   , inputFrameBytes
   , chunkFrames
@@ -19,6 +21,10 @@ module Nixtune.Sendspin.Audio
   , Outstanding
   , noOutstanding
   , admit
+  , clickPeriod
+  , clickLength
+  , clickSample
+  , clickChunk
   )
 where
 
@@ -27,6 +33,7 @@ import Data.ByteString qualified as ByteString
 import Data.ByteString.Internal qualified as Internal
 import Data.ByteString.Unsafe (unsafeIndex)
 import Data.Foldable (find)
+import Data.Bits (shiftR)
 import Data.Int (Int64)
 import Data.Sequence (Seq, ViewL (..), viewl, (|>))
 import Data.Sequence qualified as Seq
@@ -55,7 +62,16 @@ parseStreamFormat t = case traverse (readMaybe . Text.unpack) (Text.splitOn ":" 
     | r `elem` [44100, 48000], b `elem` [16, 24], c `elem` [1, 2] -> Right (StreamFormat r b c)
   _ -> Left ("stream format must be rate:bits:channels with rate 44100 or 48000, bits 16 or 24, channels 1 or 2: " <> Text.unpack t)
 
--- | MPD writes 24-bit samples in 32-bit containers and 16-bit samples
+-- | How a 24-bit sample sits in the four bytes it is written in.
+data Container
+  = -- | MPD's fifo output: the 24 bits in the low three bytes.
+    Low24In32
+  | -- | nixtune-deck: a full-scale 32-bit sample, whose top three bytes
+    -- are the 24 bits.
+    FullScale32
+  deriving stock (Eq, Show)
+
+-- | 24-bit samples are written in 32-bit containers and 16-bit samples
 -- in 16 bits, little-endian.
 inputFrameBytes :: StreamFormat -> Int
 inputFrameBytes f = sChannels f * (if sBits f == 24 then 4 else 2)
@@ -76,13 +92,15 @@ choosePcm f formats =
     orElse (Just a) _ = Just a
     orElse Nothing b = b
 
--- | MPD's samples, little-endian, packed for the player: 24 bits in 3
--- bytes, or the top 16 bits of a 24-bit sample. The input is whole
+-- | The room's samples, little-endian, packed for the player: 24 bits
+-- in 3 bytes, or the top 16 bits of a 24-bit sample. The input is whole
 -- frames.
-pack :: StreamFormat -> PcmFormat -> ByteString -> ByteString
-pack f out input = case (sBits f, pcmBits out) of
-  (24, 24) -> repack 4 [0, 1, 2]
-  (24, _) -> repack 4 [1, 2]
+pack :: Container -> StreamFormat -> PcmFormat -> ByteString -> ByteString
+pack box f out input = case (sBits f, pcmBits out, box) of
+  (24, 24, Low24In32) -> repack 4 [0, 1, 2]
+  (24, _, Low24In32) -> repack 4 [1, 2]
+  (24, 24, FullScale32) -> repack 4 [1, 2, 3]
+  (24, _, FullScale32) -> repack 4 [2, 3]
   _ -> input
   where
     samples = ByteString.length input `div` 4
@@ -157,3 +175,58 @@ admit capacity now size completion (Outstanding s0)
     dropDone q = case viewl q of
       (c, _) :< rest | c <= now -> dropDone rest
       _ -> q
+
+-- ---------------------------------------------------------------------
+-- The click track of a calibration
+-- ---------------------------------------------------------------------
+
+-- | One click every this many microseconds. The focus room's clicks
+-- leave its speakers at the whole multiples of it on the server's clock,
+-- which is all a page needs to know to draw them as they sound.
+clickPeriod :: Int64
+clickPeriod = 750000
+
+-- | How long a click lasts, in microseconds.
+clickLength :: Int64
+clickLength = 12000
+
+-- | The click at a time into it, in microseconds: a 1 kHz tone that
+-- starts within a quarter of a millisecond and dies away in a few, from
+-- -1 to 1. The sharp start is what an ear lines two clicks up by: two
+-- that are apart are heard as a flam, two that coincide as one.
+clickSample :: Int64 -> Double
+clickSample p
+  | p < 0 || p >= clickLength = 0
+  | otherwise = attack * decay * sin (2 * pi * 1000 * t)
+  where
+    t = fromIntegral p / 1000000 :: Double
+    attack = min 1 (fromIntegral p / 250)
+    decay = exp (negate (fromIntegral p) / 2500)
+
+-- | A chunk of the click track for one player: so many frames from a
+-- timestamp, silent but for the clicks, in the player's PCM format. A
+-- room's lead is how long before the focus room's click its own leaves
+-- its speakers; the focus room's is 0. The click is placed to the
+-- sample, so a change of lead is heard at the very next click.
+clickChunk :: PcmFormat -> Int64 -> Int -> Int64 -> ByteString
+clickChunk f ts frames lead =
+  Internal.unsafeCreate (frames * width * channels) $ \dst ->
+    let go i
+          | i >= frames = pure ()
+          | otherwise = do
+              let t = ts + fromIntegral i * 1000000 `div` fromIntegral (pcmRate f)
+                  v = clickSample ((t + lead) `mod` clickPeriod)
+                  n = round (v * peak) :: Int
+              sequence_
+                [ poke (dst `plusPtr` ((i * channels + c) * width + b)) (fromIntegral (n `shiftR` (8 * b)) :: Word8)
+                | c <- [0 .. channels - 1]
+                , b <- [0 .. width - 1]
+                ]
+              go (i + 1)
+     in go 0
+  where
+    width = if pcmBits f == 24 then 3 else 2
+    channels = pcmChannels f
+    -- Half of full scale: loud enough to place by ear at a room's usual
+    -- level, with room to spare.
+    peak = if pcmBits f == 24 then 4194303 else 16383 :: Double

@@ -1,6 +1,9 @@
 -- | The room's Sendspin server (contract SendspinServer). It holds the
--- players the coordinator tells it to, reads MPD's multiroom fifo, and
--- sends every streaming player the same audio with the same timestamps.
+-- players the coordinator tells it to, reads the room's stream (written
+-- by the room's deck, or by MPD's multiroom fifo output where no deck is
+-- in the sample path), and sends every streaming player the same audio
+-- with the same timestamps. During a calibration it sends two rooms a
+-- click track of its own instead.
 --
 -- Spec: github.com/Sendspin/spec at the commit 'specCommit' names.
 -- Implemented: core messages version 1, Noise KKpsk2 with provisioned
@@ -17,7 +20,7 @@ where
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.STM
 import Control.Exception (bracket, evaluate, finally)
-import Control.Monad (filterM, forM_, forever, unless, void, when)
+import Control.Monad (filterM, forM, forM_, forever, unless, void, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.Either (partitionEithers)
@@ -37,6 +40,7 @@ import Nixtune.Net (connectHost)
 import Nixtune.Room.Clock (Millis (..))
 import Nixtune.Room.Config
 import Nixtune.Room.Coordinator (Event (..))
+import Nixtune.Room.Protocol (PlayerFault (..))
 import Nixtune.Room.Keys (decodeBase64Url)
 import Nixtune.Room.Name (RoomName, roomNameText)
 import Nixtune.Room.Server (SendspinServer (..))
@@ -70,6 +74,9 @@ data Env = Env
   , draining :: TVar (Maybe (Int64, Int64))
   -- ^ After a pause: when the drain began, and the audio unheard so far.
   , delays :: TVar (Map RoomName Millis)
+  , clicks :: TVar (Maybe (Map RoomName Int64))
+  -- ^ During a calibration: the rooms that get the click track, each
+  -- with its lead in microseconds.
   }
 
 fmt :: Env -> StreamFormat
@@ -106,8 +113,10 @@ start logTo c postEvent = do
       <*> newTVarIO False
       <*> newTVarIO Nothing
       <*> newTVarIO Map.empty
+      <*> newTVarIO Nothing
   logTo ("sendspin server " <> sid <> ", spec " <> specCommit)
   void (forkIO (fifoLoop env))
+  void (forkIO (clickLoop env))
   pure
     SendspinServer
       { serverHold = hold env False
@@ -116,6 +125,7 @@ start logTo c postEvent = do
       , serverReleaseOwn = release env (room c)
       , serverSetDelays = setDelays env
       , serverFlushAndSeekBack = flush env
+      , serverClicks = setClicks env
       }
 
 credentialsFor :: Env -> RoomName -> Either Text (PeerConfig, Credentials)
@@ -179,8 +189,10 @@ connectWhileHeld env pc host port = go True
           case r of
             Right s -> pure (Just s)
             Left e -> do
-              when firstTry $
+              when firstTry $ do
                 say env (roomNameText (pcRoom pc) <> "'s player: " <> Text.pack (describe e) <> "; trying again while it is held")
+                -- So a hold that comes to nothing says why.
+                unless (pcOwn pc) (post env (PlayerFailing (pcRoom pc) FaultUnreachable))
               threadDelay 500000
               go False
 
@@ -229,6 +241,7 @@ events env =
     { evLog = say env
     , evPlaying = readTVarIO (flowing env)
     , evState = onState env
+    , evRefused = \pc -> unless (pcOwn pc) (post env (PlayerFailing (pcRoom pc) FaultUnpaired))
     }
 
 -- | A client/state: start the stream when the player first reports
@@ -335,10 +348,11 @@ readFifo env = do
             Nothing -> do
               quietFor <- (now -) <$> readIORef lastData
               drain <- readTVarIO (draining env)
+              clicking <- isJust <$> readTVarIO (clicks env)
               case drain of
                 Just (_, unheard) -> finishDrain env unheard
-                Nothing -> unless (ByteString.null pending) (emit env pending)
-              when (quietFor >= 500000) (setFlowing env False)
+                Nothing -> unless (ByteString.null pending || clicking) (emit env pending)
+              when (quietFor >= 500000 && not clicking) (setFlowing env False)
               loop ByteString.empty
             Just bytes -> do
               writeIORef lastData now
@@ -354,11 +368,16 @@ readFifo env = do
                     else atomically (writeTVar (draining env) (Just (began, unheard')))
                   loop ByteString.empty
                 Nothing -> do
-                  setFlowing env True
+                  clicking <- isJust <$> readTVarIO (clicks env)
                   let buf = pending <> bytes
                       whole = (ByteString.length buf `div` chunkBytes) * chunkBytes
                       (ready, rest) = ByteString.splitAt whole buf
-                  mapM_ (emit env) (splitEvery chunkBytes ready)
+                  -- During a calibration the click track is the only
+                  -- sound: the room's own is read, to keep its frames
+                  -- aligned, and not sent.
+                  unless clicking $ do
+                    setFlowing env True
+                    mapM_ (emit env) (splitEvery chunkBytes ready)
                   -- Keep only whole frames for later; a partial frame
                   -- waits in 'rest' for the bytes that complete it.
                   loop rest
@@ -412,7 +431,7 @@ emit env raw = do
   pcs <- Map.elems <$> readTVarIO (conns env)
   streaming <- filterM (fmap (\s -> csStreaming s && not (csReleased s)) . readTVarIO . pcState) pcs
   formats <- nub . mapMaybe csFormat <$> mapM (readTVarIO . pcState) streaming
-  payloads <- Map.fromList <$> traverse (\pf -> (pf,) <$> evaluate (pack f pf raw)) formats
+  payloads <- Map.fromList <$> traverse (\pf -> (pf,) <$> evaluate (pack (container (sendspin (cfg env))) f pf raw)) formats
   let dur = framesDuration (sRate f) frames
   dropped <- atomically $ do
     timings <- mapMaybe csPlayer <$> mapM (readTVar . pcState) streaming
@@ -432,3 +451,87 @@ emit env raw = do
             then pure [pcRoom pc]
             else writeTBQueue (pcAudio pc) (OutChunk ts dur samples) >> pure []
         _ -> pure []
+-- ---------------------------------------------------------------------
+-- The click track of a calibration
+-- ---------------------------------------------------------------------
+
+-- | Start, move or end the click track. Starting and ending it clears
+-- every player's buffer, so the change is heard at once and not a
+-- send-ahead later, and starts the timeline afresh.
+setClicks :: Env -> Maybe (Map RoomName Millis) -> IO ()
+setClicks env leads = do
+  let wanted = fmap (Map.map (\(Millis ms) -> fromIntegral ms * 1000)) leads
+  switched <- atomically $ do
+    was <- readTVar (clicks env)
+    writeTVar (clicks env) wanted
+    let changed = isJust was /= isJust wanted
+    when changed $ do
+      writeTVar (timeline env) Nothing
+      pcs <- Map.elems <$> readTVar (conns env)
+      forM_ pcs $ \pc -> do
+        st <- readTVar (pcState pc)
+        when (csStreaming st && not (csReleased st)) $ do
+          void (flushTBQueue (pcAudio pc))
+          writeTQueue (pcControl pc) (OutJson True streamClear)
+    pure changed
+  when switched $ do
+    say env (if isJust wanted then "calibration: the click track is on" else "calibration: the click track is off")
+    -- The players are told there is sound while the clicks run; the
+    -- stream's reader says so again once the room's own sound flows.
+    setFlowing env (isJust wanted)
+
+-- | While a calibration runs, send its rooms the click track: a chunk
+-- every 20 ms, each when the chunks before it have had their time, so
+-- the track neither drifts nor bunches.
+clickLoop :: Env -> IO ()
+clickLoop env = forever $ do
+  atomically (readTVar (clicks env) >>= check . isJust)
+  began <- nowMicros
+  run began (0 :: Int64) `catchSync` \e -> say env ("click track: " <> Text.pack (describe e))
+  where
+    frames = fromIntegral (chunkFrames (fmt env)) :: Int64
+    dur = framesDuration (sRate (fmt env)) frames
+    run began n = do
+      leads <- readTVarIO (clicks env)
+      forM_ leads $ \ls -> do
+        emitClicks env ls
+        now <- nowMicros
+        let due = began + (n + 1) * dur
+        -- A stall of a fifth of a second starts the count again rather
+        -- than sending a burst to catch up.
+        if now > due + 200000
+          then run now 0
+          else do
+            when (due > now) (threadDelay (fromIntegral (due - now)))
+            run began (n + 1)
+
+-- | Stamp one chunk of the click track and queue it for each room of
+-- the calibration, rendered for that room: its own lead, its own
+-- format.
+emitClicks :: Env -> Map RoomName Int64 -> IO ()
+emitClicks env leads = do
+  let f = fmt env
+      frames = fromIntegral (chunkFrames f) :: Int64
+      dur = framesDuration (sRate f) frames
+  now <- nowMicros
+  pcs <- Map.elems <$> readTVarIO (conns env)
+  targets <- fmap concat . forM pcs $ \pc -> do
+    st <- readTVarIO (pcState pc)
+    pure
+      [ (pc, pf, lead)
+      | csStreaming st
+      , not (csReleased st)
+      , Just pf <- [csFormat st]
+      , Just lead <- [Map.lookup (pcRoom pc) leads]
+      ]
+  atomically $ do
+    timings <- mapMaybe csPlayer <$> mapM (\(pc, _, _) -> readTVar (pcState pc)) targets
+    tl <- readTVar (timeline env)
+    let ahead = sendAhead [(minBufferMs t, outputDelayMs t) | t <- timings]
+        (ts, tl') = stamp (sRate f) ahead now frames tl
+    writeTVar (timeline env) (Just tl')
+    forM_ targets $ \(pc, pf, lead) -> do
+      st <- readTVar (pcState pc)
+      full <- isFullTBQueue (pcAudio pc)
+      when (csStreaming st && not (csReleased st) && not full) $
+        writeTBQueue (pcAudio pc) (OutChunk ts dur (clickChunk pf ts (fromIntegral frames) lead))

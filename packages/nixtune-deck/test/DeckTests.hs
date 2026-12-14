@@ -5,11 +5,13 @@ import ConductorSpec qualified
 import CurvesSpec qualified
 import EngineSpec qualified
 import FadesSpec qualified
+import GroupSpec qualified
 import LevelSpec qualified
 import MixerSpec qualified
 import MpdLinkSpec qualified
 import MuteSpec qualified
 import RequestsSpec qualified
+import StreamOutSpec qualified
 import Test.Hspec
 import TranslateSpec qualified
 
@@ -23,5 +25,7 @@ main = hspec $ do
   describe "Mixer" MixerSpec.spec
   describe "Engine" EngineSpec.spec
   describe "Timed levels and mutes" MuteSpec.spec
+  describe "A room in a group" GroupSpec.spec
+  describe "The room's stream" StreamOutSpec.spec
   describe "Conductor" ConductorSpec.spec
   describe "MpdLink" MpdLinkSpec.spec

@@ -938,7 +938,7 @@
 --           (nixtune-multiroom.allium, effect YieldMpd). The resume after
 --           AirPlay is an ordinary play and fades in. Fades are for
 --           changes somebody chose by ear. nixtune-deck.allium rule Yield.
---        b. NOT BUILT; the design the next work follows. Two programs
+--        b. BUILT 2026-12-14, as designed here. Two programs
 --           stay two programs: the deck writes the card every 10 ms and
 --           must never wait on a network, and the coordinator is all
 --           network (peers, keys, Sendspin). What changes is that each
@@ -966,8 +966,18 @@
 --               waits for a yield now.
 --             - The Conductor remembers that the card is lent (to
 --               AirPlay, to the player) and what a play means meanwhile.
---           Until this is built a group plays past the deck
---           (nixtune-deck.allium KnownIssue group_bypasses_the_deck).
+--           As built: the Conductor's command is nixtune_group
+--           <deck|player|away> <on|off>, answered once it is so; the
+--           card changes hands over a 40 ms ramp and is played out,
+--           never dropped; the level in a group is on a control of
+--           the card, the card's own or one the player's ALSA device
+--           adds, and never the player's software volume, whose hundred
+--           steps are nearly three decibels apart where the kitchen
+--           sits; the stream is at the deck's rate or a half or a
+--           quarter of it. nixtune-multiroom.allium rules DeckRoutes
+--           and LevelAtTheCard, and its known issues for what has not
+--           been heard on a card. A room where MPD writes the card
+--           (seamless off) still switches MPD's outputs.
 
 -- Earlier decisions still in force: AirPlay on, UPnP off until upmpdcli
 -- builds, hardware facts from the datasheet and the kernel source. "SD

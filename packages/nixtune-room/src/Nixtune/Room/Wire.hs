@@ -10,8 +10,16 @@
 -- > pin <room> | unpin       ok | refused <reason>
 -- > interruption-starts <by> ok | refused <reason>
 -- > interruption-ends <by>   ok
+-- > calibrate <focus> <room> <ms>   ok | refused <reason>
+-- > calibrate off            ok
+-- > clock                    clock <microseconds on the server's clock>
 -- > status                   status room=... intent=... ...
 -- > subscribe                status ... now, then one per change
+--
+-- @clock@ is for a page drawing a calibration: the click track is laid
+-- on the server's clock ('Nixtune.Sendspin.Audio.clickPeriod'), and a
+-- page that knows how far its own clock is from the server's can draw
+-- each click as it sounds.
 --
 -- Every token is a room name, a fixed word, or a comma-separated list of
 -- room names, so a line never needs quoting.
@@ -36,7 +44,9 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
+import Nixtune.Room.Clock (Millis (..))
 import Nixtune.Room.Name (RoomName, mkRoomName, roomNameText)
+import Text.Read (readMaybe)
 import Nixtune.Room.Protocol (Interrupter (..), Refusal (..), Request (..))
 
 data Command
@@ -46,6 +56,8 @@ data Command
   | -- | From this room's player, on the control socket only: True when it
     -- is about to open the DAC, False once it has closed it.
     CmdPlayerOutput Bool
+  | -- | The server's clock, now.
+    CmdClock
   deriving stock (Eq, Show)
 
 -- | A room's status as it travels: what pages draw and what a follower's
@@ -62,6 +74,9 @@ data WireStatus = WireStatus
   -- ^ direct, own-server, peer-server, off or interrupted
   , wsInterruptedBy :: Maybe Interrupter
   , wsFocus :: Maybe RoomName
+  , wsCalibrating :: Maybe (RoomName, RoomName, Millis)
+  -- ^ The focus room, the other room, and how many milliseconds before
+  -- the focus room's click the other's leaves its speakers.
   }
   deriving stock (Eq, Show)
 
@@ -79,6 +94,9 @@ refusalWord = \case
   Busy -> "busy"
   PlayerNotReady -> "player-not-ready"
   SourceUnreachable -> "source-unreachable"
+  PlayerUnreachable -> "player-unreachable"
+  PlayerUnpaired -> "player-unpaired"
+  NotInGroup -> "not-in-group"
 
 inverse :: (Enum a, Bounded a) => (a -> Text) -> Text -> Maybe a
 inverse f w = find ((== w) . f) [minBound .. maxBound]
@@ -99,8 +117,18 @@ parseCommand line = case Text.words line of
   ["interruption-ends", w] -> req . ReqInterruptionEnds =<< interrupter w
   ["player-output", "opening"] -> Right (CmdPlayerOutput True)
   ["player-output", "closed"] -> Right (CmdPlayerOutput False)
+  ["clock"] -> Right CmdClock
+  ["calibrate", "off"] -> req ReqCalibrateOff
+  ["calibrate", f, o, ms] -> do
+    focus <- room f
+    other <- room o
+    travel <- millis ms
+    req (ReqCalibrate focus other travel)
   _ -> Left ("unknown command: " <> Text.take 80 line)
   where
+    millis ms = case readMaybe (Text.unpack ms) of
+      Just n | n >= 0 && n <= 5000 && Text.all (`elem` ['0' .. '9']) ms -> Right (Millis n)
+      _ -> Left ("not a time from 0 to 5000 ms: " <> Text.take 40 ms)
     req = Right . CmdRequest
     room r = maybe (Left ("bad room name: " <> Text.take 40 r)) Right (mkRoomName r)
     interrupter w = maybe (Left ("unknown interrupter: " <> Text.take 40 w)) Right (inverse interrupterWord w)
@@ -117,6 +145,8 @@ renderRequest = \case
   ReqUnpin -> "unpin"
   ReqInterruptionStarts w -> "interruption-starts " <> interrupterWord w
   ReqInterruptionEnds w -> "interruption-ends " <> interrupterWord w
+  ReqCalibrate f o (Millis ms) -> Text.unwords ["calibrate", roomNameText f, roomNameText o, Text.pack (show ms)]
+  ReqCalibrateOff -> "calibrate off"
 
 renderCommand :: Command -> Text
 renderCommand = \case
@@ -125,6 +155,7 @@ renderCommand = \case
   CmdSubscribe -> "subscribe"
   CmdPlayerOutput True -> "player-output opening"
   CmdPlayerOutput False -> "player-output closed"
+  CmdClock -> "clock"
 
 renderReply :: Either Refusal () -> Text
 renderReply = \case
@@ -150,6 +181,7 @@ renderStatus s =
     , "path=" <> wsPath s
     , "interrupted-by=" <> maybe "-" interrupterWord (wsInterruptedBy s)
     , "focus=" <> one (wsFocus s)
+    , "calibrating=" <> maybe "-" (\(f, o, Millis ms) -> Text.intercalate ":" [roomNameText f, roomNameText o, Text.pack (show ms)]) (wsCalibrating s)
     ]
   where
     one = maybe "-" roomNameText
@@ -171,6 +203,8 @@ parseStatus line = case Text.words line of
     wsPath <- word ["direct", "own-server", "peer-server", "off", "interrupted"] =<< get "path"
     wsInterruptedBy <- optional interrupter =<< get "interrupted-by"
     wsFocus <- optional room =<< get "focus"
+    -- Absent from a room still running the build before calibration.
+    wsCalibrating <- maybe (Right Nothing) (optional calibrating) (Map.lookup "calibrating" kv)
     pure WireStatus {..}
   _ -> Left ("not a status line: " <> Text.take 80 line)
   where
@@ -183,4 +217,7 @@ parseStatus line = case Text.words line of
       | v == "-" = Right Set.empty
       | otherwise = Set.fromList <$> traverse room (Text.splitOn "," v)
     word ws v = if v `elem` ws then Right v else Left ("unexpected value: " <> v)
+    calibrating v = case Text.splitOn ":" v of
+      [f, o, ms] | Just n <- readMaybe (Text.unpack ms), n >= 0 -> (,,) <$> room f <*> room o <*> pure (Millis n)
+      _ -> Left ("bad calibration: " <> Text.take 60 v)
     interrupter w = maybe (Left ("unknown interrupter: " <> w)) Right (inverse interrupterWord w)

@@ -71,6 +71,13 @@
 # stretch the deck holds. A pause is answered once the fade is over and
 # the card is free.
 #
+# In a group of rooms (multiroom.nix) the coordinator asks the Conductor
+# for the card and the stream with nixtune_group, and MPD's output stays
+# what it is: the deck. While the room feeds a group the deck writes its
+# mix to the room's stream and not to the card; while the card is the
+# room's Sendspin player's, the deck moves the level on a control of
+# the card, since the player's samples do not pass through it.
+#
 # The Conductor is also the one place that decides who has the card.
 # Something else that wants it (AirPlay, through its hook in airplay.nix
 # or through the multiroom coordinator) asks with the Conductor's own
@@ -190,7 +197,27 @@ let
     out.card
     "--control"
     out.mixer
+  ]
+  # A room that can play in a group (multiroom.nix): where the deck
+  # writes its mix while the room feeds one, and the control it moves
+  # the room's level on while the card is the Sendspin player's.
+  ++ lib.optionals grouped [
+    "--group-stream"
+    group.stream
+    "--group-rate"
+    group.rate
+    "--group-sample"
+    group.sample
+    "--group-amixer"
+    "${pkgs.alsa-utils}/bin/amixer"
+    "--group-card"
+    group.control.card
+    "--group-control"
+    group.control.name
   ];
+
+  grouped = streaming && cfg.multiroom.enable;
+  group = cfg.multiroom.deck;
 in
 {
   options.services.nixtune = {
@@ -287,8 +314,13 @@ in
           # connect to it.
           UMask = "0007";
           # The card and its control are owned by the audio group, and a
-          # system service has no seat for logind to grant an ACL to.
-          SupplementaryGroups = [ "audio" ];
+          # system service has no seat for logind to grant an ACL to. The
+          # room's stream is a fifo in the multiroom coordinator's
+          # directory, writable by its group.
+          SupplementaryGroups = [ "audio" ] ++ lib.optional grouped "nixtune-room";
+          # "-": the directory is made by tmpfiles (multiroom.nix), and a
+          # deck started before it exists still starts.
+          ReadWritePaths = lib.optional grouped "-${group.runtimeDir}";
           DeviceAllow = [ "char-alsa rw" ];
           # The deck writes the card every 10 ms while there is sound, and
           # aplay, its child, inherits this. A library scan or an art

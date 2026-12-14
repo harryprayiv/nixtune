@@ -100,6 +100,9 @@ data Events = Events
   -- ^ Whether audio is flowing now, for the first group/update.
   , evState :: PlayerConn -> Bool -> Maybe PlayerState -> IO ()
   -- ^ A client/state arrived: available, and the player object if any.
+  , evRefused :: PlayerConn -> IO ()
+  -- ^ The handshake with the player failed: its keys or its pairing
+  -- secret are not the ones this server was given for it.
   }
 
 -- | Runs over a socket already connected to the player's host until the
@@ -111,7 +114,7 @@ runPlayer ev serverName fmt sock host port path cr pc =
     r <- timeout 30000000 (bringUp conn)
     case r of
       Nothing -> say "no answer within 30 seconds during the handshake"
-      Just (Left why) -> say why
+      Just (Left why) -> say why >> evRefused ev pc
       Just (Right (sendC, recvC, frags)) ->
         WS.withPingThread conn 10 (pure ()) $
           race_ (sendLoop conn sendC) (recvLoop conn recvC frags)

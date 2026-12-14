@@ -237,3 +237,15 @@ rule = case _ of
   RoomArmDue press -> Rooms.armDue press
   RoomsEverywhere -> Rooms.everywhere
   RoomsForgotten -> Rooms.forgotten
+  RoomDeckUp name serial -> Rooms.deckUp name serial
+  RoomDeckDown name serial -> Rooms.deckDown name serial
+  RoomDeckRetry name serial -> Rooms.deckRetry name serial
+  RoomDeckSaid name serial raw -> Rooms.deckSaid name serial raw
+  RoomLevelMoved name raw -> Rooms.levelMoved name raw
+  RoomLevelSettled name -> Rooms.levelSettled name
+  RoomCalBegan other at -> Rooms.calBegan other at
+  RoomCalMoved raw at -> Rooms.calMoved raw at
+  RoomCalNudged by at -> Rooms.calNudged by at
+  RoomCalEnded -> Rooms.calEnded
+  RoomCalBeat beat -> Rooms.calBeat beat
+  RoomClock name serial asked got raw -> Rooms.clock name serial asked got raw

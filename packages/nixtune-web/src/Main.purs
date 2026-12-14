@@ -101,6 +101,7 @@ import Data.Maybe (Maybe(..), fromMaybe, isJust, isNothing, maybe)
 import Data.String (trim)
 import Data.String as String
 import Data.Traversable (sequence, traverse)
+import Data.JSDate as JSDate
 import Effect (Effect)
 import Effect.Aff (Milliseconds(..), delay)
 import Effect.Aff.Class (class MonadAff)
@@ -146,6 +147,7 @@ import Types
   , noWires
   , isQuiet
   , kissStop
+  , roomLink
   )
 import Props as Props
 import Web.DOM.Element as Element
@@ -511,11 +513,27 @@ perform = case _ of
   SetDest raw -> drive (Core.DestSet raw)
   RoomOpened name serial -> drive (Core.RoomUp name serial)
   RoomClosed name serial -> drive (Core.RoomDown name serial)
-  RoomChunk name serial raw -> drive (Core.RoomSaid name serial raw)
+  -- A coordinator's answer to `clock` goes to the core with when it was
+  -- asked and when it came, which only this side can read.
+  RoomChunk name serial raw ->
+    if String.take 6 raw == "clock " then do
+      got <- clockMs
+      asked <- H.gets \w -> map _.at (Array.find (\a -> a.name == name) w.wires.clockAsked)
+      drive (Core.RoomClock name serial (fromMaybe got asked) got raw)
+    else drive (Core.RoomSaid name serial raw)
   RoomAsk name line -> drive (Core.RoomAsked name line)
   RoomBring origin -> drive (Core.RoomBrought origin)
   RoomSilence name -> drive (Core.RoomSilenced name)
   RoomEverywhere -> drive Core.RoomsEverywhere
+  RoomDeckOpened name serial -> drive (Core.RoomDeckUp name serial)
+  RoomDeckClosed name serial -> drive (Core.RoomDeckDown name serial)
+  RoomDeckChunk name serial raw -> drive (Core.RoomDeckSaid name serial raw)
+  RoomLevel name raw -> drive (Core.RoomLevelMoved name raw)
+  RoomLevelDone name -> drive (Core.RoomLevelSettled name)
+  RoomCalStart other -> clockMs >>= \at -> drive (Core.RoomCalBegan other at)
+  RoomCalTravel raw -> clockMs >>= \at -> drive (Core.RoomCalMoved raw at)
+  RoomCalNudge by -> clockMs >>= \at -> drive (Core.RoomCalNudged by at)
+  RoomCalStop -> drive Core.RoomCalEnded
 
 -- | The row of the queue that is playing, by its place on the page.
 playingRow :: State -> Maybe Int
@@ -616,10 +634,28 @@ run = case _ of
     path <- map (\st -> st.caps >>= _.youtubePath) core
     for_ path connectYoutube
   Core.OpenRoom name -> openRoom name
+  Core.OpenRoomDeck name -> openRoomDeck name
   Core.CloseRooms -> do
     rooms <- H.gets _.wires.rooms
     for_ rooms \k -> liftEffect (WS.close k.socket)
-    modifyWires _ { rooms = [] }
+    decks <- H.gets _.wires.roomDecks
+    for_ decks \k -> liftEffect (WS.close k.socket)
+    modifyWires _ { rooms = [], roomDecks = [], clockAsked = [] }
+  -- To the room's deck, once its socket has opened.
+  Core.ToRoomDeck name line -> do
+    w <- H.get
+    for_ (Rooms.linkOf name w.core) \k -> when k.deckReady $
+      for_ (Array.find (\r -> r.name == name && r.serial == k.deckSerial) w.wires.roomDecks) \r ->
+        liftEffect (WS.sendString r.socket line)
+  -- The room's coordinator is asked for its clock, and when is kept, for
+  -- the answer to be placed between the asking and the answer.
+  Core.AskClock name -> do
+    w <- H.get
+    for_ (Rooms.linkOf name w.core) \k -> when k.ready $
+      for_ (Array.find (\r -> r.name == name && r.serial == k.serial) w.wires.rooms) \r -> do
+        at <- clockMs
+        modifyWires \x -> x { clockAsked = Array.snoc (Array.filter (\a -> a.name /= name) x.clockAsked) { name, at } }
+        liftEffect (WS.sendString r.socket "clock")
   Core.ToHelper line -> helperSend line
   -- To the room's present socket, once it has opened.
   Core.ToRoom name line -> do
@@ -661,11 +697,49 @@ openRoom name = do
       text <- hush (runExcept (readString (ME.data_ me)))
       pure (RoomChunk name serial text)
     -- The room's row in the state and its socket in the wires, under
-    -- one serial.
+    -- one serial. A room tried again keeps what its deck has said.
     H.modify_ \x -> x
-      { core = x.core { rooms = Array.snoc (Array.filter (\k -> k.name /= name) x.core.rooms) { name, serial, ready: false, status: Nothing, note: Nothing } }
+      { core = x.core
+          { rooms = case Array.find (\k -> k.name == name) x.core.rooms of
+              Just _ -> map (\k -> if k.name == name then k { serial = serial, ready = false, status = Nothing, note = Nothing } else k) x.core.rooms
+              Nothing -> Array.snoc x.core.rooms (roomLink name serial)
+          }
       , wires = x.wires { rooms = Array.snoc (Array.filter (\k -> k.name /= name) x.wires.rooms) { name, serial, socket } }
       }
+
+-- | Open a socket to one room's deck, for its level: this room's at the
+-- | address the page came from, another room's at the host and port it
+-- | is declared with, where its nginx serves its deck at /volume.
+openRoomDeck :: forall o m. MonadAff m => String -> M o m Unit
+openRoomDeck name = do
+  w <- H.modify \w -> w { wires = w.wires { opened = w.wires.opened + 1 } }
+  let
+    st = w.core
+    serial = w.wires.opened
+    peer = st.caps >>= _.multiroom >>= \mr -> Array.find (\p -> p.name == name) mr.peers
+  for_ peer \p -> when (isJust (Rooms.linkOf name st)) do
+    url <-
+      if Rooms.here st == Just name then liftEffect (socketUrl (fromMaybe "/volume" (st.caps >>= _.volumePath)))
+      else liftEffect do
+        proto <- window >>= Window.location >>= Location.protocol
+        pure ((if proto == "https:" then "wss://" else "ws://") <> p.host <> ":" <> show p.port <> "/volume")
+    socket <- liftEffect (WS.create url [])
+    let
+      from = WS.toEventTarget socket
+    void $ H.subscribe $ HQE.eventListener WSE.onOpen from (const (Just (RoomDeckOpened name serial)))
+    void $ H.subscribe $ HQE.eventListener WSE.onClose from (const (Just (RoomDeckClosed name serial)))
+    void $ H.subscribe $ HQE.eventListener WSE.onMessage from \ev -> do
+      me <- ME.fromEvent ev
+      text <- hush (runExcept (readString (ME.data_ me)))
+      pure (RoomDeckChunk name serial text)
+    H.modify_ \x -> x
+      { core = x.core { rooms = map (\k -> if k.name == name then k { deckSerial = serial, deckReady = false } else k) x.core.rooms }
+      , wires = x.wires { roomDecks = Array.snoc (Array.filter (\k -> k.name /= name) x.wires.roomDecks) { name, serial, socket } }
+      }
+
+-- | This page's clock, in milliseconds. Only differences of it are used.
+clockMs :: forall o m. MonadAff m => M o m Number
+clockMs = liftEffect (JSDate.getTime <$> JSDate.now)
 
 -- | Read which rows of the queue are on screen and tell the core
 -- | (Core.RowsSeen): the first row whose box reaches the top of the

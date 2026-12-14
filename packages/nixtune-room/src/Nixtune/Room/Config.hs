@@ -26,10 +26,11 @@ import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as Text
-import Nixtune.Room.Clock (Millis (..), milliseconds)
+import Nixtune.Room.Clock (Millis (..), milliseconds, seconds)
 import Nixtune.Room.Coordinator (Config (..))
 import Nixtune.Room.Name (RoomName, mkRoomName)
-import Nixtune.Sendspin.Audio (StreamFormat, parseStreamFormat)
+import Nixtune.Room.Outputs (Routing (..))
+import Nixtune.Sendspin.Audio (Container (..), StreamFormat, parseStreamFormat)
 
 data PeerConfig = PeerConfig
   { peerHost :: Text
@@ -67,6 +68,10 @@ data MpdConfig = MpdConfig
   -- ^ The name of MPD's ALSA output.
   , fifoOutput :: Text
   -- ^ The name of MPD's multiroom fifo output.
+  , mpdRouting :: Routing
+  -- ^ "conductor" on a room whose deck carries the sound: the deck is
+  -- asked for the card and the stream, and the two output names are not
+  -- used. "outputs" where MPD writes the card itself.
   }
   deriving stock (Eq, Show)
 
@@ -81,13 +86,17 @@ data Secrets = Secrets
   }
   deriving stock (Eq, Show)
 
--- | The room's Sendspin server: where it finds players and MPD's
--- multiroom fifo, and the format MPD writes there.
+-- | The room's Sendspin server: where it finds players and the room's
+-- stream, and the format written there: by the deck, or by MPD's
+-- multiroom fifo output on a room without one in the sample path.
 data SendspinConfig = SendspinConfig
   { playerPort :: Int
   , playerPath :: Text
   , fifoPath :: FilePath
   , streamFormat :: StreamFormat
+  , container :: Container
+  -- ^ How a 24-bit sample sits in its four bytes: "s32" from the deck,
+  -- "s24in32" from MPD.
   }
   deriving stock (Eq, Show)
 
@@ -144,8 +153,12 @@ instance FromJSON Listen where
 
 instance FromJSON MpdConfig where
   parseJSON = withObject "mpd" $ \o -> do
-    strict ["host", "port", "alsaOutput", "fifoOutput"] o
-    MpdConfig <$> o .: "host" <*> o .: "port" <*> o .: "alsaOutput" <*> o .: "fifoOutput"
+    strict ["host", "port", "alsaOutput", "fifoOutput", "routing"] o
+    how <- o .: "routing" >>= \case
+      ("conductor" :: Text) -> pure ByConductor
+      "outputs" -> pure ByOutputs
+      other -> fail ("mpd.routing is conductor or outputs, not " <> Text.unpack other)
+    MpdConfig <$> o .: "host" <*> o .: "port" <*> o .: "alsaOutput" <*> o .: "fifoOutput" <*> pure how
 
 instance FromJSON Secrets where
   parseJSON = withObject "secrets" $ \o -> do
@@ -158,9 +171,13 @@ instance FromJSON Secrets where
 
 instance FromJSON SendspinConfig where
   parseJSON = withObject "sendspin" $ \o -> do
-    strict ["playerPort", "playerPath", "fifo", "format"] o
+    strict ["playerPort", "playerPath", "fifo", "format", "container"] o
     fmt <- either fail pure . parseStreamFormat =<< o .: "format"
-    SendspinConfig <$> o .: "playerPort" <*> o .: "playerPath" <*> o .: "fifo" <*> pure fmt
+    box <- o .: "container" >>= \case
+      ("s32" :: Text) -> pure FullScale32
+      "s24in32" -> pure Low24In32
+      other -> fail ("sendspin.container is s32 or s24in32, not " <> Text.unpack other)
+    SendspinConfig <$> o .: "playerPort" <*> o .: "playerPath" <*> o .: "fifo" <*> pure fmt <*> pure box
 
 instance FromJSON RoomConfig where
   parseJSON = withObject "room.json" $ \o -> do
@@ -192,6 +209,8 @@ coordinatorConfig c =
     , orphanTimeout = milliseconds (orphanTimeoutMs t)
     , playerReadyTimeout = milliseconds (playerReadyTimeoutMs t)
     , maxSuspension = milliseconds (maxSuspensionMs t)
+    , routing = mpdRouting (mpd c)
+    , calibrationPatience = seconds 20
     }
   where
     t = timing c

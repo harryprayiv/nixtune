@@ -34,8 +34,10 @@ statusOf st =
         Off -> "off"
         Interrupted _ -> "interrupted"
     , wsInterruptedBy = interruptedBy <$> interruption st
-    , wsFocus =
-        if streaming st then chooseFocus (self st) (pin st) (focusMembers st) else Nothing
+    , wsFocus = case calibration st of
+        Just c -> Just (calFocus c)
+        Nothing -> if streaming st then chooseFocus (self st) (pin st) (focusMembers st) else Nothing
+    , wsCalibrating = (\c -> (calFocus c, calRoom c, calTravel c)) <$> calibration st
     }
   where
     isSuspended (Suspended _) = True

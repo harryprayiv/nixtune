@@ -9,6 +9,14 @@
 -- could hear. The sum is written to the card as 32-bit integers, or for
 -- a 16-bit output as 16-bit integers with triangular dither.
 --
+-- The room's multiroom stream takes the same mix. A group's stream is at
+-- 44.1 or 48 kHz, which is what every Sendspin player takes, and a deck
+-- on a DAC runs at twice or four times that (services.nixtune.seamless),
+-- so the mix is brought down on its way to the stream ('Down'): low-pass
+-- filtered at the stream's half rate and every second or fourth frame
+-- kept. The filter carries its history from one block to the next, so
+-- the stream is one unbroken signal.
+--
 -- The card is written through aplay, one process for as long as there
 -- is sound, reading raw samples on its standard input. aplay owns the
 -- card's buffer, recovers from an underrun by itself, and lets go of the
@@ -25,6 +33,11 @@ module Nixtune.Deck.Mixer
   , splitSource
   , takeFrames
   , mixFrames
+  , Down
+  , newDown
+  , downFactor
+  , downTaps
+  , mixFramesDown
   , Card (..)
   , CardOut
   , newCardOut
@@ -49,7 +62,8 @@ import Data.Map.Strict qualified as M
 import Data.Sequence (Seq, ViewL (..), viewl, (|>))
 import Data.Sequence qualified as Seq
 import Data.Word (Word32)
-import Foreign.Marshal.Array (allocaArray)
+import Foreign.ForeignPtr (ForeignPtr, mallocForeignPtrArray, withForeignPtr)
+import Foreign.Marshal.Array (advancePtr, allocaArray, copyArray, moveArray)
 import Foreign.Marshal.Utils (fillBytes)
 import Foreign.Ptr (Ptr, castPtr)
 import Foreign.Storable (peekElemOff, pokeByteOff, pokeElemOff)
@@ -139,6 +153,13 @@ cutAt n0 q0 = go n0 q0 Seq.empty
 mixFrames :: Sample -> IORef Word32 -> Int -> Int -> [([BS.ByteString], Double, Double)] -> IO BS.ByteString
 mixFrames fmt seed ch n parts =
   allocaArray (n * ch) $ \(acc :: Ptr Double) -> do
+    sumParts acc ch n parts
+    quantize fmt seed acc (n * ch)
+
+-- | The parts of a block summed into n frames of ch channels, in double
+-- precision.
+sumParts :: Ptr Double -> Int -> Int -> [([BS.ByteString], Double, Double)] -> IO ()
+sumParts acc ch n parts = do
     fillBytes acc 0 (n * ch * 8)
     forM_ parts $ \(slices, a0, a1) -> do
       let slope = (a1 - a0) / fromIntegral n
@@ -161,9 +182,12 @@ mixFrames fmt seed ch n parts =
                     if c + 1 == ch then loop (k + 1) 0 (g + slope) else loop (k + 1) (c + 1) g
           loop 0 0 (a0 + slope * fromIntegral base)
         writeIORef frameRef (base + frames)
-    BI.create (n * ch * sampleBytes fmt) $ \out -> do
-      let total = n * ch
-          loop k = when (k < total) $ do
+
+-- | So many samples in double precision, as the format's integers.
+quantize :: Sample -> IORef Word32 -> Ptr Double -> Int -> IO BS.ByteString
+quantize fmt seed acc total =
+    BI.create (total * sampleBytes fmt) $ \out -> do
+      let loop k = when (k < total) $ do
             v <- peekElemOff acc k
             case fmt of
               S32 -> pokeByteOff out (k * 4) (toS32 v)
@@ -193,6 +217,96 @@ dither seed = do
           x3 = x2 `xor` (x2 `shiftL` 5)
       writeIORef seed x3
       pure (fromIntegral x3 / 4294967296)
+
+-- ---------------------------------------------------------------------
+-- Down to the stream's rate
+-- ---------------------------------------------------------------------
+
+-- | A mix brought down to a whole fraction of its rate: the factor, the
+-- low-pass filter's taps, and the frames of the mix before this block
+-- that the filter still reaches back into.
+data Down = Down
+  { dnFactor :: !Int
+  , dnChannels :: !Int
+  , dnTaps :: !Int
+  , dnCoeffs :: !(ForeignPtr Double)
+  , dnHistory :: !(ForeignPtr Double)
+  }
+
+-- | The factor a mix is brought down by.
+downFactor :: Down -> Int
+downFactor = dnFactor
+
+-- | The filter for bringing a mix down by a factor: a sinc cut at the
+-- new half rate under a Kaiser window, 48 taps for each unit of the
+-- factor and one more. For a 96 kHz mix brought to 48 kHz that is level
+-- to within a twentieth of a decibel at 20 kHz and 90 dB down from
+-- 28 kHz up; what lies between 24 and 28 kHz folds back between 20 and
+-- 24 kHz, above what is heard. The taps add up to one.
+downTaps :: Int -> [Double]
+downTaps factor = map (/ total) raw
+  where
+    n = 48 * factor + 1
+    mid = fromIntegral (n - 1) / 2 :: Double
+    cut = 0.5 / fromIntegral factor :: Double
+    beta = 9.0 :: Double
+    raw = [sinc (2 * cut * (fromIntegral k - mid)) * kaiser k | k <- [0 .. n - 1]]
+    total = sum raw
+    sinc x = if abs x < 1.0e-12 then 1 else sin (pi * x) / (pi * x)
+    kaiser k =
+      let r = (fromIntegral k - mid) / mid
+       in bessel0 (beta * sqrt (max 0 (1 - r * r))) / bessel0 beta
+    -- The modified Bessel function of order zero, by its series.
+    bessel0 x = sum (takeWhile (> 1.0e-16) (scanl (\t m -> t * (x / (2 * m)) ^ (2 :: Int)) 1 [1 ..]))
+
+-- | A mix of ch channels brought down by a factor, starting from silence.
+newDown :: Int -> Int -> IO Down
+newDown factor ch = do
+  let taps = downTaps factor
+      n = length taps
+  coeffs <- mallocForeignPtrArray n
+  withForeignPtr coeffs $ \p -> forM_ (zip [0 ..] taps) (uncurry (pokeElemOff p))
+  history <- mallocForeignPtrArray ((n - 1) * ch)
+  withForeignPtr history $ \p -> fillBytes p 0 ((n - 1) * ch * 8)
+  pure (Down factor ch n coeffs history)
+
+-- | 'mixFrames' for the room's stream: n frames mixed at the deck's
+-- rate, n divided by the factor frames returned, in the stream's sample
+-- format. n is a whole multiple of the factor.
+mixFramesDown :: Down -> Sample -> IORef Word32 -> Int -> [([BS.ByteString], Double, Double)] -> IO BS.ByteString
+mixFramesDown Down {..} fmt seed n parts =
+  let ch = dnChannels
+      back = dnTaps - 1
+      outFrames = n `div` dnFactor
+   in allocaArray ((back + n) * ch) $ \(work :: Ptr Double) ->
+        allocaArray (outFrames * ch) $ \(out :: Ptr Double) ->
+          withForeignPtr dnCoeffs $ \h ->
+            withForeignPtr dnHistory $ \hist -> do
+              -- The frames before this block, then this block.
+              copyArray work hist (back * ch)
+              sumParts (work `advancePtr` (back * ch)) ch n parts
+              let frame !j
+                    | j >= outFrames = pure ()
+                    | otherwise = do
+                        let base = j * dnFactor * ch
+                            chan !c
+                              | c >= ch = pure ()
+                              | otherwise = do
+                                  let tap !k !acc
+                                        | k >= dnTaps = pure acc
+                                        | otherwise = do
+                                            x <- peekElemOff work (base + k * ch + c)
+                                            w <- peekElemOff h k
+                                            tap (k + 1) (acc + x * w)
+                                  y <- tap 0 0
+                                  pokeElemOff out (j * ch + c) y
+                                  chan (c + 1)
+                        chan 0
+                        frame (j + 1)
+              frame 0
+              -- What the next block's filter reaches back into.
+              moveArray hist (work `advancePtr` (n * ch)) (back * ch)
+              quantize fmt seed out (outFrames * ch)
 
 -- ---------------------------------------------------------------------
 -- The card

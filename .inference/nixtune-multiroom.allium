@@ -19,20 +19,36 @@
 -- the database, decision 3, how the module gets its packages), it names
 -- the rule.
 --
--- OUT OF STEP WITH THE DECK, 2026-11-30. This file was written when MPD
--- wrote the DAC. Since nixtune.allium decision 46 nixtune-deck carries
--- the sound of a room alone, and three things here no longer hold as
--- written: the "ALSA output" the coordinator turns off and on is the
--- deck's pipe; M6's volume helper is the deck, whose level is in the
--- samples it carries and so is not applied in a group, where the stream
--- goes past it; and a group has none of the deck's fades or crossfades.
--- nixtune.allium decision 48 b is the design that puts the two
--- together (the deck's mix feeds the stream; the coordinator asks the
--- Conductor for the card and the stream and leaves MPD's outputs
--- alone); nixtune-deck.allium KnownIssue group_bypasses_the_deck lists
--- what is wrong until then. Built so far from 48: an interruption of a
--- room alone takes the card with the Conductor's yield, a cut with no
--- fade (rule InterruptionStarts).
+-- IN STEP WITH THE DECK, 2026-12-14 (nixtune.allium decision 48 b,
+-- built). This file was written when MPD wrote the DAC. From decision
+-- 46 nixtune-deck carried the sound of a room alone, and until today a
+-- group went past it: the coordinator turned MPD's deck output off and a
+-- fifo output on, the room's Sendspin player wrote the card at full
+-- level with nothing setting one, a group had none of the deck's fades,
+-- and the coordinator's switch ran into the deck's fade out, during
+-- which the card was still the deck's. Two rooms were first tried
+-- together on 2026-12-09 and never grouped.
+-- What holds now, where it differs from the text below:
+--   * On a room whose deck carries the sound, MPD has one output, the
+--     deck, in every mode. The coordinator asks the deck's Conductor for
+--     the card and the stream (rule DeckRoutes) and never switches MPD's
+--     outputs. Where this file says "the ALSA output" read "the card is
+--     the deck's", and for "the fifo output" read "the deck's mix goes
+--     to the room's stream".
+--   * M6: the level is each room's own and is the deck's in every mode.
+--     In a group the deck moves it on a control of the card (rule
+--     LevelAtTheCard).
+--   * A group hears the deck's fades and crossfades: they are in the mix
+--     before it is timestamped, so every room hears the same one at the
+--     same moment.
+--   * M14's arithmetic was the wrong way round and is corrected (rule
+--     ApplyFocus). No acoustics had been declared, so nothing was ever
+--     played that way.
+--   * Calibration is built (rule CalibrationAdjusts), and a hold that
+--     comes to nothing says why (rule HoldSaysWhy).
+-- A room where MPD writes the card itself (seamless off) is switched as
+-- this file first described, by MPD's two outputs, and has no level in a
+-- group unless its card has a control.
 --
 -- STATUS, 2026-11-01: DRAFT, nothing built. The basis for a new branch
 -- of ~/git/nixtune. Decided in two rounds of questions today:
@@ -353,12 +369,19 @@
 --       other line up at the listener only if each speaker leads by the
 --       extra distance its sound travels to reach them. The focus is the
 --       room the listener is in; for focus f, each member r of the group
---       gets output_delay = outputDelay[r] + (A - acoustics[f][r]), where
+--       gets output_delay = outputDelay[r] + (acoustics[f][r] - B), where
 --       acoustics[f][r] is the travel time from r's speakers to f's
---       listening spot and A is the largest acoustics[f][x] over the
---       group's members. The focus room itself, nearest to the
---       listener, therefore gets the most added delay, and the farthest
---       audible room gets none. That delay is a few tens of
+--       listening spot and B is the smallest acoustics[f][x] over the
+--       group's members, the focus room's own. CORRECTED 2026-12-14: a
+--       Sendspin player's output_delay_ms is the time between its
+--       samples leaving the card and the sound being heard, and the
+--       player makes up for it by playing that much EARLIER. So the
+--       room whose sound takes longest to arrive gets the largest
+--       number, and the focus room, nearest the listener, the smallest:
+--       it waits longest, which is what was meant. The first form of
+--       this decision gave the focus room the largest number, which
+--       played it earliest and doubled the error it was meant to
+--       remove. The difference is a few tens of
 --       milliseconds on top of a send-ahead the whole group already
 --       runs on; what the listener hears is one sound with no echo from
 --       the rooms next door. Sendspin forbids negative output delays,
@@ -540,7 +563,12 @@
 --   interrupters    stage 5: attrset by name of { serverKey; } for
 --                   foreign Sendspin servers allowed to interrupt this
 --                   room's player, with their PSKs beside the peers'.
---   streamFormat    "44100:24:2". MPD resamples to it in group mode only.
+--   streamFormat    The same on every room. On a room whose deck carries
+--                   the sound: the deck's rate, or the half or quarter of
+--                   it that is 44.1 or 48 kHz, at 24 bits ("48000:24:2"
+--                   for a DAC at 96 kHz and for HDMI at 48 kHz); the deck
+--                   brings its mix down to it. Where MPD writes the card:
+--                   "44100:24:2", which MPD resamples to in group mode.
 --                   44.1 kHz because most of the library is 44.1 kHz and
 --                   is then not resampled; 24 bits so 16-bit files pass
 --                   through unchanged. Streamed as PCM (M19).
@@ -692,6 +720,9 @@ enum RefusalReason {
     source_unreachable
     source_is_following
     player_not_ready
+    player_unreachable
+    player_unpaired
+    not_in_group
     interrupted
 }
 
@@ -741,7 +772,9 @@ contract SendspinServer {
         -- in real time, so the stream is live in the spec's sense.
 
     @invariant OnlyDelayCommands
-        -- M6. server/command is only ever set_output_delay.
+        -- M6. server/command is only ever set_output_delay. A room's
+        -- level never goes through its source: its own deck sets it at
+        -- its own card (rule LevelAtTheCard).
 
     @invariant OwnPlayerIsNoMember
         -- The room's own player, held for own_server, is never reported
@@ -802,7 +835,11 @@ contract SendspinPlayer {
 
 
     @invariant NoVolumeOfItsOwn
-        -- Software volume fixed at 100; hardware volume off.
+        -- Software volume fixed at 100; hardware volume off. The room's
+        -- level is applied behind the player, on a control of the card
+        -- that the room's deck writes: the card's own, or on a card with
+        -- none the softvol control the player's ALSA device carries
+        -- (rule LevelAtTheCard).
 
     @guidance
         -- To start with: sendspin-cli's `sendspin daemon` at the release
@@ -834,6 +871,8 @@ contract Coordinator {
     interruption_ends: (by: Interrupter) -> Outcome
     player_output: (opening: Boolean) -> Outcome
     calibrate: (focus: String, room: String, travel: Duration) -> Outcome
+    calibrate_off: () -> Outcome
+    clock: () -> Timestamp
 
     @invariant SingleWriter
         -- Only room r's coordinator writes r.intent, r.source,
@@ -996,6 +1035,30 @@ config {
     move_gap_budget: Duration = 2.seconds
     database_poll: Duration = 5.minutes
     max_output_delay: Duration = 5.seconds
+    calibration_patience: Duration = 20.seconds
+    click_period: Duration = 750.milliseconds
+    handover_ramp: Duration = 40.milliseconds
+}
+
+default KnownIssue level_control_unheard = {
+    name: "the level of a room in a group has not been heard on a card",
+    status: open,
+    effect: "rule LevelAtTheCard is tested against a stand-in for amixer: the level is written before the answer, moves in half decibels and is written again at every repeat. It has not run on a card. On the DAC2 HD it writes the card's own control, which the deck already writes when it levels. On a card with no control (HDMI, labtunes) it writes the softvol control the player's ALSA device adds, and that device (plug, softvol, plug, the card) has not been opened on any hardware: if ALSA refuses it the room's player does not start and the room cannot join a group, and if the control is missing when a group starts the room plays at full level until the coordinator's next repeat, two seconds",
+    closes_when: "on labtunes, `amixer -D hw:CARD=<card> sget nixtune` shows the control after boot, the room joins a group at its own level, and its fader moves the level while it follows"
+}
+
+default KnownIssue click_sender_not_run_against_a_player = {
+    name: "the click track has not been sent to a real player",
+    status: open,
+    effect: "the click itself, its placing to the sample, the coordinator's rules and the page are tested; the server's loop that sends it (a chunk every 20 ms to two players) has been compiled and read, and not run against sendspin-cli, which needs a sound card this was not built on",
+    closes_when: "a calibration is run between two rooms and the clicks are heard to move with the slider"
+}
+
+default KnownIssue conductor_route_not_rehearsed = {
+    name: "the rehearsal VMs switch MPD's outputs, not the deck",
+    status: open,
+    effect: "nix/tests/multiroom.nix runs rooms with no sound card, where no deck runs and the coordinator switches MPD's outputs. The route every real room takes (rule DeckRoutes) is covered by the deck's and the coordinator's own tests and by one run of the real deck between stand-ins, and by no VM",
+    closes_when: "the rehearsal's rooms run the deck on snd-aloop and group through the Conductor"
 }
 
 -- orphan_timeout is longer than a Pi 5 takes to reboot, so a source that
@@ -1405,11 +1468,15 @@ rule ApplyFocus {
     let members = DerivedGroup(source).members - source.suspended
     let f = if source.focus_pinned and source.focus in members then source.focus else SourceListeningRoom(source)
     let travel = (r) => if source.acoustics[f][r] != null then source.acoustics[f][r] else source.acoustics[f][f] ?? 0
-    let a = max(for r in members: travel(r))
+    let b = min(for r in members: travel(r))
     ensures:
         source.focus = f
         for r in members:
-            SendspinServerSetsDelay(source, r, r.output_delay + (a - travel(r)))
+            if source.calibration = null:
+                SendspinServerSetsDelay(source, r, r.output_delay + (travel(r) - b))
+            else:
+                -- The travel under test is in the click track itself.
+                SendspinServerSetsDelay(source, r, r.output_delay)
 
     @guidance
         -- SourceListeningRoom is the source room when its intent is own,
@@ -1429,29 +1496,163 @@ rule FocusRequested {
         RoomStatusChanged(room: source)
 }
 
--- Calibration, by ear first, in the spirit of AirPlay's sync test: the
--- listener stands in the focus room, the source plays a click track to
--- the focus room and ONE other room, and the listener moves a slider
--- until the two clicks merge into one. The slider changes that room's
--- travel time live. When it sounds right, the page shows the number to
--- declare as acoustics.<focus>.<room>. Nothing is saved on the Pi.
+-- Calibration, by ear, in the spirit of AirPlay's sync test. BUILT
+-- 2026-12-14. The listener stands in the focus room and picks one other
+-- room of the group; the group's source sends those two a click track
+-- in place of the music, and the listener moves a slider until the two
+-- clicks are heard as one. The slider is how long before the focus
+-- room's click the other room's leaves its speakers, which when the two
+-- coincide is the time the other room's sound takes to reach the
+-- listener: acoustics.<focus>.<room>. Nothing is saved on the Pi.
 rule CalibrationAdjusts {
     when: CoordinatorReceives(source, calibrate, focus, room, travel)
+    requires:
+        focus != room
+        focus in SoundingMembers(source) and room in SoundingMembers(source)
+        source.path != interrupted
     ensures:
-        CalibrationRun.created(focus: focus, room: room, travel: travel, started: now)
-        SourcePlaysClicks(source)
-        TemporaryAcoustics(source, focus, room) = travel
+        if source.calibration = null:
+            CalibrationRun.created(focus: focus, room: room, travel: travel, started: now)
+            source.calibration.resume = source.mpd_playing
+            MpdPaused(source)
+        source.calibration.travel = travel
+        source.calibration.until = now + config.calibration_patience
+        SourcePlaysClicks(source, leads: { focus: 0, room: travel })
         ApplyFocus(source)
         Reply(done)
 
     @guidance
-        -- The click track is a 1 kHz tone burst of 5 ms every 750 ms,
-        -- generated by the server in place of MPD's audio, with MPD
-        -- paused for the run. Rooms other than the two are held but
-        -- silent. Leaving calibration drops every temporary value and
-        -- reapplies the declared ones, so the declaration stays the only
-        -- source of these numbers. Wired rooms first: their buffers are
-        -- smallest and they settle fastest.
+        -- SoundingMembers: the held members, and the source itself when
+        -- its own server holds its own player. Refused not_in_group
+        -- otherwise.
+        -- The click is a 1 kHz tone that starts within a quarter of a
+        -- millisecond and dies away in a few, every 750 ms, at half of
+        -- full scale. The server generates it per room, in that room's
+        -- PCM format: the focus room's clicks play at the whole
+        -- multiples of 750 ms on the server's clock, and the other
+        -- room's `travel` before that. The travel is in the click track
+        -- and not in the players' output delays, which stay at each
+        -- room's declared outputDelay for the run (rule ApplyFocus), so
+        -- a move of the slider is heard at the very next click, exact
+        -- to the sample, instead of after a player has eased itself to
+        -- a new delay.
+        -- The travel may be under zero, down to -5000 ms: the focus
+        -- room's own chain is then the late one (a television or a
+        -- receiver on its output). Measured from both rooms, with x
+        -- heard in one and y in the other, the travel between them is
+        -- (x + y) / 2 and the difference of their chains' delays is
+        -- (x - y) / 2, which belongs in the late room's outputDelay.
+        -- Rooms of the group other than the two get nothing for the
+        -- run. The music is read and not sent meanwhile.
+        -- A page draws the clicks as two balls, each landing as its
+        -- room's click leaves its speakers. It asks the source for its
+        -- clock (clock), takes the exchange that took the least time,
+        -- and places the leader's reading half way through it.
+}
+
+rule CalibrationEnds {
+    when:
+        CoordinatorReceives(source, calibrate_off)
+        or source.calibration != null and now >= source.calibration.until
+        or source.calibration != null and not (source.calibration.focus in SoundingMembers(source) and source.calibration.room in SoundingMembers(source))
+        or source.calibration != null and source.path = interrupted
+    ensures:
+        SourceStopsClicks(source)
+        if source.calibration.resume:
+            MpdResumed(source)
+        source.calibration = null
+        ApplyFocus(source)
+
+    @guidance
+        -- config.calibration_patience is 20 seconds and the page asks
+        -- again every 4, so a page that goes away leaves no clicks
+        -- behind. Every temporary value is dropped and the declared
+        -- ones apply again, so the declaration stays the only source of
+        -- these numbers.
+}
+
+------------------------------------------------------------
+-- Rules: the deck in a group (nixtune.allium decision 48 b)
+------------------------------------------------------------
+
+-- On a room whose deck carries the sound. The coordinator derives, from
+-- the same facts as before, whose the card is and whether the room's
+-- deck feeds the room's stream, and asks the deck's Conductor for
+-- exactly that with nixtune_group <deck|player|away> <on|off>.
+rule DeckRoutes {
+    when: RoomOutputsChange(room)
+    let card = if room.path = direct then deck else if room.held_by != null then player else away
+    let stream = room.audience.count + room.suspended.count > 0 or room.audience_empty_since != null
+    ensures:
+        if card != deck:
+            ConductorAsked(room, card, stream)
+            PlayerReleasedOrHeld(room)
+        else:
+            PlayerReleasedOrHeld(room)
+            ConductorAsked(room, card, stream)
+
+    @guidance
+        -- The Conductor answers once it is so, which for a card that is
+        -- no longer the deck's is once the card is free: sound on it is
+        -- taken down over 40 ms and the card played out, about a quarter
+        -- of a second in all, and never dropped. A card that comes back
+        -- to the deck starts over the same ramp. So a player is held
+        -- only after the Conductor has answered, and the card goes back
+        -- to the deck only after the player has reported it closed
+        -- (invariant DacGivenBackOnlyWhenClosed).
+        -- A room asked to follow while its own MPD is playing asks for
+        -- the card first and pauses MPD behind it. Paused first, the
+        -- room sat through the listener's whole fade out, as long as
+        -- Kissaten mode's crossfade, before it joined.
+        -- The coordinator says what it wants again at every reconcile
+        -- interval. A deck already there answers at once; a deck that
+        -- restarted in the middle of a group is put back in step.
+        -- While the stream is on, the deck writes its mix to the room's
+        -- stream and not to the card: every fade and crossfade in it and
+        -- no level, at the stream's rate, which is the deck's own or a
+        -- half or a quarter of it (a DAC at 96 kHz gives a 48 kHz
+        -- stream). It paces itself on the monotonic clock, since a pipe
+        -- has none.
+}
+
+rule LevelAtTheCard {
+    when: DeckLevelMoves(room) and room.card = player
+    ensures: CardControlWritten(room, level)
+
+    @guidance
+        -- M6. The player's samples do not pass through the deck, so
+        -- while the card is the player's the deck writes the room's
+        -- level, in half decibels along the same motion as ever, to a
+        -- control of the card with amixer: the card's own
+        -- (services.nixtune.output.mixer) or, on a card with none, the
+        -- control named "nixtune" that the player's ALSA device adds
+        -- (softvol, half-decibel steps to -90 dB, silent at its lowest).
+        -- The level is written before the Conductor answers the
+        -- coordinator, so it is there before the player's first sound,
+        -- and again each time the coordinator repeats itself, so a
+        -- control that a restarted player made anew at full level is
+        -- put right within a reconcile interval. Back on the deck's own
+        -- card the level is in the samples and the card's control is
+        -- put to 0 dB as the card opens.
+}
+
+rule HoldSaysWhy {
+    when: HoldFails(source, room)
+    ensures:
+        if PlayerPortRefused(source, room): Reply(refused, player_unreachable)
+        else if HandshakeFailed(source, room): Reply(refused, player_unpaired)
+        else: Reply(refused, player_not_ready)
+
+    @guidance
+        -- "Did not come up in time" was the only thing a failed hold
+        -- said, whichever of three things was wrong, and the page showed
+        -- it on a room that was sitting idle. The server now tells the
+        -- coordinator what it found while trying: nothing accepting a
+        -- connection on the room's player port (its player is not
+        -- running, or still waiting for its sound card), or a handshake
+        -- the player turned away (the two rooms' keys or pairing
+        -- secrets differ). player_not_ready is left for a player that
+        -- was reached and never reported itself available.
 }
 
 ------------------------------------------------------------
@@ -1735,6 +1936,8 @@ rule PageControlsSource {
         -- M12) and adds go to the source by URI.
 }
 
+-- NOT BUILT. What is built is a fader for each room on the rooms panel, each to
+-- its own room's deck (surface RoomsPanel).
 rule PageSetsGroupVolume {
     when: GroupVolumeMoved(client, step)
     let g = DerivedGroup(client.served_by)
@@ -1781,11 +1984,12 @@ invariant InterruptionsAlwaysEnd {
 }
 
 invariant FocusRoomWaitsLongest {
-    -- M14: within a group, the focus room's added acoustic delay is the
-    -- largest, and every added delay is non-negative.
+    -- M14: within a group no room plays later than the focus room. A
+    -- player plays earlier by its output delay, so the focus room's
+    -- added output delay is the smallest, and every one is non-negative.
     for g in Groups:
         for m in g.members:
-            AddedDelay(g.focus) >= AddedDelay(m) and AddedDelay(m) >= 0
+            AddedDelay(g.focus) <= AddedDelay(m) and AddedDelay(g.focus) >= 0
 }
 
 invariant DeclaredOnly {
@@ -1842,9 +2046,20 @@ actor PeerRoom {
 -- this room is in the source's audience, abandoned after 20 s), Silence
 -- in two presses, PinFocus and UnpinFocus sent to the group's source, and
 -- "Send mine" and "Everywhere", which are Follow asked of other rooms.
--- NOT BUILT: Move, GroupVolume, Calibrate. The coordinator's wire
--- (Nixtune.Room.Wire) has no move_from, hand_over, calibrate or group
--- volume yet, so the page has nothing to send for them.
+-- REWORDED AND EXTENDED 2026-12-14. Every row now says what its room is
+-- before what it can be asked: Leader, Follower, Alone, Silent or Taken
+-- over. The buttons are the same requests under names that say which way
+-- the following goes: Follow (was Join), Lead (was Send mine), Leave
+-- (was On its own), Lead all (was Everywhere); Bring here, Release,
+-- Silence and the focus buttons are as they were. Every row has its
+-- room's own fader, on a socket to that room's deck at its /volume, so
+-- the rows are the house's mixer (M6: a level is a room's own). Under
+-- the rows, when this room is playing in a group: Calibrate (rule
+-- CalibrationAdjusts), with the slider, a nudge of a millisecond either
+-- way, the two bouncing balls and the line to declare.
+-- NOT BUILT: Move, and a group volume that moves every member at once.
+-- The coordinator's wire (Nixtune.Room.Wire) has no move_from or
+-- hand_over yet.
 surface RoomsPanel {
     facing host: Host
 
@@ -1895,6 +2110,8 @@ surface RoomProtocol {
         hand_over(to: String)
         focus(room: String, pinned: Boolean)
         calibrate(focus: String, room: String, travel: Duration)
+        calibrate_off()
+        clock()
 
     contracts:
         Coordinator

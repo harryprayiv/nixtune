@@ -19,7 +19,8 @@ import Fader as Fader
 import Browse (Axis(..), TagValue, columnOf)
 import Canon as Canon
 import Data.Tuple (Tuple(..))
-import Types (Divider(..), Link, BarTab(..), BrowseMode(..), Conn(..), Dest(..), QueuePane(..), Req(..), Role(..), State, View(..), VoiceState(..), initial)
+import Rooms (ballDelay, parseStatus)
+import Types (Divider(..), Link, BarTab(..), BrowseMode(..), Conn(..), Dest(..), QueuePane(..), Req(..), Role(..), State, View(..), VoiceState(..), initial, roomLink)
 
 -- | A case: its name, and whether it held.
 type Case = { name :: String, held :: Boolean }
@@ -54,8 +55,11 @@ handed r = catMaybes (map name r.commands)
     Connect Lib -> Just "connect lib"
     Connect Idle -> Just "connect idle"
     OpenRoom n -> Just ("open " <> n)
+    OpenRoomDeck n -> Just ("open deck " <> n)
     CloseRooms -> Just "close rooms"
     ToRoom n l -> Just (n <> ": " <> l)
+    ToRoomDeck n l -> Just (n <> " deck: " <> l)
+    AskClock n -> Just (n <> ": clock?")
     ToHelper l -> Just ("helper: " <> l)
     MeasureLists -> Just "lists"
     SaveLayout -> Just "save layout"
@@ -282,9 +286,26 @@ housed = (withCatalog host) { caps = map (_ { multiroom = Just { room: "kitchen"
 
 -- | The same with a socket open to each room, both ready.
 inRooms :: State
-inRooms = housed { rooms = [ room "kitchen" 1, room "lab" 2 ] }
+inRooms = housed { rooms = [ room "kitchen" 1 11, room "lab" 2 12 ] }
   where
-  room name serial = { name, serial, ready: true, status: Nothing, note: Nothing }
+  room name serial deckSerial = (roomLink name serial) { ready = true, deckSerial = deckSerial, deckReady = true }
+
+-- | The same with the kitchen leading the lab: the kitchen's own speaker
+-- | on its own stream, and the lab in its audience.
+grouped :: State
+grouped =
+  ( did
+      [ RoomSaid "kitchen" 1 "status room=kitchen intent=own source=- audience=lab suspended=- moved-to=- path=own-server interrupted-by=- focus=kitchen calibrating=-"
+      , RoomSaid "lab" 2 "status room=lab intent=following source=kitchen audience=- suspended=- moved-to=- path=peer-server interrupted-by=- focus=- calibrating=-"
+      ]
+      inRooms
+  ).state
+
+levelOf :: String -> State -> Maybe Int
+levelOf name st = join (map _.level (head (filter (\k -> k.name == name) st.rooms)))
+
+wantedOf :: String -> State -> Maybe Int
+wantedOf name st = join (map _.wanted (head (filter (\k -> k.name == name) st.rooms)))
 
 noteOf :: String -> State -> Maybe String
 noteOf name st = join (map _.note (head (filter (\k -> k.name == name) st.rooms)))
@@ -1075,9 +1096,9 @@ cases =
       r = step (ViewOpened Rooms) (housed { view = Queue })
       away = did [ ViewOpened Queue ] inRooms
     in
-      check "the Rooms view opens a socket to every declared room and closes them, and forgets what they said, when it is left" (handed r == [ "open kitchen", "open lab" ] && null away.state.rooms && away.state.view == Queue)
+      check "the Rooms view opens a socket to every declared room and to its deck, and closes them, and forgets what they said, when it is left" (handed r == [ "open kitchen", "open deck kitchen", "open lab", "open deck lab" ] && null away.state.rooms && away.state.view == Queue)
   , let
-      fresh = housed { rooms = [ { name: "lab", serial: 2, ready: false, status: Nothing, note: Nothing } ] }
+      fresh = housed { rooms = [ roomLink "lab" 2 ] }
       r = step (RoomUp "lab" 2) fresh
       stale = step (RoomUp "lab" 1) fresh
     in
@@ -1112,6 +1133,90 @@ cases =
       r = step RoomsEverywhere inRooms
     in
       check "everywhere asks every other room to follow this one" (handed r == [ "lab: follow kitchen" ])
+  , let
+      unreachable = step (RoomSaid "lab" 2 "refused player-unreachable") inRooms
+      unpaired = step (RoomSaid "lab" 2 "refused player-unpaired") inRooms
+      notReady = step (RoomSaid "lab" 2 "refused player-not-ready") inRooms
+      says r = fromMaybe "" (noteOf "lab" r.state)
+    in
+      check "a hold that came to nothing says which of three things was wrong, each in its own words" (contains (Pattern "player port") (says unreachable) && contains (Pattern "secrets do not match") (says unpaired) && contains (Pattern "never said it was ready") (says notReady))
+  -- ---- a room's own level (Rooms) ----
+  , let
+      heard = step (RoomDeckSaid "lab" 12 "settings 1 2500 ease\nlevel 35 31 0\nvoices") inRooms
+      stale = step (RoomDeckSaid "lab" 99 "level 80 80 0") inRooms
+      moved = step (RoomLevelMoved "lab" "52") heard.state
+      echoed = step (RoomDeckSaid "lab" 12 "level 52 40 0") moved.state
+      settled = step (RoomLevelSettled "lab") echoed.state
+      wild = step (RoomLevelMoved "lab" "140") heard.state
+    in
+      check "a room's fader shows the level its own deck last said, asks that deck for a level when moved, and shows what the hand asks for until it lets go" (levelOf "lab" heard.state == Just 35 && not stale.changed && handed moved == [ "lab deck: level 52" ] && wantedOf "lab" moved.state == Just 52 && levelOf "lab" echoed.state == Just 52 && wantedOf "lab" echoed.state == Just 52 && isNothing (wantedOf "lab" settled.state) && handed wild == [ "lab deck: level 100" ])
+  , let
+      heard = step (RoomDeckSaid "lab" 12 "level 35 31 0") inRooms
+      gone = step (RoomDeckDown "lab" 12) heard.state
+      mute = step (RoomLevelMoved "lab" "20") gone.state
+      again = step (RoomDeckRetry "lab" 12) gone.state
+      left = step (RoomDeckRetry "lab" 12) (gone.state { view = Queue })
+      back = step (RoomDeckUp "lab" 12) gone.state
+    in
+      check "a room whose deck goes loses its fader, sends that deck nothing, and is tried again after five seconds while the view is open" (isNothing (levelOf "lab" gone.state) && waits gone == [ 5000 ] && null (handed mute) && handed again == [ "open deck lab" ] && null (handed left) && map _.deckReady (head (filter (\k -> k.name == "lab") back.state.rooms)) == Just true)
+  -- ---- calibration (Rooms) ----
+  , let
+      started = step (RoomCalBegan "lab" 1000.0) grouped
+      alone = step (RoomCalBegan "lab" 1000.0) inRooms
+    in
+      check "a calibration is asked of the group's leader, with this room as the room the listener stands in, and the leader's clock is asked for; alone there is no leader to ask" (handed started == [ "kitchen: calibrate kitchen lab 0", "kitchen: clock?" ] && waits started == [ 4000 ] && map _.other started.state.roomCal == Just "lab" && null (handed alone) && isNothing alone.state.roomCal)
+  , let
+      started = step (RoomCalBegan "lab" 1000.0) grouped
+      moved = step (RoomCalMoved "12" 1500.0) started.state
+      nudged = step (RoomCalNudged (-1) 1600.0) moved.state
+      far = step (RoomCalMoved "9000" 1700.0) nudged.state
+      same = step (RoomCalMoved "11" 1800.0) nudged.state
+    in
+      check "the slider and the nudges move the other room's clicks at once, within the slider's range, and set the balls going afresh" (handed moved == [ "kitchen: calibrate kitchen lab 12" ] && handed nudged == [ "kitchen: calibrate kitchen lab 11" ] && map _.stamp nudged.state.roomCal == Just 1600.0 && handed far == [ "kitchen: calibrate kitchen lab 300" ] && null (handed same))
+  , let
+      started = step (RoomCalBegan "lab" 1000.0) grouped
+      beat = fromMaybe 0 (map _.beat started.state.roomCal)
+      kept = step (RoomCalBeat beat) started.state
+      old = step (RoomCalBeat (beat - 1)) started.state
+      ended = step RoomCalEnded started.state
+      late = step (RoomCalBeat beat) ended.state
+      left = did [ ViewOpened Queue ] started.state
+    in
+      check "a calibration is asked for again every four seconds while it runs, and ended by Done or by leaving the view" (handed kept == [ "kitchen: calibrate kitchen lab 0", "kitchen: clock?" ] && waits kept == [ 4000 ] && null (handed old) && handed ended == [ "kitchen: calibrate off" ] && isNothing ended.state.roomCal && null (handed late) && isNothing left.state.roomCal)
+  , let
+      started = step (RoomCalBegan "lab" 1000.0) grouped
+      -- Asked at 1000, answered at 1010 with 5 000 000 us: the leader's
+      -- 5000 ms was this page's 1005, so this page is 3995 ms behind.
+      first = step (RoomClock "kitchen" 1 1000.0 1010.0 "clock 5000000") started.state
+      slower = step (RoomClock "kitchen" 1 2000.0 2060.0 "clock 6020000") first.state
+      quicker = step (RoomClock "kitchen" 1 3000.0 3004.0 "clock 7015000") first.state
+      other = step (RoomClock "lab" 2 1000.0 1010.0 "clock 1") started.state
+    in
+      check "the leader's clock is placed half way through the quickest exchange, and a slower one does not move it" (map _.offset first.state.roomCal == Just (Just (-3995.0)) && map _.offset slower.state.roomCal == Just (Just (-3995.0)) && map _.offset quicker.state.roomCal == Just (Just (-4013.0)) && map _.stamp quicker.state.roomCal == Just 3004.0 && not other.changed)
+  , let
+      started = (step (RoomCalBegan "lab" 1000.0) grouped).state
+      on = "status room=kitchen intent=own source=- audience=lab suspended=- moved-to=- path=own-server interrupted-by=- focus=kitchen calibrating=kitchen:lab:0"
+      off = "status room=kitchen intent=own source=- audience=lab suspended=- moved-to=- path=own-server interrupted-by=- focus=kitchen calibrating=-"
+      early = step (RoomSaid "kitchen" 1 off) started
+      running = step (RoomSaid "kitchen" 1 on) started
+      over = step (RoomSaid "kitchen" 1 off) running.state
+      refused = step (RoomSaid "kitchen" 1 "refused not-in-group") started
+    in
+      check "a calibration ends here when the leader, having said it is calibrating, says it no longer is, or refuses to begin; a status from before it began does not end it" (isJust early.state.roomCal && map _.seen running.state.roomCal == Just true && isNothing over.state.roomCal && isNothing refused.state.roomCal && isJust (noteOf "kitchen" refused.state))
+  , let
+      -- This page's clock is 3995 ms behind the leader's. A ball set
+      -- going at 1010 here is at 5005 there: 505 ms into a period of 750
+      -- that began at 4500, so it starts 505 ms into its bounce. A room
+      -- 12 ms ahead is 517 ms in.
+      near = ballDelay 1010.0 (-3995.0) 0.0
+      ahead = ballDelay 1010.0 (-3995.0) 12.0
+      behind = ballDelay 1010.0 (-3995.0) (-10.0)
+      exact = ballDelay 500.0 (-4000.0) 0.0
+    in
+      check "a ball starts as far into its bounce as its room's last click is behind it, so it lands with the next" (near == -505.0 && ahead == -517.0 && behind == -495.0 && exact == 0.0)
+  , case parseStatus "status room=lab intent=own source=- audience=kitchen suspended=- moved-to=- path=own-server interrupted-by=- focus=lab calibrating=lab:kitchen:-7", parseStatus "status room=lab intent=own source=- audience=- suspended=- path=direct" of
+      Just s, Just old -> check "a status says what is being calibrated, under zero too, and one from a room built before calibration reads as none" (map _.travel s.calibrating == Just (-7) && map _.room s.calibrating == Just "kitchen" && isNothing old.calibrating)
+      _, _ -> check "a status with a calibration reads" false
   -- ---- how the page is arranged, and the drags (Arranging) ----
   , case (withCatalog host).caps of
       Nothing -> check "the fixture has capabilities" false

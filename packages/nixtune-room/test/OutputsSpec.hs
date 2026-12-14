@@ -5,7 +5,7 @@ module OutputsSpec (spec) where
 import Generators
 import Nixtune.Room.Coordinator (Effect (..))
 import Nixtune.Room.Outputs (Action (..))
-import Nixtune.Room.State (Holder (..), Outputs (..), outputs)
+import Nixtune.Room.State (CardOwner (..), Holder (..), Outputs (..), outputs)
 import Test.Hspec
 import Test.QuickCheck
 
@@ -46,6 +46,29 @@ apply s a = case a of
     | otherwise -> Right s {simHolder = Just (ByPeer r)}
   AskRelease _ -> Right s {simHolder = Nothing}
   AskSuspend _ -> Right s {simHolder = Nothing}
+  Route _ _ -> Left "the Conductor asked on a room that switches MPD's outputs"
+
+-- | The same for a room whose deck carries the sound. What the deck was
+-- last asked for stands for MPD's two outputs: the card is the deck's
+-- where the ALSA output would be on, and the stream is on where the fifo
+-- output would be.
+applyRoute :: Sim -> Action -> Either String Sim
+applyRoute s a = case a of
+  Route card stream
+    | card == CardDeck && simHolder s /= Nothing -> Left "the card given to the deck while a player is held"
+    | not stream && simHolder s == Just BySelf -> Left "the stream turned off while own server holds own player"
+    | otherwise -> Right s {simAlsa = card == CardDeck, simFifo = stream}
+  HoldOwnPlayer
+    | simAlsa s -> Left "own player held while the card is the deck's"
+    | not (simFifo s) -> Left "own player held with the stream off"
+    | otherwise -> Right s {simHolder = Just BySelf}
+  ReleaseOwnPlayer -> Right s {simHolder = Nothing}
+  AskHold r
+    | simAlsa s -> Left "peer asked to hold while the card is the deck's"
+    | otherwise -> Right s {simHolder = Just (ByPeer r)}
+  AskRelease _ -> Right s {simHolder = Nothing}
+  AskSuspend _ -> Right s {simHolder = Nothing}
+  _ -> Left ("MPD's outputs switched on a room whose deck carries the sound: " <> show a)
 
 actionsOf :: [Effect] -> [Action]
 actionsOf es = [a | Act a <- es]
@@ -55,7 +78,10 @@ actionsOf es = [a | Act a <- es]
 -- the player opens the DAC only after the start hook (which is this plan)
 -- has returned; so that takeover is applied after the actions.
 replayStep :: Stepped -> Either String Sim
-replayStep s = takeover <$> foldl (\acc a -> acc >>= (`apply` a)) (Right (fromOutputs (outputs (before' s)))) (actionsOf (effects s))
+replayStep = replayWith apply
+
+replayWith :: (Sim -> Action -> Either String Sim) -> Stepped -> Either String Sim
+replayWith how s = takeover <$> foldl (\acc a -> acc >>= (`how` a)) (Right (fromOutputs (outputs (before' s)))) (actionsOf (effects s))
   where
     takeover sim
       | player (outputs (after' s)) == Just ByInterrupter = sim {simHolder = Nothing}
@@ -78,4 +104,20 @@ spec = describe "output switching" $ do
         conjoin
           [ counterexample (show s) (replayStep s === Right (fromOutputs (outputs (after' s))))
           | s <- runEvents r
+          ]
+  it "by the Conductor: never has the card the deck's and a held player at once" $
+    property $
+      forAll genRun $ \r ->
+        conjoin
+          [ counterexample (show s) $ case replayWith applyRoute s of
+              Left why -> counterexample why False
+              Right _ -> property True
+          | s <- runEventsWith conductorConfig r
+          ]
+  it "by the Conductor: ends every step with the card and the stream the new state asks for" $
+    property $
+      forAll genRun $ \r ->
+        conjoin
+          [ counterexample (show s) (replayWith applyRoute s === Right (fromOutputs (outputs (after' s))))
+          | s <- runEventsWith conductorConfig r
           ]

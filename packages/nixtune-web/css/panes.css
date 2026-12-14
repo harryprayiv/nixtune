@@ -44,6 +44,51 @@
 .tag { font: .68rem var(--mono); color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 0 .45rem; margin-left: .5rem; vertical-align: .1rem; }
 .tag.focus { color: var(--room); border-color: var(--room); }
 .line.warn { color: var(--error); }
+/* What a room is: leader, follower, alone, or off (silent, taken over). */
+.tag.role { color: var(--fg); letter-spacing: .06em; text-transform: uppercase; }
+.tag.role.leader { color: var(--room); }
+.tag.role.follower { color: var(--accent); }
+.tag.role.off { color: var(--muted); }
+/* A room's own level, on its own deck: a fader a thumb can hold, the
+   full width of the row on a phone. */
+.roomlevel { display: flex; align-items: center; gap: .6rem; flex: 1 1 14rem; min-width: 12rem; padding: .25rem 0; }
+.roomlevel input[type=range] { flex: 1; min-width: 0; height: 2.25rem; margin: 0; accent-color: var(--room); touch-action: pan-y; }
+.roomlevelnum { font: .85rem var(--mono); color: var(--muted); min-width: 2.2em; text-align: right; }
+
+/* Calibration: the court the two balls bounce in, the slider, and the
+   line to declare. */
+.roomcal { border-top: 1px solid var(--line); margin-top: .5rem; padding: .75rem; display: flex; flex-direction: column; gap: .6rem; }
+.roomcal .calpick { justify-content: flex-start; flex: none; }
+.court { display: flex; gap: 1.5rem; justify-content: center; align-items: flex-end; height: 9.5rem; padding: .5rem 1rem 0; border: 1px solid var(--line); border-radius: 10px; background: var(--raised); }
+.court.waiting { align-items: center; color: var(--muted); font-size: .9rem; }
+.lane { position: relative; width: 6rem; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; }
+.lane .ball { width: 1.5rem; height: 1.5rem; border-radius: 50%; background: var(--room); margin-bottom: .1rem; animation-name: roomball; animation-iteration-count: infinite; animation-timing-function: linear; will-change: transform; }
+.lane:last-child .ball { background: var(--accent); }
+.lane .floor { width: 100%; height: 3px; border-radius: 2px; background: var(--line); animation-name: roomfloor; animation-iteration-count: infinite; animation-timing-function: linear; }
+.lanename { font: .75rem var(--mono); color: var(--muted); padding: .3rem 0 .4rem; white-space: nowrap; }
+/* Up from the floor and back to it once a period, as a thrown ball
+   goes: each half is the curve of a constant pull, so the ball is on the
+   floor for an instant and that instant is the click. */
+@keyframes roomball {
+  0% { transform: translateY(0) scale(1.18, .82); animation-timing-function: cubic-bezier(.33, .67, .67, 1); }
+  4% { transform: translateY(-.9rem) scale(1, 1); animation-timing-function: cubic-bezier(.33, .67, .67, 1); }
+  50% { transform: translateY(-6.2rem) scale(1, 1); animation-timing-function: cubic-bezier(.33, 0, .67, .33); }
+  100% { transform: translateY(0) scale(1.18, .82); }
+}
+/* The floor lights as the ball lands. */
+@keyframes roomfloor {
+  0% { background: var(--fg); }
+  12% { background: var(--line); }
+  100% { background: var(--line); }
+}
+.calrow { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+.calrow input[type=range] { flex: 1 1 12rem; min-width: 0; height: 2.25rem; margin: 0; accent-color: var(--accent); touch-action: pan-y; }
+.calrow button { padding: .4rem .65rem; font-size: .9rem; }
+.calnum { font: .95rem var(--mono); min-width: 4.5em; text-align: right; }
+.calnix { margin: 0; padding: .5rem .65rem; font: .8rem var(--mono); background: var(--raised); border: 1px solid var(--line); border-radius: 8px; overflow-x: auto; user-select: all; }
+@media (prefers-reduced-motion: reduce) {
+  .lane .ball { animation-name: none; }
+}
 
 /* The veto button: the tally is the point, so it is on the button and
    not hidden behind it. A browser that has voted gets a filled, dead

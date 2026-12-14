@@ -16,6 +16,7 @@ package:
     - halogen
     - halogen-subscriptions
     - integers
+    - js-date
     - js-timers
     - maybe
     - numbers

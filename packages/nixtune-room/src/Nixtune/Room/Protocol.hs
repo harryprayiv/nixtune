@@ -6,9 +6,11 @@ module Nixtune.Room.Protocol
   , Request (..)
   , Refusal (..)
   , Interrupter (..)
+  , PlayerFault (..)
   )
 where
 
+import Nixtune.Room.Clock (Millis)
 import Nixtune.Room.Name (RoomName)
 
 -- | Identifies the connection and request a reply belongs to. The shell
@@ -42,7 +44,27 @@ data Request
   | ReqUnpin
   | ReqInterruptionStarts Interrupter
   | ReqInterruptionEnds Interrupter
+  | -- | Asked of a group's source: play the click track to the focus
+    -- room and one other room of the group, with the other room's
+    -- clicks leaving its speakers this many milliseconds before the
+    -- focus room's. Asked again with another number to move it, and at
+    -- least every 'calibrationPatience' to keep it going.
+    ReqCalibrate RoomName RoomName Millis
+  | -- | Calibration is over: back to the music and the declared numbers.
+    ReqCalibrateOff
   deriving stock (Eq, Show)
+
+-- | Why a room's player cannot be held, as far as the server that tried
+-- can tell. It decides what a refused hold says, so the page can name
+-- the cause and not only that time ran out.
+data PlayerFault
+  = -- | Nothing accepts a connection on the room's player port: its
+    -- player is not running, or is still waiting for its sound card.
+    FaultUnreachable
+  | -- | The player answered and the handshake failed: the two rooms'
+    -- keys or pairing secrets do not match.
+    FaultUnpaired
+  deriving stock (Eq, Ord, Show, Enum, Bounded)
 
 data Refusal
   = UnknownRoom
@@ -51,4 +73,10 @@ data Refusal
   | Busy
   | PlayerNotReady
   | SourceUnreachable
+  | -- | The source could not connect to the room's player at all.
+    PlayerUnreachable
+  | -- | The room's player refused the source's keys.
+    PlayerUnpaired
+  | -- | A calibration names a room that is not playing in this group.
+    NotInGroup
   deriving stock (Eq, Ord, Show, Enum, Bounded)

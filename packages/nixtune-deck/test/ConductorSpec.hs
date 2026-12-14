@@ -216,6 +216,35 @@ spec = do
     filter (B.isPrefixOf "nixtune_yield") seen `shouldBe` []
     filter (B.isPrefixOf "pause") seen `shouldBe` []
 
+  it "takes nixtune_group as its own: the deck is asked, MPD never sees it, and the answer is the deck's" $ do
+    r <- rig (playingAt 5)
+    c <- dial r
+    sendLines c ["nixtune_group player on"]
+    posted <- waitFor (rigPosted r) (any isGroup)
+    [(card, stream) | ClientGroup _ card stream <- posted] `shouldBe` [(CardPlayers, True)]
+    threadDelay 50000
+    mapM_ (\cid -> answerClient (rigConductor r) cid "OK\n") [cid | ClientGroup cid _ _ <- posted]
+    answer c `shouldReturn` ["OK"]
+    forM_ [("nixtune_group deck off", (CardOurs, False)), ("nixtune_group away on", (CardAway, True))] $ \(l, want) -> do
+      sendLines c [l]
+      now' <- waitFor (rigPosted r) ((== want) . last . (\ps -> [(a, b) | ClientGroup _ a b <- ps]))
+      mapM_ (\cid -> answerClient (rigConductor r) cid "OK\n") (take 1 (reverse [cid | ClientGroup cid _ _ <- now']))
+      answer c `shouldReturn` ["OK"]
+    seen <- readTVarIO (rigSeen r)
+    filter (B.isPrefixOf "nixtune_group") seen `shouldBe` []
+    filter (\l -> B.isPrefixOf "enableoutput" l || B.isPrefixOf "disableoutput" l) seen `shouldBe` []
+
+  it "refuses a nixtune_group it cannot read, and the connection carries on" $ do
+    r <- rig (playingAt 5)
+    c <- dial r
+    forM_ ["nixtune_group", "nixtune_group player", "nixtune_group speaker on", "nixtune_group deck maybe"] $ \l -> do
+      sendLines c [l]
+      a <- recvLine 65536 c
+      a `shouldSatisfy` maybe False (B.isPrefixOf "ACK [2@0] {nixtune_group}")
+    ask' c "status" >>= (`shouldContain` ["volume: 37"])
+    posted <- readTVarIO (rigPosted r)
+    filter isGroup posted `shouldBe` []
+
   it "takes a yield whether or not MPD is playing" $ do
     r <- rig (playingAt 5) {auStatus = Just emptyStatus {stState = Paused}}
     c <- dial r
@@ -309,4 +338,7 @@ spec = do
       _ -> False
     isYield = \case
       ClientYield {} -> True
+      _ -> False
+    isGroup = \case
+      ClientGroup {} -> True
       _ -> False

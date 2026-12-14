@@ -1,5 +1,6 @@
 module Main (main) where
 
+import ConfigSpec qualified
 import CoordinatorSpec qualified
 import DaemonSpec qualified
 import FocusSpec qualified
@@ -16,6 +17,7 @@ import WireSpec qualified
 
 main :: IO ()
 main = hspec $ do
+  describe "Config" ConfigSpec.spec
   describe "Coordinator" CoordinatorSpec.spec
   describe "Outputs" OutputsSpec.spec
   describe "Focus" FocusSpec.spec

@@ -19,4 +19,8 @@ data SendspinServer = SendspinServer
   , serverReleaseOwn :: IO ()
   , serverSetDelays :: Map RoomName Millis -> IO ()
   , serverFlushAndSeekBack :: IO ()
+  , serverClicks :: Maybe (Map RoomName Millis) -> IO ()
+  -- ^ Send the rooms named the click track in place of the music, each
+  -- with how long before the focus room's click its own leaves its
+  -- speakers; Nothing for the music again.
   }

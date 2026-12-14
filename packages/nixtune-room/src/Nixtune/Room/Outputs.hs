@@ -1,5 +1,19 @@
 -- | The order in which the shell changes a room's outputs.
 --
+-- TWO WAYS OF SWITCHING, by how the room is built ('Routing').
+--
+-- BY THE CONDUCTOR, on a room whose deck carries the sound (the default,
+-- services.nixtune.seamless). MPD's one output is the deck and never
+-- changes. The coordinator asks the deck's Conductor whose the card is
+-- and whether the deck's mix goes to the room's stream ('Route'), and
+-- the Conductor answers once that is so, which for a card that is no
+-- longer the deck's is once the card is free. So a change that takes
+-- the card from the deck asks the Conductor before any player is held,
+-- and a change that gives it back lets the player go first.
+--
+-- BY MPD'S OUTPUTS, on a room where MPD writes the card itself
+-- (seamless off, bit-perfect):
+--
 -- MPD cannot release the DAC while its ALSA output is enabled and
 -- playing, and the player cannot open the DAC until MPD has. So every
 -- change that takes the DAC away from MPD disables the ALSA output before
@@ -8,12 +22,21 @@
 -- the shell runs the actions one at a time and waits for each.
 module Nixtune.Room.Outputs
   ( Action (..)
+  , Routing (..)
   , plan
   )
 where
 
 import Nixtune.Room.Name (RoomName)
-import Nixtune.Room.State (Holder (..), Outputs (..), Path (..))
+import Nixtune.Room.State (CardOwner (..), Holder (..), Outputs (..), Path (..), route)
+
+-- | How this room's sound is switched.
+data Routing
+  = -- | MPD's ALSA and fifo outputs are turned on and off.
+    ByOutputs
+  | -- | The deck's Conductor is asked for the card and the stream.
+    ByConductor
+  deriving stock (Eq, Show)
 
 data Action
   = EnableFifo
@@ -31,19 +54,32 @@ data Action
   | -- | Tell the named room's server that this room is interrupted: it
     -- lets the player go but keeps this room in its audience.
     AskSuspend RoomName
+  | -- | Ask this room's deck: whose the card is, and whether its mix goes
+    -- to the room's stream.
+    Route CardOwner Bool
   deriving stock (Eq, Show)
 
 -- | From the outputs a room has to the outputs it should have.
-plan :: (Path, Outputs) -> (Path, Outputs) -> [Action]
-plan (_oldPath, old) (newPath, new) =
-  concat
-    [ [EnableFifo | fifoOutput new, not (fifoOutput old)]
-    , [DisableAlsa | alsaOutput old, not (alsaOutput new)]
-    , releaseOld
-    , acquireNew
-    , [EnableAlsa | alsaOutput new, not (alsaOutput old)]
-    , [DisableFifo | fifoOutput old, not (fifoOutput new)]
-    ]
+plan :: Routing -> (Path, Outputs) -> (Path, Outputs) -> [Action]
+plan routing (_oldPath, old) (newPath, new) = case routing of
+  ByOutputs ->
+    concat
+      [ [EnableFifo | fifoOutput new, not (fifoOutput old)]
+      , [DisableAlsa | alsaOutput old, not (alsaOutput new)]
+      , releaseOld
+      , acquireNew
+      , [EnableAlsa | alsaOutput new, not (alsaOutput old)]
+      , [DisableFifo | fifoOutput old, not (fifoOutput new)]
+      ]
+  ByConductor ->
+    let (card, stream) = route new
+        ask = [Route card stream | route new /= route old]
+     in concat
+          [ [a | a <- ask, card /= CardDeck]
+          , releaseOld
+          , acquireNew
+          , [a | a <- ask, card == CardDeck]
+          ]
   where
     interrupted = case newPath of
       Interrupted _ -> True

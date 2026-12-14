@@ -19,9 +19,24 @@ at ms = let Duration us = milliseconds ms in Instant us
 -- | Run timed events (milliseconds) from boot; the final state and the
 -- effects of every step.
 scenario :: RoomName -> [(Int64, Event)] -> (RoomState, [[Effect]])
-scenario name = foldl go (initialState name, [])
+scenario = scenarioWith testConfig
+
+scenarioWith :: Config -> RoomName -> [(Int64, Event)] -> (RoomState, [[Effect]])
+scenarioWith cfg name = foldl go (initialState name, [])
   where
-    go (st, acc) (t, e) = let (st', es) = step testConfig (at t) e st in (st', acc <> [es])
+    go (st, acc) (t, e) = let (st', es) = step cfg (at t) e st in (st', acc <> [es])
+
+-- | The same, on a room whose deck carries the sound.
+conducted :: RoomName -> [(Int64, Event)] -> (RoomState, [[Effect]])
+conducted = scenarioWith conductorConfig
+
+-- | The lab, feeding the kitchen and the living room.
+labHoldingBoth :: [(Int64, Event)]
+labHoldingBoth =
+  labHoldingKitchen
+    <> [ (600, req 7 (ReqHold livingRoom))
+       , (900, PlayerAvailable livingRoom)
+       ]
 
 req :: Int -> Request -> Event
 req n = Requested (ReplyTo n)
@@ -64,8 +79,10 @@ spec = do
     it "answers the hold once the player is available, and aligns for itself" $ do
       let (st, es) = scenario lab labHoldingKitchen
       last es
+        -- From the lab the kitchen is 9 ms away and the lab itself 1:
+        -- the kitchen plays 8 ms earlier, the lab not at all.
         `shouldBe` [ ok 1
-                   , SendDelays (Map.fromList [(lab, Millis 8), (kitchen, Millis 0)])
+                   , SendDelays (Map.fromList [(lab, Millis 0), (kitchen, Millis 8)])
                    , StatusChanged
                    ]
       path st `shouldBe` OwnServer
@@ -136,6 +153,120 @@ spec = do
       last es `shouldBe` [Act (AskSuspend lab), no 2 RoomInterrupted, Act (AskRelease lab), ok 3, StatusChanged]
       fmap resumeIntent (resumption <$> interruption st) `shouldBe` Just Own
 
+  describe "a hold that comes to nothing" $ do
+    it "says nothing answers on the player's port when the server could not connect" $ do
+      let (_, es) = scenario lab [(0, req 1 (ReqHold kitchen)), (10, PlayerFailing kitchen FaultUnreachable), (11000, Tick)]
+      last es `shouldContain` [no 1 PlayerUnreachable, ServerRelease kitchen]
+    it "says the keys do not match when the player refused the handshake" $ do
+      let (_, es) = scenario lab [(0, req 1 (ReqHold kitchen)), (10, PlayerFailing kitchen FaultUnreachable), (700, PlayerFailing kitchen FaultUnpaired), (800, PlayerGone kitchen)]
+      last es `shouldContain` [no 1 PlayerUnpaired]
+    it "forgets the fault once the player is held, and for the next hold" $ do
+      let (st, es) =
+            scenario
+              lab
+              [ (0, req 1 (ReqHold kitchen))
+              , (10, PlayerFailing kitchen FaultUnreachable)
+              , (900, PlayerAvailable kitchen)
+              , (2000, req 2 (ReqRelease kitchen))
+              , (3000, req 3 (ReqHold kitchen))
+              , (14000, Tick)
+              ]
+      faults st `shouldBe` Map.empty
+      last es `shouldContain` [no 3 PlayerNotReady]
+
+  describe "a room whose deck carries the sound" $ do
+    it "as a source, asks the deck for the card and the stream, then holds its own player" $ do
+      let (_, es) = conducted lab (take 2 labHoldingKitchen)
+      last es
+        `shouldBe` [ Act (Route CardPlayer True)
+                   , Act HoldOwnPlayer
+                   , ServerHold kitchen
+                   , SendDelays (Map.fromList [(lab, Millis 0)])
+                   , StatusChanged
+                   ]
+    it "as a follower, asks for the card first and pauses MPD behind it, never switching MPD's outputs" $ do
+      let (_, es) = conducted kitchen (take 2 kitchenFollowingLab)
+      last es `shouldBe` [Act (Route CardPlayer False), Act (AskHold lab), PauseMpd, StatusChanged]
+    it "gives the card back to the deck only after its own player is let go" $ do
+      let (st, es) = conducted lab (labHoldingKitchen <> [(2000, PlayerGone kitchen), (13000, Tick)])
+      last es `shouldBe` [Act ReleaseOwnPlayer, Act (Route CardDeck False), StatusChanged]
+      path st `shouldBe` Direct
+    it "leaves the card away from the deck while AirPlay has it, and takes it back after" $ do
+      let (_, es) =
+            conducted kitchen [(0, MpdPlaying True), (10, req 1 (ReqInterruptionStarts AirPlay)), (20, MpdPlaying False), (5000, req 2 (ReqInterruptionEnds AirPlay))]
+      es !! 1 `shouldBe` [YieldMpd, Act (Route CardAway False), ok 1, StatusChanged]
+      last es `shouldBe` [Act (Route CardDeck False), ResumeMpd, ok 2, StatusChanged]
+    it "feeds its group with the card away when it is silenced itself" $ do
+      let (st, es) = conducted lab (labHoldingKitchen <> [(1000, req 3 ReqSilence)])
+      last es `shouldContain` [Act (Route CardAway True)]
+      path st `shouldBe` Off
+    it "says what it wants of the deck again at every tick, so a restarted deck falls in" $ do
+      let (_, es) = conducted lab (labHoldingKitchen <> [(1500, Tick)])
+      last es `shouldBe` [Act (Route CardPlayer True)]
+      let (_, alone) = conducted lab [(0, MpdPlaying True), (2000, Tick)]
+      last alone `shouldBe` [Act (Route CardDeck False)]
+    it "does none of that where MPD writes the card" $ do
+      let (_, es) = scenario lab (labHoldingKitchen <> [(1500, Tick)])
+      last es `shouldBe` []
+
+  describe "calibration" $ do
+    it "sends two rooms of the group the click track, pausing the music first" $ do
+      let (st, es) = scenario lab (labHoldingKitchen <> [(1000, req 3 (ReqCalibrate lab kitchen (Millis 12)))])
+      last es
+        `shouldBe` [ PauseMpd
+                   , ServerClicks (Just (Map.fromList [(lab, Millis 0), (kitchen, Millis 12)]))
+                   , ok 3
+                   , -- The travel under test is in the clicks; the players
+                     -- keep only their declared output delays.
+                     SendDelays (Map.fromList [(lab, Millis 0), (kitchen, Millis 0)])
+                   , StatusChanged
+                   ]
+      fmap calTravel (calibration st) `shouldBe` Just (Millis 12)
+    it "moves the other room's clicks when asked again, without pausing again" $ do
+      let (_, es) =
+            scenario lab (labHoldingKitchen <> [(1000, req 3 (ReqCalibrate lab kitchen (Millis 12))), (1010, MpdPlaying False), (1500, req 4 (ReqCalibrate lab kitchen (Millis 7)))])
+      last es `shouldBe` [ServerClicks (Just (Map.fromList [(lab, Millis 0), (kitchen, Millis 7)])), ok 4, StatusChanged]
+    it "goes back to the music and the declared numbers when it is over" $ do
+      let (st, es) =
+            scenario lab (labHoldingKitchen <> [(1000, req 3 (ReqCalibrate lab kitchen (Millis 12))), (1010, MpdPlaying False), (9000, req 4 ReqCalibrateOff)])
+      last es
+        `shouldBe` [ ServerClicks Nothing
+                   , ResumeMpd
+                   , ok 4
+                   , SendDelays (Map.fromList [(lab, Millis 0), (kitchen, Millis 8)])
+                   , StatusChanged
+                   ]
+      calibration st `shouldBe` Nothing
+    it "leaves a paused room paused afterwards" $ do
+      let (_, es) =
+            scenario lab ([(0, MpdPlaying False), (1, req 1 (ReqHold kitchen)), (500, PlayerAvailable kitchen), (1000, req 3 (ReqCalibrate lab kitchen (Millis 12))), (9000, req 4 ReqCalibrateOff)])
+      concat (drop 3 es) `shouldNotContain` [PauseMpd]
+      last es `shouldNotContain` [ResumeMpd]
+    it "ends by itself when nobody asks for it again, so a page that went away leaves no clicks" $ do
+      let (st, es) =
+            scenario lab (labHoldingKitchen <> [(1000, req 3 (ReqCalibrate lab kitchen (Millis 12))), (1010, MpdPlaying False), (15000, Tick), (22000, Tick)])
+      es !! 5 `shouldNotContain` [ServerClicks Nothing]
+      last es `shouldContain` [ServerClicks Nothing, ResumeMpd]
+      calibration st `shouldBe` Nothing
+    it "ends when one of its rooms leaves the group" $ do
+      let (st, es) =
+            scenario lab (labHoldingBoth <> [(1000, req 3 (ReqCalibrate kitchen livingRoom (Millis 30))), (1010, MpdPlaying False), (2000, PlayerGone livingRoom)])
+      last es `shouldContain` [ServerClicks Nothing, ResumeMpd]
+      calibration st `shouldBe` Nothing
+    it "is refused for a room that is not playing in this group, or for one room twice" $ do
+      let (_, es) =
+            scenario
+              lab
+              ( labHoldingKitchen
+                  <> [ (1000, req 3 (ReqCalibrate lab livingRoom (Millis 5)))
+                     , (1001, req 4 (ReqCalibrate lab lab (Millis 5)))
+                     , (1002, req 5 (ReqCalibrate lab attic (Millis 5)))
+                     ]
+              )
+      map (filter isReply) (drop 3 es) `shouldBe` [[no 3 NotInGroup], [no 4 IsSelf], [no 5 UnknownRoom]]
+      let (_, alone) = scenario lab [(0, req 1 (ReqCalibrate lab kitchen (Millis 5)))]
+      last alone `shouldBe` [no 1 NotInGroup]
+
   describe "a room alone" $ do
     it "cuts MPD for AirPlay with no fade and resumes it after, as nixtune does without multiroom" $ do
       let (st, es) =
@@ -185,6 +316,18 @@ spec = do
         let st = after' s
             ms = focusMembers st
          in Map.keysSet (appliedDelays st) === (if streaming st then ms else mempty)
+    it "calibrates only two rooms that are both playing its stream" $
+      everyStep $ \s ->
+        let st = after' s
+         in case calibration st of
+              Nothing -> property True
+              Just c -> conjoin [calFocus c =/= calRoom c, all (`elem` focusMembers st) [calFocus c, calRoom c] === True]
+    it "turns the click track off exactly when a calibration ends" $
+      everyStep $ \s ->
+        let was = isJust (calibration (before' s))
+            is = isJust (calibration (after' s))
+            offs = length [() | ServerClicks Nothing <- effects s]
+         in offs === (if was && not is then 1 else 0)
     it "puts a room back where it was after an interruption" $
       property $
         forAll genRun $ \r ->

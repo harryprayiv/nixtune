@@ -33,9 +33,10 @@
 # the track and fades it out under the new sound. It crossfades a track's
 # natural end into the next as well, in equal power, so MPD's own
 # crossfade is held at 0 and the host's crossfade setting is the deck's.
-# The output keeps the card's name, which is the name the multiroom
-# coordinator turns it on and off by. MPD has no mixer on it: the level is
-# the deck's.
+# It is MPD's only output in every case, a group of rooms included: the
+# multiroom coordinator asks the deck for the card and the stream and
+# leaves MPD's outputs alone (multiroom.nix). MPD has no mixer on it: the
+# level is the deck's.
 #
 # With seamless off, MPD writes the card directly, bit-perfect, and the
 # deck owns only the level.

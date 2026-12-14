@@ -1,5 +1,6 @@
 -- | Just enough of MPD for the daemon: status, outputs, enableoutput,
--- disableoutput, pause, and idle player. It records every command that
+-- disableoutput, pause, and idle player; and, standing in for the deck's
+-- Conductor in front of it, nixtune_group. It records every command that
 -- changes something, so a test can read back what the daemon did.
 module FakeMpd
   ( FakeMpd (..)
@@ -105,6 +106,9 @@ serve f c = do
         send "OK"
       ["pause", v] -> do
         atomically (writeTVar (fakePlaying f) (v == "0"))
+        record line
+        send "OK"
+      ["nixtune_group", _, _] -> do
         record line
         send "OK"
       ("idle" : _) -> do

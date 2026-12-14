@@ -349,6 +349,25 @@ data Msg
   | RoomsEverywhere
   -- The rooms' sockets have been closed: what they said goes too.
   | RoomsForgotten
+  -- A room's deck: its socket opened, closed, is due to be tried again,
+  -- and what it said. A room's fader moved to a value, and let go.
+  | RoomDeckUp String Int
+  | RoomDeckDown String Int
+  | RoomDeckRetry String Int
+  | RoomDeckSaid String Int String
+  | RoomLevelMoved String String
+  | RoomLevelSettled String
+  -- Calibration. Begun with another room; its slider moved or nudged,
+  -- and ended; each of the first three with this page's clock, in ms,
+  -- as Main read it. Its keep-alive's turn. A room's answer to `clock`:
+  -- when it was asked and when the answer came, on this page's clock in
+  -- ms, and the answer.
+  | RoomCalBegan String Number
+  | RoomCalMoved String Number
+  | RoomCalNudged Int Number
+  | RoomCalEnded
+  | RoomCalBeat Int
+  | RoomClock String Int Number Number String
 
 -- | A press that is waiting for tracks: whether it plays, where they
 -- | go, which list they are of, and whether Kissaten mode orders them.
@@ -421,9 +440,14 @@ data Command
   | ConnectHelper
   | OpenRoom String
   | CloseRooms
-  -- One line to the YouTube helper; one to a room's coordinator.
+  -- A room's deck's socket, for its level.
+  | OpenRoomDeck String
+  -- One line to the YouTube helper; one to a room's coordinator; one to
+  -- a room's deck. Ask a room's coordinator for its clock, noting when.
   | ToHelper String
   | ToRoom String String
+  | ToRoomDeck String String
+  | AskClock String
   -- Keep the lock between visits (the browser's store).
   | SaveLock Boolean
   -- Write the library's arrangement, or the track table's, to the
