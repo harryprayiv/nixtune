@@ -149,9 +149,11 @@ readGlide n = lookup n [(glideName g, g) | g <- allGlides]
 defaultGlide :: Glide
 defaultGlide = Sneak
 
--- | How a motion is paced: along a glide (Kissaten mode), promptly, or
--- over a time in seconds that somebody else chose.
-data Pace = Gliding !Glide | Promptly | Timed !Double
+-- | How a motion is paced: along a glide (Kissaten mode), promptly,
+-- over a time in seconds that somebody else chose, or along a glide's
+-- curve over a time somebody else chose (a preset recalled from the
+-- mixer, which moves several rooms and has them arrive together).
+data Pace = Gliding !Glide | Promptly | Timed !Double | Shaped !Glide !Double
   deriving stock (Eq, Show)
 
 data Domain = Decibels | Gain
@@ -170,6 +172,7 @@ planOf = \case
   Promptly -> Plan Decibels sCurve 24 0.15 2.5
   -- The speed and the bounds are unused: 'durationFor' takes the time.
   Timed s -> Plan Decibels sCurve 1 s s
+  Shaped g s -> let Plan domain curve _ _ _ = planOf (Gliding g) in Plan domain curve 1 s s
 
 -- ---------------------------------------------------------------------
 -- Motion
@@ -201,6 +204,7 @@ floored = max floorDb
 -- | How long a pace takes between two levels, in seconds.
 durationFor :: Pace -> Double -> Double -> Double
 durationFor (Timed s) _ _ = max 0 s
+durationFor (Shaped _ s) _ _ = max 0 s
 durationFor pace a b =
   let Plan _ _ speed shortest longest = planOf pace
    in max shortest (min longest (abs (floored b - floored a) / speed))
@@ -257,4 +261,5 @@ moveTo pace current pos now target
     here = target == pos || (isMute target && isMute pos)
     timed = \case
       Timed _ -> True
+      Shaped _ _ -> True
       _ -> False

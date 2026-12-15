@@ -249,3 +249,12 @@ rule = case _ of
   RoomCalEnded -> Rooms.calEnded
   RoomCalBeat beat -> Rooms.calBeat beat
   RoomClock name serial asked got raw -> Rooms.clock name serial asked got raw
+  RoomMasterMoved raw -> Rooms.masterMoved raw
+  RoomMasterSettled -> Rooms.masterSettled
+  RoomTimingNudged name by -> Rooms.timingNudged name by
+  RoomPresetsRead ps -> Rooms.presetsRead ps
+  RoomPresetNamed name -> Rooms.presetNamed name
+  RoomPresetSaved -> Rooms.presetSaved
+  RoomPresetRecalled declared name -> Rooms.presetRecalled declared name
+  RoomPresetDropped name -> Rooms.presetDropped name
+  RoomPresetShown name -> Rooms.presetShown name

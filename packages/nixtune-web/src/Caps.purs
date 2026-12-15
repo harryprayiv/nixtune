@@ -7,6 +7,7 @@ module Caps
   , Station
   , Peer
   , Multiroom
+  , Preset
   , fetch
   ) where
 
@@ -24,7 +25,17 @@ type Station = { name :: String, url :: String }
 
 type Peer = { name :: String, host :: String, port :: Int }
 
-type Multiroom = { room :: String, peers :: Array Peer }
+-- | A mix that can be recalled from the Rooms view: a level for each
+-- | room it names, and any travel times it sets (the time `room`'s sound
+-- | takes to reach the listening spot in `focus`, in ms). Declared in
+-- | Nix (services.nixtune.multiroom.presets), or saved in a browser.
+type Preset =
+  { name :: String
+  , levels :: Array { room :: String, level :: Int }
+  , travel :: Array { focus :: String, room :: String, ms :: Int }
+  }
+
+type Multiroom = { room :: String, peers :: Array Peer, presets :: Array Preset }
 
 type Caps =
   { hostname :: String

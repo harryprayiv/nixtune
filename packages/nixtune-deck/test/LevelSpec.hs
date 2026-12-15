@@ -105,6 +105,15 @@ spec = do
         (a, b, all (\x -> x >= lo - 1.0e-9 && x <= hi + 1.0e-9) xs) `shouldBe` (a, b, True)
         (a, b, and (zipWith (\x y -> if up then y + 1.0e-9 >= x else y <= x + 1.0e-9) xs (drop 1 xs))) `shouldBe` (a, b, True)
 
+    it "follows a glide's curve over a time that was asked for (a sweep)" $ do
+      fmap (\m -> motionEnd m - mvStart m) (moveTo (Shaped Linger 3) Nothing (-30) 1 (-10)) `shouldBe` Just 3
+      case (moveTo (Shaped Linger 4) Nothing (-30) 0 (-10), moveTo (Timed 4) Nothing (-30) 0 (-10)) of
+        (Just m, Just t) -> do
+          -- Linger is gain along the square: a quarter of the way in gain at half time.
+          abs (levelAt m 2 - ampToDb (dbToAmp (-30) + (dbToAmp (-10) - dbToAmp (-30)) / 4)) `shouldSatisfy` (< 1.0e-9)
+          abs (levelAt m 4 + 10) `shouldSatisfy` (< 1.0e-9)
+          levelAt m 2 `shouldNotBe` levelAt t 2
+        _ -> expectationFailure "no motion"
     it "fades to silence evenly: half way in time is half way down to the floor" $
       case moveTo (Timed 6) Nothing (-12) 0 muteDb of
         Nothing -> expectationFailure "no motion"

@@ -169,12 +169,19 @@ focusMembers st =
 
 -- | ApplyFocus: send new delays whenever they differ from the last sent.
 align :: Config -> RoomState -> (RoomState, [Effect])
-align cfg st
+align cfg st0
   | wanted == appliedDelays st = (st, [])
   | Map.null wanted = (st {appliedDelays = wanted}, [])
   | otherwise = (st {appliedDelays = wanted}, [SendDelays wanted])
   where
-    ms = focusMembers st
+    st = st0 {travelInForce = inForce}
+    ms = focusMembers st0
+    -- What each room of the group is timed by, for the status line.
+    inForce = case (streaming st0, chooseFocus (self st0) (pin st0) ms) of
+      (True, Just f) ->
+        let fromFocus = Map.findWithDefault Map.empty f (travelTimes cfg st0)
+         in Map.fromSet (\r -> Map.findWithDefault (Map.findWithDefault (Millis 0) f fromFocus) r fromFocus) ms
+      _ -> Map.empty
     wanted
       | not (streaming st) = Map.empty
       -- During a calibration the travel under test is in the click
@@ -183,7 +190,12 @@ align cfg st
       | Just c <- calibration st = alignedDelays (peers cfg) Map.empty (calFocus c) ms
       | otherwise = case chooseFocus (self st) (pin st) ms of
           Nothing -> Map.empty
-          Just f -> alignedDelays (peers cfg) (acoustics cfg) f ms
+          Just f -> alignedDelays (peers cfg) (travelTimes cfg st) f ms
+
+-- | The travel times in force: what the mixer has set while the room
+-- runs, over what is declared.
+travelTimes :: Config -> RoomState -> Acoustics
+travelTimes cfg st = Map.unionWith Map.union (trims st) (acoustics cfg)
 
 handle :: Config -> Instant -> Event -> RoomState -> (RoomState, Out)
 handle cfg now ev st = case ev of
@@ -344,6 +356,17 @@ request cfg now r req st = case req of
   ReqCalibrateOff ->
     let (st', out) = endCalibration st
      in (st', out <> reply r (Right ()))
+  -- TimingSet. Any room takes it, in a group or not, so every room can
+  -- be told the same and whichever leads next has it; the delays follow
+  -- at once where this room leads (align, after every step).
+  ReqTravel f o t
+    | not (known cfg f) || not (known cfg o) -> refuse UnknownRoom
+    | otherwise ->
+        let forFocus = Map.findWithDefault Map.empty f (trims st)
+            forFocus' = maybe (Map.delete o forFocus) (\ms -> Map.insert o ms forFocus) t
+         in ( st {trims = if Map.null forFocus' then Map.delete f (trims st) else Map.insert f forFocus' (trims st)}
+            , reply r (Right ())
+            )
   where
     refuse why = (st, reply r (Left why))
     ok s = (s, reply r (Right ()))

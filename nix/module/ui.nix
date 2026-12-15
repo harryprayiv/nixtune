@@ -77,6 +77,18 @@ let
               inherit name;
               inherit (p) host port;
             }) cfg.multiroom.peers;
+            # The mixes the Rooms view offers by name
+            # (multiroom.presets), as lists, which is how the page
+            # reads them.
+            presets = lib.mapAttrsToList (name: p: {
+              inherit name;
+              levels = lib.mapAttrsToList (room: level: { inherit room level; }) p.levels;
+              travel = lib.concatLists (
+                lib.mapAttrsToList (
+                  focus: rooms: lib.mapAttrsToList (room: ms: { inherit focus room ms; }) rooms
+                ) p.acoustics
+              );
+            }) cfg.multiroom.presets;
           }
         else
           null;

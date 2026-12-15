@@ -52,6 +52,11 @@ data Request
     ReqCalibrate RoomName RoomName Millis
   | -- | Calibration is over: back to the music and the declared numbers.
     ReqCalibrateOff
+  | -- | Set, while the room runs, the travel time from a room's speakers
+    -- to the listening spot in a focus room, over the declared one; or
+    -- with Nothing, go back to the declared one. The mixer's timing for
+    -- a channel, and what a preset recalls.
+    ReqTravel RoomName RoomName (Maybe Millis)
   deriving stock (Eq, Show)
 
 -- | Why a room's player cannot be held, as far as the server that tried

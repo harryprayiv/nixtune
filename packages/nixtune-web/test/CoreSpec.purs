@@ -19,7 +19,8 @@ import Fader as Fader
 import Browse (Axis(..), TagValue, columnOf)
 import Canon as Canon
 import Data.Tuple (Tuple(..))
-import Rooms (ballDelay, parseStatus)
+import Rooms (ballDelay, linkOf, parseStatus)
+import Rooms as Rooms
 import Types (Divider(..), Link, BarTab(..), BrowseMode(..), Conn(..), Dest(..), QueuePane(..), Req(..), Role(..), State, View(..), VoiceState(..), initial, roomLink)
 
 -- | A case: its name, and whether it held.
@@ -64,6 +65,8 @@ handed r = catMaybes (map name r.commands)
     MeasureLists -> Just "lists"
     SaveLayout -> Just "save layout"
     SaveTable -> Just "save table"
+    LoadPresets -> Just "load presets"
+    SavePresets ps -> Just ("save presets: " <> joinWith "," (map _.name ps))
     _ -> Nothing
 
 -- | The delays a step starts, each with the morph it ends, if it ends one.
@@ -282,7 +285,7 @@ idleSent r = catMaybes (map one r.commands)
 -- | A host built with multiroom: this room is the kitchen, and the lab
 -- | is the other.
 housed :: State
-housed = (withCatalog host) { caps = map (_ { multiroom = Just { room: "kitchen", peers: [ { name: "kitchen", host: "nixtune.lan", port: 80 }, { name: "lab", host: "labtunes.lan", port: 80 } ] } }) (withCatalog host).caps, view = Rooms }
+housed = (withCatalog host) { caps = map (_ { multiroom = Just { room: "kitchen", peers: [ { name: "kitchen", host: "nixtune.lan", port: 80 }, { name: "lab", host: "labtunes.lan", port: 80 } ], presets: [ { name: "quiet", levels: [ { room: "kitchen", level: 12 }, { room: "lab", level: 9 } ], travel: [ { focus: "kitchen", room: "lab", ms: 28 } ] } ] } }) (withCatalog host).caps, view = Rooms }
 
 -- | The same with a socket open to each room, both ready.
 inRooms :: State
@@ -1096,7 +1099,7 @@ cases =
       r = step (ViewOpened Rooms) (housed { view = Queue })
       away = did [ ViewOpened Queue ] inRooms
     in
-      check "the Rooms view opens a socket to every declared room and to its deck, and closes them, and forgets what they said, when it is left" (handed r == [ "open kitchen", "open deck kitchen", "open lab", "open deck lab" ] && null away.state.rooms && away.state.view == Queue)
+      check "the Rooms view opens a socket to every declared room and to its deck, and closes them, and forgets what they said, when it is left" (handed r == [ "open kitchen", "open deck kitchen", "open lab", "open deck lab", "load presets" ] && null away.state.rooms && away.state.view == Queue)
   , let
       fresh = housed { rooms = [ roomLink "lab" 2 ] }
       r = step (RoomUp "lab" 2) fresh
@@ -1159,6 +1162,57 @@ cases =
       back = step (RoomDeckUp "lab" 12) gone.state
     in
       check "a room whose deck goes loses its fader, sends that deck nothing, and is tried again after five seconds while the view is open" (isNothing (levelOf "lab" gone.state) && waits gone == [ 5000 ] && null (handed mute) && handed again == [ "open deck lab" ] && null (handed left) && map _.deckReady (head (filter (\k -> k.name == "lab") back.state.rooms)) == Just true)
+  -- ---- the mixer: the master, a channel's timing, the mixes (Rooms) ----
+  , let
+      levels = did [ RoomDeckSaid "kitchen" 11 "level 20 20 0", RoomDeckSaid "lab" 12 "level 40 40 0" ] grouped
+      up' = step (RoomMasterMoved "80") levels.state
+      down' = step (RoomMasterMoved "20") up'.state
+      floor' = step (RoomMasterMoved "1") down'.state
+      back = step (RoomMasterMoved "40") floor'.state
+      same = step (RoomMasterMoved "40") back.state
+      gone = step RoomMasterSettled back.state
+    in
+      check "the master is the group's loudest room, and moving it moves every room of the group in the same ratio, reckoned from where they were when it was taken hold of" (Rooms.masterOf levels.state == Just 40 && handed up' == [ "kitchen deck: level 40", "lab deck: level 80" ] && Rooms.masterOf up'.state == Just 80 && handed down' == [ "kitchen deck: level 10", "lab deck: level 20" ] && handed floor' == [ "kitchen deck: level 1", "lab deck: level 1" ] && handed back == [ "kitchen deck: level 20", "lab deck: level 40" ] && null (handed same) && isNothing gone.state.roomMaster && isNothing (wantedOf "kitchen" gone.state))
+  , let
+      alone = did [ RoomDeckSaid "kitchen" 11 "level 20 20 0", RoomDeckSaid "lab" 12 "level 40 40 0" ] inRooms
+      moved = step (RoomMasterMoved "30") alone.state
+      silent = did [ RoomDeckSaid "kitchen" 11 "level 0 0 0", RoomDeckSaid "lab" 12 "level 0 0 0" ] grouped
+      raised = step (RoomMasterMoved "15") silent.state
+      zero = step (RoomMasterMoved "0") (did [ RoomDeckSaid "kitchen" 11 "level 20 20 0", RoomDeckSaid "lab" 12 "level 40 40 0" ] grouped).state
+    in
+      check "the master of a room alone is that room's own level; a silent group comes up together; and the master at nothing is every room at nothing" (Rooms.masterOf alone.state == Just 20 && handed moved == [ "kitchen deck: level 30" ] && handed raised == [ "kitchen deck: level 15", "lab deck: level 15" ] && handed zero == [ "kitchen deck: level 0", "lab deck: level 0" ])
+  , let
+      timed = step (RoomSaid "kitchen" 1 "status room=kitchen intent=own source=- audience=lab suspended=- moved-to=- path=own-server interrupted-by=- focus=kitchen calibrating=- travel=kitchen:0,lab:31") grouped
+      more = step (RoomTimingNudged "lab" 1) timed.state
+      again = step (RoomTimingNudged "lab" 1) more.state
+      focus = step (RoomTimingNudged "kitchen" 1) timed.state
+      least = step (RoomTimingNudged "lab" (-50)) timed.state
+    in
+      check "a channel's timing is the travel time the leader has in force; a nudge tells every room the new one, two quick nudges count as two, and the focus room has none to nudge" (map _.travel (linkOf "kitchen" timed.state >>= _.status) == Just [ { room: "kitchen", ms: 0 }, { room: "lab", ms: 31 } ] && handed more == [ "kitchen: travel kitchen lab 32", "lab: travel kitchen lab 32" ] && handed again == [ "kitchen: travel kitchen lab 33", "lab: travel kitchen lab 33" ] && null (handed focus) && handed least == [ "kitchen: travel kitchen lab 0", "lab: travel kitchen lab 0" ])
+  , let
+      mixed = did
+        [ RoomSaid "kitchen" 1 "status room=kitchen intent=own source=- audience=lab suspended=- moved-to=- path=own-server interrupted-by=- focus=kitchen calibrating=- travel=kitchen:0,lab:31"
+        , RoomDeckSaid "kitchen" 11 "level 20 20 0"
+        , RoomDeckSaid "lab" 12 "level 40 40 0"
+        ]
+        grouped
+      unnamed = step RoomPresetSaved mixed.state
+      saved = step RoomPresetSaved (step (RoomPresetNamed " late ") mixed.state).state
+      kept = saved.state.roomPresets
+      recalled = step (RoomPresetRecalled false "late") (saved.state { kiss = { fade: 3000, glide: "ease" } })
+      declared = step (RoomPresetRecalled true "quiet") (mixed.state { kiss = { fade: 3000, glide: "ease" } })
+      dropped = step (RoomPresetDropped "late") saved.state
+      read = step (RoomPresetsRead kept) mixed.state
+    in
+      check "a mix is every room's level and the group's timings under a name, kept in the browser; recalling one sends every room to its level over Kissaten's fade along its glide and puts its timings in force; one declared in Nix is recalled the same way" (null (handed unnamed) && kept == [ { name: "late", levels: [ { room: "kitchen", level: 20 }, { room: "lab", level: 40 } ], travel: [ { focus: "kitchen", room: "lab", ms: 31 } ] } ] && handed saved == [ "save presets: late" ] && handed recalled == [ "kitchen deck: sweep 20 3000 ease", "lab deck: sweep 40 3000 ease", "kitchen: travel kitchen lab 31", "lab: travel kitchen lab 31" ] && handed declared == [ "kitchen deck: sweep 12 3000 ease", "lab deck: sweep 9 3000 ease", "kitchen: travel kitchen lab 28", "lab: travel kitchen lab 28" ] && null dropped.state.roomPresets && handed dropped == [ "save presets: " ] && read.state.roomPresets == kept && contains (Pattern "levels = { kitchen = 20; lab = 40; };") (Rooms.presetNix { name: "late", levels: [ { room: "kitchen", level: 20 }, { room: "lab", level: 40 } ], travel: [ { focus: "kitchen", room: "lab", ms: 31 } ] }) && contains (Pattern "acoustics = { kitchen.lab = 31; };") (fromMaybe "" (map Rooms.presetNix (head kept))))
+  , let
+      started = step (RoomCalBegan "lab" 1000.0) grouped
+      seen = step (RoomSaid "kitchen" 1 "status room=kitchen intent=own source=- audience=lab suspended=- moved-to=- path=own-server interrupted-by=- focus=kitchen calibrating=kitchen:lab:0 travel=-") started.state
+      moved = step (RoomCalMoved "24" 2000.0) seen.state
+      done = step RoomCalEnded moved.state
+      under = step RoomCalEnded (step (RoomCalMoved "-10" 2000.0) seen.state).state
+    in
+      check "Done puts the time a calibration found in force on every room at once, and a time under zero in force nowhere" (handed done == [ "kitchen: travel kitchen lab 24", "lab: travel kitchen lab 24", "kitchen: calibrate off" ] && handed under == [ "kitchen: calibrate off" ])
   -- ---- calibration (Rooms) ----
   , let
       started = step (RoomCalBegan "lab" 1000.0) grouped

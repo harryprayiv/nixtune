@@ -114,6 +114,7 @@ genRequest =
     , ReqInterruptionEnds <$> arbitraryBoundedEnum
     , ReqCalibrate <$> genRoomName <*> genRoomName <*> (Millis <$> chooseInt (0, 60))
     , pure ReqCalibrateOff
+    , ReqTravel <$> genRoomName <*> genRoomName <*> oneof [pure Nothing, Just . Millis <$> chooseInt (0, 60)]
     ]
 
 genEvent :: Gen (Int -> Event)

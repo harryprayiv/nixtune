@@ -1766,6 +1766,68 @@ rule HushBeforeRelease {
         -- (nixtune.allium, the hard-cut takeover).
 }
 
+rule TimingSet {
+    when: CoordinatorReceives(room, travel(focus, other, time))
+    requires: focus in config.peers and other in config.peers
+    ensures:
+        room.trims[focus][other] = time
+        DelaysFollow(room)
+
+    @guidance
+        -- THE MIXER'S TIMING FOR A CHANNEL. The travel time from a room
+        -- to a focus can be set while the rooms run (`travel FOCUS ROOM
+        -- MS`, or `travel FOCUS ROOM declared` to drop it), laid over
+        -- the declared acoustics. Any room takes it, in a group or not,
+        -- and the page tells every room the same, so whichever room
+        -- leads next has it. A leader's delays follow at once (rule
+        -- ApplyFocus), and its status line carries the times in force
+        -- for its group (`travel=room:ms,...`), which is what a channel
+        -- strip shows. It is gone when the room restarts: the
+        -- declaration is what lasts. A calibration's Done sets the time
+        -- it found this way, so it is heard at once.
+}
+
+rule MasterIsTheLoudestRoom {
+    when: MasterMoves(page, to)
+    ensures:
+        for r in page.group:
+            LevelAsked(r, r.level_at_hold * to / page.loudest_at_hold)
+
+    @guidance
+        -- The master is on the Rooms view and nowhere else, and it is
+        -- not a level anything on a player holds: it is the level of the
+        -- loudest room of the page's group, leader or follower, shown
+        -- again. Moving it asks every room of the group for its own
+        -- level times how far the master has gone from where it was when
+        -- it was taken hold of. The deck reads a level as percent =
+        -- 10^(dB/60), so one ratio of percents is one number of decibels
+        -- for every room, and the rooms keep their distances. A room
+        -- that was sounding is not taken to nothing unless the master
+        -- is. A room alone has itself for a group.
+}
+
+rule MixRecalled {
+    when: MixRecalled(page, mix)
+    ensures:
+        for l in mix.levels:
+            DeckAsked(l.room, sweep(l.level, page.kissaten.fade, page.kissaten.glide))
+        for t in mix.travel:
+            EveryRoomTold(travel(t.focus, t.room, t.ms))
+
+    @guidance
+        -- A mix is a level for each room it names and any travel times,
+        -- under a name: declared in Nix (multiroom.presets, in every
+        -- browser) or saved from the page (in one browser, which shows
+        -- the declaration for it). Recalling one sends each room's deck
+        -- `sweep N MS NAME`: the level, reached in exactly Kissaten
+        -- mode's fade along its glide, as the page's own room has them,
+        -- whether or not the mode is on, so the rooms set out together
+        -- and arrive together.
+        -- Built 2026-12-14. Tested in the deck's, the coordinator's and
+        -- the page's suites and driven in a browser against two pretend
+        -- rooms; not yet used on the rooms.
+}
+
 rule HoldSaysWhy {
     when: HoldFails(source, room)
     ensures:

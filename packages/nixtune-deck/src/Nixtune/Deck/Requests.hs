@@ -13,6 +13,10 @@
 -- fade MS            Kissaten mode's crossfade, 500 to 12000 ms
 -- glide NAME         how the level moves in Kissaten mode: sneak,
 --                    straight, ease, settle or linger
+-- sweep N MS NAME    the level wanted, 0 to 100, reached in exactly MS
+--                    milliseconds along the glide NAME, whatever the
+--                    mode. The mixer sends it to every room of a preset
+--                    it recalls, so the rooms arrive together.
 -- @
 --
 -- The deck says:
@@ -73,6 +77,9 @@ data Request
     -- milliseconds. Only from the Conductor (nixtune_fade); a page has
     -- no line for it.
     LevelOver Int Int
+  | -- | The level wanted, 0 to 100, reached in exactly so many
+    -- milliseconds along a glide's curve. A page's sweep line.
+    LevelShaped Int Int Glide
   | -- | Silence in so many milliseconds, keeping the level to come back
     -- to. Only from the Conductor (nixtune_mute).
     Mute Int
@@ -159,7 +166,11 @@ frame (Framer wanted got) raw
       ["kissaten", "1"] -> done (Right (Kissaten True))
       ["fade", ms] -> done (Fade <$> number ms fadeLeast fadeMost)
       ["glide", n] -> done (maybe (Left ("glide is one of: " <> B.unwords (map glideName allGlides))) (Right . SetGlide) (readGlide n))
-      _ -> done (Left "expected: level N, cut K, hold, release, kissaten 0|1, fade MS or glide NAME")
+      ["sweep", n, ms, g] -> done $ do
+        p <- number n 0 100
+        t <- number ms 0 timedMost
+        maybe (Left ("glide is one of: " <> B.unwords (map glideName allGlides))) (Right . LevelShaped p t) (readGlide g)
+      _ -> done (Left "expected: level N, cut K, hold, release, kissaten 0|1, fade MS, glide NAME or sweep N MS NAME")
   where
     line = B.filter (\c -> c /= '\r' && c /= '\n') raw
     trimmed = B.strip line

@@ -38,6 +38,7 @@ statusOf st =
         Just c -> Just (calFocus c)
         Nothing -> if streaming st then chooseFocus (self st) (pin st) (focusMembers st) else Nothing
     , wsCalibrating = (\c -> (calFocus c, calRoom c, calTravel c)) <$> calibration st
+    , wsTravel = Map.toAscList (travelInForce st)
     }
   where
     isSuspended (Suspended _) = True

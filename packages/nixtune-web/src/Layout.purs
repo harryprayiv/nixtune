@@ -15,6 +15,8 @@ module Layout
   , Table
   , saveProps
   , restoreProps
+  , savePresets
+  , restorePresets
   ) where
 
 import Prelude
@@ -30,7 +32,8 @@ import Data.Maybe (Maybe(..), fromMaybe)
 import Effect (Effect)
 import Effect.Exception (try)
 import Props (Sized)
-import Types (layoutKey, propsKey)
+import Caps (Preset)
+import Types (layoutKey, presetsKey, propsKey)
 import Web.HTML (window)
 import Web.HTML.Window (localStorage)
 import Web.Storage.Storage as Storage
@@ -112,3 +115,18 @@ restoreProps fallback = do
   pure case join got >>= (hush <<< jsonParser) >>= (hush <<< decodeJson) of
     Just (t :: Table) -> t { widths = Array.filter (\w -> w.px >= 20.0 && w.px < 4000.0) t.widths }
     Nothing -> fallback
+-- | The mixes saved from the Rooms view (Rooms), which are this
+-- | browser's own. One that is declared in Nix is every browser's.
+savePresets :: Array Preset -> Effect Unit
+savePresets ps = void $ attempt do
+  s <- window >>= localStorage
+  Storage.setItem presetsKey (stringify (encodeJson ps)) s
+
+-- | What the store holds, or none: a store that is empty, blocked or
+-- | holds something this page did not write gives no presets.
+restorePresets :: Effect (Array Preset)
+restorePresets = do
+  got <- attempt do
+    s <- window >>= localStorage
+    Storage.getItem presetsKey s
+  pure (fromMaybe [] (join got >>= (hush <<< jsonParser) >>= (hush <<< decodeJson)))

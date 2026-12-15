@@ -72,6 +72,18 @@ module Rooms
   , calNudged
   , calEnded
   , calBeat
+  , masterMoved
+  , masterSettled
+  , masterOf
+  , mixOf
+  , timingNudged
+  , presetsRead
+  , presetNamed
+  , presetSaved
+  , presetRecalled
+  , presetDropped
+  , presetShown
+  , presetNix
   , clock
   , here
   , linkOf
@@ -86,11 +98,12 @@ import Prelude
 
 import Control.Monad.State (gets)
 import Data.Array as Array
-import Data.Foldable (for_, lookup)
-import Data.Int (fromString, round) as Int
-import Data.Maybe (Maybe(..), fromMaybe, isJust, isNothing)
+import Caps (Preset)
+import Data.Foldable (for_, lookup, maximum)
+import Data.Int (fromString, round, toNumber) as Int
+import Data.Maybe (Maybe(..), fromMaybe, isJust, isNothing, maybe)
 import Data.Number (abs, floor, fromString) as Number
-import Data.String (Pattern(..), indexOf, split, trim)
+import Data.String (Pattern(..), indexOf, joinWith, split, trim)
 import Data.String as String
 import Data.Tuple (Tuple(..))
 import Flow (Command(..), Flow, Msg(..), change, emit, later, now)
@@ -130,6 +143,7 @@ shown = do
     for_ mr.peers \p -> when (isNothing (linkOf p.name st)) do
       emit (OpenRoom p.name)
       emit (OpenRoomDeck p.name)
+  emit LoadPresets
 
 -- | The view closed: a calibration this page was running is ended, the
 -- | sockets go, which is Main's to do since it holds them, and then
@@ -142,7 +156,7 @@ hidden = do
   now RoomsForgotten
 
 forgotten :: Flow Unit
-forgotten = change _ { rooms = [], roomBring = Nothing, roomArmed = Nothing, roomCal = Nothing }
+forgotten = change _ { rooms = [], roomBring = Nothing, roomArmed = Nothing, roomCal = Nothing, roomMaster = Nothing }
 
 changeRoom :: String -> (RoomLink -> RoomLink) -> Flow Unit
 changeRoom name f = change \st -> st { rooms = map (\k -> if k.name == name then f k else k) st.rooms }
@@ -233,11 +247,15 @@ parseStatus line = case Array.uncons (String.split (Pattern " ") line) of
       , interruptedBy: one "interrupted-by"
       , focus: one "focus"
       , calibrating: one "calibrating" >>= calibration
+      , travel: Array.mapMaybe travelOf (many "travel")
       }
   _ -> Nothing
   where
   -- "kitchen:lab:12", and under zero when the room named first is the
   -- late one.
+  travelOf v = case split (Pattern ":") v of
+    [ room, ms ] -> Int.fromString ms <#> \n -> { room, ms: n }
+    _ -> Nothing
   calibration v = case split (Pattern ":") v of
     [ focus, room, ms ] -> Int.fromString ms <#> \travel -> { focus, room, travel }
     _ -> Nothing
@@ -414,11 +432,15 @@ calTo f at = do
       change _ { roomCal = Just c }
       tell g (calLine me c)
 
+-- | Done: back to the music, and with the time that was found in force
+-- | at once, on every room, so it is heard straight away. It lasts until
+-- | a room restarts; the line the pane printed is what makes it last.
 calEnded :: Flow Unit
 calEnded = do
   st <- gets _.state
-  when (isJust st.roomCal) do
+  for_ st.roomCal \c -> do
     change _ { roomCal = Nothing }
+    for_ (here st) \me -> when (c.seen && c.travel >= 0) (setTravel me c.other c.travel)
     for_ (leaderOf st) \g -> tell g "calibrate off"
 
 -- | The keep-alive's turn: ask again, and ask the clock again, since two
@@ -491,3 +513,158 @@ everywhere = do
   st <- gets _.state
   for_ (here st) \me ->
     for_ (Array.filter (\k -> k.name /= me) st.rooms) \k -> asked k.name ("follow " <> me)
+
+-- ---------------------------------------------------------------------
+-- The mixer: the master, a channel's timing, and the presets
+-- ---------------------------------------------------------------------
+
+-- | The rooms the master moves: the rooms sounding in this room's
+-- | group, or this room alone.
+mixOf :: State -> Array String
+mixOf st = case groupOf st of
+  [] -> maybe [] pure (here st)
+  g -> g
+
+-- | Where a room's level is, as this page shows it: what a hand here is
+-- | asking for, or else what its deck last said.
+levelNow :: RoomLink -> Maybe Int
+levelNow k = if not k.deckReady then Nothing else case k.wanted of
+  Just w -> Just w
+  Nothing -> k.level
+
+-- | THE MASTER IS THE LOUDEST ROOM OF THE GROUP, leader or follower.
+-- | It has no level of its own and nothing on any player knows of it:
+-- | it is that room's level, shown again, and moving it moves every
+-- | room of the group by the same number of decibels.
+masterOf :: State -> Maybe Int
+masterOf st = maximum (Array.mapMaybe (\n -> linkOf n st >>= levelNow) (mixOf st))
+
+-- | The master moved under a hand. The deck reads a level as
+-- | percent = 10^(dB/60), so the same number of decibels for every room
+-- | is the same ratio of their percents: each room goes to where it was
+-- | when the master was taken hold of, times how far the master has gone
+-- | from where it was then. Reckoned from the hold and not from the last
+-- | move, so rooms pushed to the floor and back come back where they
+-- | were. A room that was sounding is never taken all the way to nothing
+-- | by the master unless the master is.
+masterMoved :: String -> Flow Unit
+masterMoved raw = do
+  st <- gets _.state
+  for_ (Int.fromString raw) \v0 -> do
+    let
+      v = clamp 0 100 v0
+      held = case st.roomMaster of
+        Just h -> h
+        Nothing ->
+          { from: fromMaybe 0 (masterOf st)
+          , rooms: Array.mapMaybe (\n -> linkOf n st >>= \k -> levelNow k <#> \level -> { name: n, level }) (mixOf st)
+          }
+      goes level
+        | held.from <= 0 = v
+        | v <= 0 || level <= 0 = 0
+        | otherwise = clamp 1 100 (Int.round (Int.toNumber level * Int.toNumber v / Int.toNumber held.from))
+    change _ { roomMaster = Just held }
+    for_ held.rooms \r -> do
+      cur <- gets _.state
+      let
+        n = goes r.level
+      when ((linkOf r.name cur >>= _.wanted) /= Just n) do
+        changeRoom r.name _ { wanted = Just n }
+        emit (ToRoomDeck r.name ("level " <> show n))
+
+masterSettled :: Flow Unit
+masterSettled = do
+  st <- gets _.state
+  for_ st.roomMaster \h -> do
+    for_ h.rooms \r -> changeRoom r.name _ { wanted = Nothing }
+    change _ { roomMaster = Nothing }
+
+-- | The travel times a group's leader has in force, and the room they
+-- | are reckoned to.
+timingOf :: State -> Maybe { leader :: String, focus :: String, travel :: Array { room :: String, ms :: Int } }
+timingOf st = do
+  leader <- leaderOf st
+  s <- linkOf leader st >>= _.status
+  focus <- s.focus
+  pure { leader, focus, travel: s.travel }
+
+-- | Tell every room a travel time. Every room is told, not only the
+-- | leader, so whichever room leads next has it too.
+setTravel :: String -> String -> Int -> Flow Unit
+setTravel focus room ms = do
+  st <- gets _.state
+  for_ st.rooms \k -> tell k.name ("travel " <> focus <> " " <> room <> " " <> show (clamp 0 5000 ms))
+
+-- | A channel's timing nudged: the time that room's sound takes to
+-- | reach the focus, a few milliseconds more or less, in force at once.
+-- | The leader's status is changed here as well, so two quick presses
+-- | count as two.
+timingNudged :: String -> Int -> Flow Unit
+timingNudged room by = do
+  st <- gets _.state
+  for_ (timingOf st) \t -> when (room /= t.focus) do
+    let
+      was = maybe 0 _.ms (Array.find (\x -> x.room == room) t.travel)
+      ms = clamp 0 5000 (was + by)
+      travel = Array.snoc (Array.filter (\x -> x.room /= room) t.travel) { room, ms }
+    changeRoom t.leader \k -> k { status = map (_ { travel = travel }) k.status }
+    setTravel t.focus room ms
+
+presetsRead :: Array Preset -> Flow Unit
+presetsRead ps = change _ { roomPresets = ps }
+
+presetNamed :: String -> Flow Unit
+presetNamed name = change _ { roomPresetName = name }
+
+-- | The mix as it stands, under the name typed: every room's level that
+-- | is known, and the travel times this room's group has in force. Kept
+-- | in this browser. A name already taken is replaced.
+presetSaved :: Flow Unit
+presetSaved = do
+  st <- gets _.state
+  let
+    name = trim st.roomPresetName
+  when (name /= "") do
+    let
+      levels = Array.mapMaybe (\k -> levelNow k <#> \level -> { room: k.name, level }) st.rooms
+      travel = case timingOf st of
+        Just t -> map (\x -> { focus: t.focus, room: x.room, ms: x.ms }) (Array.filter (\x -> x.room /= t.focus) t.travel)
+        Nothing -> []
+      ps = Array.snoc (Array.filter (\p -> p.name /= name) st.roomPresets) { name, levels, travel }
+    change _ { roomPresets = ps, roomPresetName = "", roomPresetShown = Just name }
+    emit (SavePresets ps)
+
+-- | Recall a mix. Every room it names is sent to its level over
+-- | Kissaten mode's fade and along its glide, as this room's deck has
+-- | them, whether or not the mode is on, so the rooms set out together
+-- | and arrive together. Its travel times are in force at once.
+presetRecalled :: Boolean -> String -> Flow Unit
+presetRecalled declared name = do
+  st <- gets _.state
+  let
+    pool = if declared then fromMaybe [] (st.caps >>= _.multiroom <#> _.presets) else st.roomPresets
+  for_ (Array.find (\p -> p.name == name) pool) \p -> do
+    for_ p.levels \l -> for_ (linkOf l.room st) \k -> when k.deckReady
+      (emit (ToRoomDeck l.room ("sweep " <> show (clamp 0 100 l.level) <> " " <> show st.kiss.fade <> " " <> st.kiss.glide)))
+    for_ p.travel \t -> setTravel t.focus t.room t.ms
+
+presetDropped :: String -> Flow Unit
+presetDropped name = do
+  st <- gets _.state
+  let
+    ps = Array.filter (\p -> p.name /= name) st.roomPresets
+  change _ { roomPresets = ps, roomPresetShown = if st.roomPresetShown == Just name then Nothing else st.roomPresetShown }
+  emit (SavePresets ps)
+
+presetShown :: String -> Flow Unit
+presetShown name = change \s -> s { roomPresetShown = if s.roomPresetShown == Just name then Nothing else Just name }
+
+-- | A preset as the declaration that makes it every browser's.
+presetNix :: Preset -> String
+presetNix p = joinWith "\n"
+  ( [ "services.nixtune.multiroom.presets." <> show p.name <> " = {"
+    , "  levels = { " <> joinWith " " (map (\l -> l.room <> " = " <> show l.level <> ";") p.levels) <> " };"
+    ]
+      <> (if Array.null p.travel then [] else [ "  acoustics = { " <> joinWith " " (map (\t -> t.focus <> "." <> t.room <> " = " <> show t.ms <> ";") p.travel) <> " };" ])
+      <> [ "};" ]
+  )

@@ -216,6 +216,22 @@ spec = do
       let (_, es') = conducted kitchen (kitchenFollowingLab <> [(1000, req 5 (ReqHold lab)), (3000, Tick)])
       [a | Act a@(AskHold _) <- last es'] `shouldBe` []
       [p | p@(Probe _) <- last es'] `shouldBe` []
+    it "retimes a channel while the group plays, and goes back to the declared time" $ do
+      let delaysOf es = [d | SendDelays d <- concat es]
+          (base, _) = conducted lab labHoldingKitchen
+          (st, es) = conducted lab (labHoldingKitchen <> [(1000, req 6 (ReqTravel lab kitchen (Just (Millis 40))))])
+          own = Map.findWithDefault (Millis 0) lab (travelInForce base)
+      travelInForce st `shouldBe` Map.fromList [(kitchen, Millis 40), (lab, own)]
+      -- The far room plays early by its travel time less the focus
+      -- room's own; the focus room plays last.
+      last (delaysOf es) `shouldBe` Map.fromList [(kitchen, Millis (40 - (let Millis o = own in o))), (lab, Millis 0)]
+      let (st', _) = conducted lab (labHoldingKitchen <> [(1000, req 6 (ReqTravel lab kitchen (Just (Millis 40)))), (2000, req 7 (ReqTravel lab kitchen Nothing))])
+      trims st' `shouldBe` Map.empty
+      travelInForce st' `shouldBe` travelInForce base
+      appliedDelays st' `shouldBe` appliedDelays base
+    it "takes a timing while alone and uses it when it next leads" $ do
+      let (st, _) = conducted lab ([(0, req 1 (ReqTravel lab kitchen (Just (Millis 25))))] <> map (\(t, e) -> (t + 10, e)) labHoldingKitchen)
+      Map.lookup kitchen (travelInForce st) `shouldBe` Just (Millis 25)
     it "does not hush for AirPlay, which cuts in at once" $ do
       let (_, es) = conducted lab (labHoldingKitchen <> [(1000, req 3 (ReqInterruptionStarts AirPlay))])
       [a | Act a <- last es, a == Hush] `shouldBe` []

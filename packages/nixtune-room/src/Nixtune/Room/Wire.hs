@@ -75,6 +75,9 @@ data WireStatus = WireStatus
   , wsInterruptedBy :: Maybe Interrupter
   , wsFocus :: Maybe RoomName
   , wsCalibrating :: Maybe (RoomName, RoomName, Millis)
+  , wsTravel :: [(RoomName, Millis)]
+  -- ^ For a room that leads: each room of its group and the travel time
+  -- in force from that room to the focus, declared or set.
   -- ^ The focus room, the other room, and how many milliseconds before
   -- the focus room's click the other's leaves its speakers.
   }
@@ -119,6 +122,15 @@ parseCommand line = case Text.words line of
   ["player-output", "closed"] -> Right (CmdPlayerOutput False)
   ["clock"] -> Right CmdClock
   ["calibrate", "off"] -> req ReqCalibrateOff
+  ["travel", f, o, "declared"] -> do
+    focus <- room f
+    other <- room o
+    req (ReqTravel focus other Nothing)
+  ["travel", f, o, ms] -> do
+    focus <- room f
+    other <- room o
+    travel <- millis ms
+    req (ReqTravel focus other (Just travel))
   ["calibrate", f, o, ms] -> do
     focus <- room f
     other <- room o
@@ -147,6 +159,7 @@ renderRequest = \case
   ReqInterruptionEnds w -> "interruption-ends " <> interrupterWord w
   ReqCalibrate f o (Millis ms) -> Text.unwords ["calibrate", roomNameText f, roomNameText o, Text.pack (show ms)]
   ReqCalibrateOff -> "calibrate off"
+  ReqTravel f o t -> Text.unwords ["travel", roomNameText f, roomNameText o, maybe "declared" (\(Millis ms) -> Text.pack (show ms)) t]
 
 renderCommand :: Command -> Text
 renderCommand = \case
@@ -182,6 +195,7 @@ renderStatus s =
     , "interrupted-by=" <> maybe "-" interrupterWord (wsInterruptedBy s)
     , "focus=" <> one (wsFocus s)
     , "calibrating=" <> maybe "-" (\(f, o, Millis ms) -> Text.intercalate ":" [roomNameText f, roomNameText o, Text.pack (show ms)]) (wsCalibrating s)
+    , "travel=" <> (if null (wsTravel s) then "-" else Text.intercalate "," [roomNameText r <> ":" <> Text.pack (show ms) | (r, Millis ms) <- wsTravel s])
     ]
   where
     one = maybe "-" roomNameText
@@ -205,6 +219,11 @@ parseStatus line = case Text.words line of
     wsFocus <- optional room =<< get "focus"
     -- Absent from a room still running the build before calibration.
     wsCalibrating <- maybe (Right Nothing) (optional calibrating) (Map.lookup "calibrating" kv)
+    -- Absent from a room still running the build before the mixer.
+    wsTravel <- case Map.lookup "travel" kv of
+      Nothing -> Right []
+      Just "-" -> Right []
+      Just v -> traverse travelOf (Text.splitOn "," v)
     pure WireStatus {..}
   _ -> Left ("not a status line: " <> Text.take 80 line)
   where
@@ -217,6 +236,9 @@ parseStatus line = case Text.words line of
       | v == "-" = Right Set.empty
       | otherwise = Set.fromList <$> traverse room (Text.splitOn "," v)
     word ws v = if v `elem` ws then Right v else Left ("unexpected value: " <> v)
+    travelOf v = case Text.splitOn ":" v of
+      [o, ms] | Just n <- readMaybe (Text.unpack ms), n >= 0 -> (,) <$> room o <*> pure (Millis n)
+      _ -> Left ("bad travel: " <> Text.take 60 v)
     calibrating v = case Text.splitOn ":" v of
       [f, o, ms] | Just n <- readMaybe (Text.unpack ms), n >= 0 -> (,,) <$> room f <*> room o <*> pure (Millis n)
       _ -> Left ("bad calibration: " <> Text.take 60 v)

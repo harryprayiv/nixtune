@@ -334,6 +334,48 @@ in
       '';
     };
 
+    presets = mkOption {
+      type = types.attrsOf (
+        types.submodule {
+          options = {
+            levels = mkOption {
+              type = types.attrsOf (types.ints.between 0 100);
+              default = { };
+              example = {
+                kitchen = 20;
+                lab = 35;
+              };
+              description = "The level each room goes to, 0 to 100, by room name. A room left out is left where it is.";
+            };
+            acoustics = mkOption {
+              type = types.attrsOf (types.attrsOf (types.ints.between 0 5000));
+              default = { };
+              example = {
+                kitchen.lab = 31;
+              };
+              description = "Travel times the mix puts in force when it is recalled, in the shape of multiroom.acoustics. They hold until a room restarts.";
+            };
+          };
+        }
+      );
+      default = { };
+      example = lib.literalExpression ''
+        {
+          "late" = {
+            levels = { kitchen = 12; lab = 9; };
+          };
+        }
+      '';
+      description = ''
+        Mixes the page's Rooms view offers by name, the same on every
+        room: a level for each room, and optionally travel times.
+        Recalling one sends every room it names to its level over
+        Kissaten mode's fade, along its glide. A mix can also be saved
+        from the page, in one browser, and the page prints the
+        declaration that puts it here.
+      '';
+    };
+
     streamFormat = mkOption {
       type = types.enum [
         "44100:24:2"

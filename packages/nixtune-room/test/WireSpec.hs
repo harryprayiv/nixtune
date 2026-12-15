@@ -21,6 +21,7 @@ genStatus =
     <*> oneof [pure Nothing, Just <$> arbitraryBoundedEnum]
     <*> maybeRoom
     <*> oneof [pure Nothing, Just <$> ((,,) <$> elements home <*> elements home <*> (Millis <$> chooseInt (0, 5000)))]
+    <*> oneof [pure [], traverse (\r -> (,) r . Millis <$> chooseInt (0, 5000)) home]
   where
     maybeRoom = oneof [pure Nothing, Just <$> elements home]
 
@@ -39,6 +40,7 @@ genReq =
     , ReqInterruptionEnds <$> arbitraryBoundedEnum
     , ReqCalibrate <$> elements home <*> elements home <*> (Millis <$> chooseInt (0, 5000))
     , pure ReqCalibrateOff
+    , ReqTravel <$> elements home <*> elements home <*> oneof [pure Nothing, Just . Millis <$> chooseInt (0, 5000)]
     ]
 
 spec :: Spec
@@ -65,7 +67,7 @@ spec = describe "line protocol" $ do
     parseCommand (renderCommand CmdClock) `shouldBe` Right CmdClock
   it "reads the status of a room built before calibration, which has no such field" $
     parseStatus "status room=lab intent=own source=- audience=kitchen suspended=- moved-to=- path=own-server interrupted-by=- focus=lab"
-      `shouldBe` Right (WireStatus lab "own" Nothing (Set.fromList [kitchen]) mempty Nothing "own-server" Nothing (Just lab) Nothing)
+      `shouldBe` Right (WireStatus lab "own" Nothing (Set.fromList [kitchen]) mempty Nothing "own-server" Nothing (Just lab) Nothing [])
   it "writes the status line the spec shows" $
-    renderStatus (WireStatus lab "own" Nothing (Set.fromList [kitchen]) mempty Nothing "own-server" Nothing (Just lab) (Just (lab, kitchen, Millis 9)))
-      `shouldBe` "status room=lab intent=own source=- audience=kitchen suspended=- moved-to=- path=own-server interrupted-by=- focus=lab calibrating=lab:kitchen:9"
+    renderStatus (WireStatus lab "own" Nothing (Set.fromList [kitchen]) mempty Nothing "own-server" Nothing (Just lab) (Just (lab, kitchen, Millis 9)) [(kitchen, Millis 31), (lab, Millis 0)])
+      `shouldBe` "status room=lab intent=own source=- audience=kitchen suspended=- moved-to=- path=own-server interrupted-by=- focus=lab calibrating=lab:kitchen:9 travel=kitchen:31,lab:0"

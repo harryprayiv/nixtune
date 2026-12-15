@@ -534,6 +534,14 @@ perform = case _ of
   RoomCalTravel raw -> clockMs >>= \at -> drive (Core.RoomCalMoved raw at)
   RoomCalNudge by -> clockMs >>= \at -> drive (Core.RoomCalNudged by at)
   RoomCalStop -> drive Core.RoomCalEnded
+  RoomMaster raw -> drive (Core.RoomMasterMoved raw)
+  RoomMasterDone -> drive Core.RoomMasterSettled
+  RoomTiming name by -> drive (Core.RoomTimingNudged name by)
+  RoomPresetName name -> drive (Core.RoomPresetNamed name)
+  RoomPresetSave -> drive Core.RoomPresetSaved
+  RoomPresetRecall declared name -> drive (Core.RoomPresetRecalled declared name)
+  RoomPresetDrop name -> drive (Core.RoomPresetDropped name)
+  RoomPresetShow name -> drive (Core.RoomPresetShown name)
 
 -- | The row of the queue that is playing, by its place on the page.
 playingRow :: State -> Maybe Int
@@ -665,6 +673,8 @@ run = case _ of
         liftEffect (WS.sendString r.socket line)
   Core.SaveLock on -> liftEffect (Lock.save on)
   Core.SaveLayout -> map _.browser core >>= (liftEffect <<< Layout.save)
+  Core.LoadPresets -> liftEffect Layout.restorePresets >>= \ps -> drive (Core.RoomPresetsRead ps)
+  Core.SavePresets ps -> liftEffect (Layout.savePresets ps)
   Core.SaveTable -> do
     st <- core
     liftEffect (Layout.saveProps { shown: st.props, widths: st.propWidths })

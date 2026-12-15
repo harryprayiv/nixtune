@@ -733,6 +733,10 @@ asked origin = \case
     forgetUnmuted
     journal ("level: " <> int p <> " over " <> int ms <> " ms")
     setTarget (Just (timedMs ms)) p
+  LevelShaped p ms g -> do
+    forgetUnmuted
+    journal ("level: " <> int p <> " over " <> int ms <> " ms, " <> glideName g)
+    setTarget (Just (Shaped g (fromIntegral (max 0 ms) / 1000))) p
   Mute ms -> do
     e <- get
     -- Muting a room that is already silent keeps what an earlier mute

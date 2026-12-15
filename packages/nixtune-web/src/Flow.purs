@@ -49,7 +49,7 @@ import Prelude
 
 import Control.Monad.State (State, gets, modify_)
 import Browse (Axis, Browser, TagValue)
-import Caps (Caps)
+import Caps (Caps, Preset)
 import Props as Props
 import Canon as Canon
 import Data.Array (length, null, snoc)
@@ -368,6 +368,19 @@ data Msg
   | RoomCalEnded
   | RoomCalBeat Int
   | RoomClock String Int Number Number String
+  -- The mixer. The master moved, and was let go. A channel's timing
+  -- nudged by so many ms. The presets: what the browser's store held,
+  -- the name typed, the mix saved, one recalled (true for one declared
+  -- in Nix), one dropped, one's declaration shown.
+  | RoomMasterMoved String
+  | RoomMasterSettled
+  | RoomTimingNudged String Int
+  | RoomPresetsRead (Array Preset)
+  | RoomPresetNamed String
+  | RoomPresetSaved
+  | RoomPresetRecalled Boolean String
+  | RoomPresetDropped String
+  | RoomPresetShown String
 
 -- | A press that is waiting for tracks: whether it plays, where they
 -- | go, which list they are of, and whether Kissaten mode orders them.
@@ -454,6 +467,10 @@ data Command
   -- browser's store, as the state now has it.
   | SaveLayout
   | SaveTable
+  -- Read the mixes saved in the browser's store (answered with
+  -- RoomPresetsRead), and write them.
+  | LoadPresets
+  | SavePresets (Array Preset)
 
 -- | The next state, whether it differs from the last, and what to do.
 -- | `changed` is false when the message altered nothing, so Main.drive

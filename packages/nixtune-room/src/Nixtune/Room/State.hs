@@ -115,6 +115,13 @@ data RoomState = RoomState
   -- ^ What this room's server last found wrong with a member's player
   -- while trying to hold it.
   , calibration :: Maybe Calibration
+  , travelInForce :: Map RoomName Millis
+  -- ^ While this room leads: each room of its group and the travel time
+  -- in force from it to the focus. What the mixer shows on a channel.
+  , trims :: Map RoomName (Map RoomName Millis)
+  -- ^ trims.<focus>.<room>: travel times set while the room runs, from
+  -- the mixer, laid over the declared acoustics. Gone at a restart: the
+  -- declaration is what lasts.
   }
   deriving stock (Eq, Show)
 
@@ -134,6 +141,8 @@ initialState name =
     , appliedDelays = Map.empty
     , faults = Map.empty
     , calibration = Nothing
+    , trims = Map.empty
+    , travelInForce = Map.empty
     }
 
 -- | What feeds the DAC.

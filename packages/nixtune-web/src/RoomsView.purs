@@ -1,9 +1,26 @@
--- | The Rooms view: one row per declared room, drawn from the last
--- | status that room's coordinator pushed and the level its deck last
--- | said, and under the rows the calibration of two rooms of a group.
--- | State in, markup out; Rooms performs what the controls name.
+-- | The Rooms view, drawn as a mixing board: one channel strip per
+-- | declared room, from the last status that room's coordinator pushed
+-- | and the level its deck last said; a master strip; the mixes that can
+-- | be recalled; and the calibration of two rooms of a group. State in,
+-- | markup out; Rooms performs what the controls name.
 -- |
--- | EVERY ROW SAYS WHAT THE ROOM IS, in one word, before anything it can
+-- | A STRIP, top to bottom: the room's name and what it is, its own
+-- | fader, its timing in the group (the time its sound is taken to need
+-- | to reach the focus room, which is how early it plays), and what it
+-- | can be asked to do.
+-- |
+-- | THE MASTER is the level of the loudest room of this room's group,
+-- | leader or follower, shown again on a strip of its own. Moving it
+-- | moves every room of the group by the same number of decibels. It is
+-- | on this view and nowhere else, so "the volume" anywhere else on the
+-- | page is always one room's own.
+-- |
+-- | A MIX is a level for each room and the group's timings, recalled
+-- | with one press: every room goes to its level over Kissaten mode's
+-- | fade, along its glide. A mix is declared in Nix, for every browser,
+-- | or saved in this one, which can show the declaration for it.
+-- |
+-- | EVERY STRIP SAYS WHAT THE ROOM IS, in one word, before anything it can
 -- | be asked to do:
 -- |
 -- |   Leader      its music is playing in other rooms too
@@ -59,7 +76,7 @@ import Halogen.HTML as HH
 import Halogen.HTML.Elements.Keyed as HK
 import Halogen.HTML.Events as HE
 import Halogen.HTML.Properties as HP
-import Rooms (ballDelay, groupOf, here, linkOf, sourceOf)
+import Rooms (ballDelay, groupOf, here, linkOf, masterOf, mixOf, presetNix, sourceOf)
 import Types (Action(..), RoomCal, RoomLink, RoomStatus, State, calLeast, calMost, clickMs)
 import Ui (classes, cls, iconSized)
 
@@ -73,11 +90,12 @@ roomsView st = case here st of
             , HH.div_
                 [ HH.div [ cls "panetitle" ] [ HH.text "Rooms" ]
                 , HH.div [ cls "panesub" ]
-                    [ HH.text ("This room is " <> me <> ". A leader's music plays in its followers, in time. Every row is what that room last reported, every fader is that room's own level, and every button is a request to one room.") ]
+                    [ HH.text ("This room is " <> me <> ". Each strip is a room: what it is, its own level, and its timing in the group. The master is the group's loudest room, and moving it moves every room of the group together.") ]
                 ]
             ]
         , if null st.rooms then HH.p [ cls "empty" ] [ HH.text "Connecting to the rooms." ]
-          else HH.ul [ cls "list rooms" ] (map row ordered)
+          else HH.div [ cls "board" ] (map strip ordered <> [ master me ])
+        , presets
         , calibration me
         ]
     ]
@@ -85,25 +103,30 @@ roomsView st = case here st of
     -- This room first, then the rest by name.
     ordered = Array.sortBy (\a b -> compare (a.name /= me) (b.name /= me) <> compare a.name b.name) st.rooms
     mine = linkOf me st >>= _.status
-    -- The leader of the group this room is playing in.
+    -- The leader of the group this room is playing in, and what it says.
     group = map sourceOf mine
-    row :: RoomLink -> H.ComponentHTML Action () m
-    row k =
-      HH.li [ classes ([ "song", "room" ] <> (if k.name == me then [ "current" ] else []) <> (if isJust k.status then [] else [ "past" ])) ]
-        [ HH.div [ cls "grow" ]
-            [ HH.div [ cls "title" ]
-                [ HH.text k.name
-                , maybe (HH.text "") (\s -> HH.span [ classes [ "tag", "role", roleClass s ] ] [ HH.text (role s) ]) k.status
-                , if k.name == me then HH.span [ cls "tag" ] [ HH.text "this room" ] else HH.text ""
-                , if map (_ == k.name) (group >>= \g -> linkOf g st >>= _.status >>= _.focus) == Just true then HH.span [ cls "tag focus" ] [ HH.text "focus" ] else HH.text ""
-                ]
-            , HH.div [ cls "line" ] [ HH.text (maybe "Not reachable. Trying again every few seconds." describe k.status) ]
-            , case k.note of
-                Just n -> HH.div [ cls "line warn" ] [ HH.text n ]
-                Nothing -> HH.text ""
+    leading = group >>= \g -> linkOf g st >>= _.status
+    focusRoom = leading >>= _.focus
+    mix = mixOf st
+
+    -- One room, as a channel of the board, top to bottom: its name and
+    -- what it is, its fader, its timing, and what it can be asked to do.
+    strip :: RoomLink -> H.ComponentHTML Action () m
+    strip k =
+      HH.div [ classes ([ "strip" ] <> (if k.name == me then [ "mine" ] else []) <> (if Array.elem k.name mix then [ "inmix" ] else []) <> (if isJust k.status then [] else [ "past" ])) ]
+        [ HH.div [ cls "striphead" ]
+            [ HH.div [ cls "stripname" ] [ HH.text k.name ]
+            , maybe (HH.span [ classes [ "tag", "role", "off" ] ] [ HH.text "Away" ]) (\s -> HH.span [ classes [ "tag", "role", roleClass s ] ] [ HH.text (role s) ]) k.status
+            , if focusRoom == Just k.name && Array.elem k.name mix then HH.span [ cls "tag focus" ] [ HH.text "focus" ] else HH.text ""
             ]
         , fader k
-        , HH.div [ cls "roombtns" ] (maybe [] (buttons k) k.status)
+        , timing k
+        , HH.div [ cls "stripline", HP.title (maybe "Not reachable. Trying again every few seconds." describe k.status) ]
+            [ HH.text (maybe "Not reachable." describe k.status) ]
+        , case k.note of
+            Just n -> HH.div [ cls "stripline warn" ] [ HH.text n ]
+            Nothing -> HH.text ""
+        , HH.div [ cls "stripbtns" ] (maybe [] (buttons k) k.status)
         ]
 
     -- The room's own level, on its own deck. Shown once the deck has
@@ -114,9 +137,10 @@ roomsView st = case here st of
         let
           shown = fromMaybe level k.wanted
         in
-          HH.label [ cls "roomlevel", HP.title (k.name <> "'s own level") ]
+          HH.label [ cls "slot", HP.title (k.name <> "'s own level") ]
             [ HH.input
-                [ HP.type_ InputRange
+                [ cls "vfader"
+                , HP.type_ InputRange
                 , HP.min 0.0
                 , HP.max 100.0
                 , HP.step (Step 1.0)
@@ -124,9 +148,100 @@ roomsView st = case here st of
                 , HE.onValueInput (RoomLevel k.name)
                 , HE.onValueChange (\_ -> RoomLevelDone k.name)
                 ]
-            , HH.span [ cls "roomlevelnum" ] [ HH.text (show shown) ]
+            , HH.span [ cls "slotnum" ] [ HH.text (show shown) ]
             ]
-      _ -> HH.text ""
+      _ -> HH.div [ cls "slot none" ] [ HH.span [ cls "slotnum" ] [ HH.text "no level" ] ]
+
+    -- The channel's timing: the time this room's sound takes to reach
+    -- the listening spot in the focus room, which is how early it
+    -- plays. Shown for the rooms of this room's group.
+    timing :: RoomLink -> H.ComponentHTML Action () m
+    timing k = case leading of
+      Just s | Array.elem k.name mix, Just f <- s.focus ->
+        let
+          ms = maybe 0 _.ms (Array.find (\t -> t.room == k.name) s.travel)
+        in
+          if k.name == f then HH.div [ cls "timing" ] [ HH.span [ cls "timingnum", HP.title ("The group's timing is centred on " <> f <> ": the other rooms play early by their times, and this one last") ] [ HH.text "focus" ] ]
+          else
+            HH.div [ cls "timing", HP.title (k.name <> "'s sound is taken to reach " <> f <> " in this long, so it plays this much early") ]
+              [ HH.button [ HP.title "One millisecond less", HE.onClick \_ -> RoomTiming k.name (-1) ] [ HH.text "-" ]
+              , HH.span [ cls "timingnum" ] [ HH.text (show ms <> " ms") ]
+              , HH.button [ HP.title "One millisecond more", HE.onClick \_ -> RoomTiming k.name 1 ] [ HH.text "+" ]
+              ]
+      _ -> HH.div [ cls "timing none" ] [ HH.span [ cls "timingnum" ] [ HH.text "-" ] ]
+
+    -- The master: the loudest room of this room's group, shown again.
+    master :: String -> H.ComponentHTML Action () m
+    master _ =
+      HH.div [ cls "strip master" ]
+        [ HH.div [ cls "striphead" ]
+            [ HH.div [ cls "stripname" ] [ HH.text "Master" ]
+            , HH.span [ cls "tag" ] [ HH.text (if Array.length mix > 1 then show (Array.length mix) <> " rooms" else "this room") ]
+            ]
+        , case masterOf st of
+            Just level ->
+              HH.label [ cls "slot", HP.title "The loudest room of the group. Moving it moves every room of the group by the same amount, so they keep their distances." ]
+                [ HH.input
+                    [ cls "vfader"
+                    , HP.type_ InputRange
+                    , HP.min 0.0
+                    , HP.max 100.0
+                    , HP.step (Step 1.0)
+                    , HP.value (show level)
+                    , HE.onValueInput RoomMaster
+                    , HE.onValueChange (\_ -> RoomMasterDone)
+                    ]
+                , HH.span [ cls "slotnum" ] [ HH.text (show level) ]
+                ]
+            Nothing -> HH.div [ cls "slot none" ] [ HH.span [ cls "slotnum" ] [ HH.text "no level" ] ]
+        , HH.div [ cls "timing none" ] [ HH.span [ cls "timingnum" ] [ HH.text (joinWith " + " mix) ] ]
+        ]
+
+    -- The mixes that can be recalled: those declared in Nix, which every
+    -- browser has, and those saved in this one.
+    presets :: H.ComponentHTML Action () m
+    presets =
+      let
+        declared = fromMaybe [] (st.caps >>= _.multiroom <#> _.presets)
+        chip isDeclared p =
+          HH.span [ cls "preset" ]
+            ( [ HH.button
+                  [ cls "recall"
+                  , HP.title ("Take every room to this mix over " <> show st.kiss.fade <> " ms, along the " <> st.kiss.glide <> " glide: " <> joinWith ", " (map (\l -> l.room <> " " <> show l.level) p.levels))
+                  , HE.onClick \_ -> RoomPresetRecall isDeclared p.name
+                  ]
+                  [ HH.text p.name ]
+              ]
+                <>
+                  ( if isDeclared then []
+                    else
+                      [ HH.button [ HP.title "Show the declaration that makes this mix every browser's", HE.onClick \_ -> RoomPresetShow p.name ] [ HH.text "nix" ]
+                      , HH.button [ HP.title ("Forget " <> p.name <> " in this browser"), HE.onClick \_ -> RoomPresetDrop p.name ] [ HH.text "x" ]
+                      ]
+                  )
+            )
+      in
+        HH.div [ cls "presets" ]
+          ( [ HH.div [ cls "panetitle" ] [ HH.text "Mixes" ]
+            , HH.div [ cls "presetrow" ]
+                ( map (chip true) declared <> map (chip false) st.roomPresets
+                    <>
+                      [ HH.span [ cls "preset new" ]
+                          [ HH.input
+                              [ HP.type_ InputText
+                              , HP.placeholder "Name this mix"
+                              , HP.value st.roomPresetName
+                              , HE.onValueInput RoomPresetName
+                              ]
+                          , HH.button [ HP.title "Keep every room's level as it is now, and this group's timings, under this name, in this browser", HE.onClick \_ -> RoomPresetSave ] [ HH.text "Save" ]
+                          ]
+                      ]
+                )
+            ]
+              <> case st.roomPresetShown >>= \n -> Array.find (\p -> p.name == n) st.roomPresets of
+                Just p -> [ HH.pre [ cls "calnix" ] [ HH.text (presetNix p) ] ]
+                Nothing -> []
+          )
 
     buttons :: RoomLink -> RoomStatus -> Array (H.ComponentHTML Action () m)
     buttons k s
@@ -222,7 +337,7 @@ roomsView st = case here st of
       , HH.div [ cls "line" ]
           [ HH.text
               ( if c.travel >= 0 then
-                  "When the two clicks are one, this is the time " <> c.other <> "'s sound takes to reach you here. Declare it, the same on every room:"
+                  "When the two clicks are one, this is the time " <> c.other <> "'s sound takes to reach you here. Done puts it in force at once, until a room restarts. To keep it, declare it, the same on every room:"
                 else
                   "Under zero means " <> here' <> "'s own sound is the late one, which a television or receiver on its output does. Measure again standing in " <> c.other <> ", then declare half the sum of the two numbers as the travel time both ways, and half their difference as the late room's outputDelay."
               )

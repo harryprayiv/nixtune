@@ -11,7 +11,7 @@ import Prelude
 
 import Browse (Axis, Browser, Widths, emptyBrowser, tagOf)
 import Canon (Fact, Sort)
-import Caps (Caps, Station)
+import Caps (Caps, Preset, Station)
 import Data.Array as Array
 import Control.Alt ((<|>))
 import Data.Maybe (Maybe(..), fromMaybe, isJust, maybe)
@@ -217,6 +217,9 @@ type RoomStatus =
   -- stands in, the other room, and how many milliseconds before the
   -- first room's click the other's leaves its speakers.
   , calibrating :: Maybe { focus :: String, room :: String, travel :: Int }
+  -- On a room that leads: each room of its group and the travel time in
+  -- force from it to the focus, in ms, declared or set from a mixer.
+  , travel :: Array { room :: String, ms :: Int }
   }
 
 -- | One room, as the Rooms view holds it: which socket its coordinator
@@ -676,6 +679,15 @@ type State =
   , roomTick :: Int
   -- A calibration this page is running, if one is.
   , roomCal :: Maybe RoomCal
+  -- The mixer's master while a hand is on it: where the loudest room
+  -- was when it was taken hold of, and where every room of the group
+  -- was, so the rooms keep their distances however far it is moved.
+  , roomMaster :: Maybe { from :: Int, rooms :: Array { name :: String, level :: Int } }
+  -- The presets saved in this browser, the name being typed for a new
+  -- one, and the preset whose declaration is shown.
+  , roomPresets :: Array Preset
+  , roomPresetName :: String
+  , roomPresetShown :: Maybe String
   }
 
 initial :: State
@@ -784,6 +796,10 @@ initial =
   , roomArmed: Nothing
   , roomTick: 0
   , roomCal: Nothing
+  , roomMaster: Nothing
+  , roomPresets: []
+  , roomPresetName: ""
+  , roomPresetShown: Nothing
   }
 
 data Action
@@ -998,6 +1014,18 @@ data Action
   | RoomCalTravel String
   | RoomCalNudge Int
   | RoomCalStop
+  -- The mixer: the master moved and let go, a channel's timing nudged
+  -- by so many milliseconds, and the presets: the name typed, the mix
+  -- as it stands saved under it, one recalled (true for one declared in
+  -- Nix), one of this browser's dropped, and one's declaration shown.
+  | RoomMaster String
+  | RoomMasterDone
+  | RoomTiming String Int
+  | RoomPresetName String
+  | RoomPresetSave
+  | RoomPresetRecall Boolean String
+  | RoomPresetDrop String
+  | RoomPresetShow String
 
 -- | The monad every handler and helper runs in.
 type M o m = H.HalogenM Whole Action () o m
@@ -1201,6 +1229,10 @@ ruleSticker = "nixtune.rule"
 -- | And the key for which properties the track table shows.
 propsKey :: String
 propsKey = "nixtune.props"
+
+-- | The key for the mixes saved from the Rooms view.
+presetsKey :: String
+presetsKey = "nixtune.presets"
 
 -- | The narrowest a dragged column goes, and what a drag leaves the
 -- | column that stretches, in pixels. The second is the 7rem of
