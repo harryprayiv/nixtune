@@ -210,7 +210,7 @@ playingButton st =
     , HP.title "Scroll to the track that is playing"
     , HE.onClick \_ -> ShowPlaying
     ]
-    [ icon "locate", HH.span_ [ HH.text "Now playing" ] ]
+    [ icon "locate" ]
 
 -- | Consume, the open mouth: each track leaves the queue once it has
 -- | played. It is what the queue does with what it has played, so it is
@@ -238,7 +238,7 @@ clearButton st =
     , HP.title (if armed then "Press again to clear the queue" else "Clear the queue")
     , HE.onClick \_ -> ClearQueue
     ]
-    [ HH.text (if armed then "Press again to clear" else "Clear queue") ]
+    [ HH.text (if armed then "Again to clear" else "Clear") ]
   where
   armed = isJust st.clearArmed
 

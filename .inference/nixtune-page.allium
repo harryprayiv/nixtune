@@ -4579,6 +4579,46 @@ deferred Nixtune.system             -- see: nixtune.allium
 --   being replaced, anything on a phone.
 --   Not decided. To be settled by porting the Queue view both ways and
 --   measuring on the 1080-row trial.
+-- P89  The queue and the library on a phone (2026-12-14). AMENDS P69's
+--      row at widths of 40rem and under, and the strips above both
+--      views at every width. Built. Looked at in a browser at 390 and
+--      1280 pixels wide against a pretend player with ten tracks;
+--      not yet used on a phone.
+--   SEEN BEFORE, at 390 pixels: a row of the queue was 77 to 199
+--   pixels tall and three fitted on the screen, because the handle, the
+--   tick box, the marks, the key, the length, remove and play shared
+--   one line and left the words a column 70 pixels wide to wrap in.
+--   a. A ROW ON A PHONE IS TWO LINES ON ONE GRID, every row 52 pixels:
+--        handle | tick | marks | title            |   time | key   | play
+--               |      |       | artist . album   | format | tempo |
+--      Nothing wraps; what does not fit ends in an ellipsis. The key is
+--      over the tempo and the length over the format, in the mono face,
+--      so each is a column down the queue. A lossless file's format is
+--      its figures alone (24/96), in the colour that says lossless or
+--      beyond CD. The rows are flat and ruled, with no gap between
+--      them. Ten rows fit where three did. The tick box stays (asked
+--      for the same day, after a first pass without it). The remove
+--      button is NOT drawn at this width: tick the row and press Remove
+--      in the bar over the list. A ticked row is tinted, with a bar at
+--      its left. The layout is CSS alone (layout.css); the row's markup
+--      is P69's, and a wide row is unchanged.
+--   b. ABOVE THE QUEUE. The lock is a padlock, open or shut, with no
+--      word; the button that scrolls to the playing track is its
+--      target icon with no word; Clear queue reads Clear, and armed,
+--      Again to clear. On a phone the queue's own heading and its
+--      instructions are not drawn (the switch beside them says Queue),
+--      a playlist's heading keeps its name and loses its instructions,
+--      and the bar of actions on ticked rows is one line that scrolls
+--      sideways.
+--   c. ABOVE THE LIBRARY. The search, the switches and the status are
+--      one strip (Library.libraryView, statusBar). Wide, it is one
+--      line where it was two. On a phone its controls are two lines
+--      where they were three: search, reset, select all or clear, add,
+--      play, where adds go; then artists or folders, the columns,
+--      lossless, the count, rescan. The filter in words is NOT drawn
+--      on a phone, and the count there reads "3 of 40" without
+--      "selected".
+
 
 --
 -- KnownIssue far_rows_are_one_height

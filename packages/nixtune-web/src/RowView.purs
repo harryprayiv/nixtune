@@ -34,7 +34,7 @@ import Halogen.HTML.Events as HE
 import Halogen.HTML.Properties as HP
 import Marks as Marks
 import Types (Action(..), State)
-import Ui (classes, cls, iconSized)
+import Ui (classes, cls, icon, iconSized)
 import Wheel as Wheel
 import WheelView as WheelView
 
@@ -158,7 +158,7 @@ lockButton st =
         )
     , HE.onClick \_ -> ToggleLock
     ]
-    [ HH.text (if st.locked then "Locked" else "Lock") ]
+    [ icon (if st.locked then "lock" else "unlock") ]
 
 -- | The bar over a list: every row ticked or none, and with rows
 -- | ticked, what can be done with them together. It stays at the top of
@@ -176,7 +176,7 @@ bulk st total queue =
           , HE.onClick \_ -> if all then ClearRows else PickAllRows
           ]
           [ iconSized "sm" (if all then "x" else "check") ]
-      , HH.span [ cls "count" ] [ HH.text (if n == 0 then "Tick rows to move or remove them together" else show n <> " selected") ]
+      , HH.span [ cls "count" ] [ HH.text (if n == 0 then "Select rows to move or remove them" else show n <> " selected") ]
       , HH.div [ cls "grow-space" ] []
       ]
         <>

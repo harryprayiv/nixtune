@@ -58,8 +58,12 @@ import Types (Action(..), BrowseMode(..), Dest(..), Divider(..), Role(..), State
 import Ui (classes, cls, gradeBadge, iconSized)
 import Web.Event.Event (EventType(..))
 
--- | The search row and the switches share one line where there is room,
--- | so the browser under them gets the height instead.
+-- | Everything above the browser is one strip, `libtop`: the search,
+-- | the switches, and for the tag browser what the library is showing
+-- | and what can be done with it (statusBar). On a wide screen it is one
+-- | line. On a phone its controls are laid out as two lines (layout.css,
+-- | THE LIBRARY'S TOP ON A PHONE), so the browser under it gets the
+-- | height.
 -- |
 -- | The search box filters: as it is typed, every column and the track
 -- | list narrow to what matches, and browsing carries on inside the
@@ -71,8 +75,8 @@ import Web.Event.Event (EventType(..))
 -- | beside the search only while there was text in it.
 libraryView :: forall m. State -> Array (H.ComponentHTML Action () m)
 libraryView st =
-  [ HH.div [ cls "libtop" ]
-      [ HH.form [ cls "search", HE.onSubmit Search ]
+  [ HH.div [ cls "libtop lib" ]
+      ( [ HH.form [ cls "search", HE.onSubmit Search ]
           [ HH.input
               [ HP.type_ HP.InputSearch
               , HP.placeholder "Filter by artist, album, title"
@@ -87,12 +91,16 @@ libraryView st =
               ]
               [ iconSized "sm" "reset" ]
           ]
-      , modeSwitch st
-      ]
+        , modeSwitch st
+        ]
+          <> case st.mode of
+            Tags -> [ statusBar st ]
+            Folders -> []
+      )
   , scanBanner st
   ]
     <> case st.mode of
-      Tags -> statusStrip st <> tagBrowser st
+      Tags -> [ statusNote st ] <> tagBrowser st
       Folders -> folderView st
 
 -- | How the library is being looked at.
@@ -658,22 +666,35 @@ destWords st = case st.dest of
   ToPlaylist n | st.role == Host -> "the playlist " <> n
   _ -> "the queue"
 
--- | What the library is showing and what can be done with it, in one
+-- | The last thing an add reported, under the strip. Always an element
+-- | here, empty and not drawn when there is nothing to say. If it came
+-- | and went, the browser after it would change position among its
+-- | siblings, the renderer would build a new browser, and the new track
+-- | list would sit at its top while the state still said where the old
+-- | one was scrolled to: the first add after scrolling left the list
+-- | showing blank space.
+statusNote :: forall m. State -> H.ComponentHTML Action () m
+statusNote st =
+  HH.p
+    ([ cls "note libnote" ] <> (if isJust st.libNote then [] else [ HP.style "display:none" ]))
+    [ HH.text (fromMaybe "" st.libNote) ]
+
+-- | What the library is showing and what can be done with it, in the
 -- | strip above the columns: the filter in words, how many songs it
--- | comes to, whether Kissaten mode is shaping adds, where adds go, the
--- | two buttons that add or play the lot, and the last thing an add
--- | reported. It stays in the same place whatever is chosen below it.
-statusStrip :: forall m. State -> Array (H.ComponentHTML Action () m)
-statusStrip st =
-  [ HH.div [ cls "row-actions trackhead status" ]
-      ( [ HH.span [ cls "crumb-static" ] [ HH.text (trackScope br) ]
-        , HH.span [ cls "count" ]
-            [ HH.text
-                ( if picked > 0 && allPicked t then "All " <> show total <> " selected"
-                  else if picked > 0 then show picked <> " of " <> show total <> " selected"
-                  else show total <> " songs"
-                )
-            ]
+-- | comes to, whether Kissaten mode is shaping adds, where adds go, and
+-- | the two buttons that add or play the lot. It stays in the same
+-- | place whatever is chosen below it.
+statusBar :: forall m. State -> H.ComponentHTML Action () m
+statusBar st =
+  HH.div [ cls "row-actions trackhead status" ]
+      ( [ HH.span [ cls "crumb-static", HP.title (trackScope br) ] [ HH.text (trackScope br) ]
+        , -- The last word is not drawn on a phone, where the strip is
+          -- two short lines (layout.css).
+          HH.span [ cls "count" ]
+            ( if picked > 0 && allPicked t then [ HH.text ("All " <> show total), HH.span [ cls "said" ] [ HH.text " selected" ] ]
+              else if picked > 0 then [ HH.text (show picked <> " of " <> show total), HH.span [ cls "said" ] [ HH.text " selected" ] ]
+              else [ HH.text (show total <> " songs") ]
+            )
         , HH.div [ cls "grow-space" ] []
         ]
           <> (if st.albumMode then [ HH.span [ cls "savedchip albumchip", HP.title "Kissaten mode is on (the disc in the bar below): adds go in as whole albums, each track once, its best copy, in playing order" ] [ iconSized "sm" "album" ] ] else [])
@@ -681,18 +702,6 @@ statusStrip st =
           <> destSelect
           <> bulk
       )
-  ]
-    -- The note is always an element here, empty and not drawn when
-    -- there is nothing to say. If it came and went, the browser after
-    -- it would change position among its siblings, the renderer would
-    -- build a new browser, and the new track list would sit at its top
-    -- while the state still said where the old one was scrolled to:
-    -- the first add after scrolling left the list showing blank space.
-    <>
-      [ HH.p
-          ([ cls "note libnote" ] <> (if isJust st.libNote then [] else [ HP.style "display:none" ]))
-          [ HH.text (fromMaybe "" st.libNote) ]
-      ]
   where
   br = st.browser
   t = br.tracks

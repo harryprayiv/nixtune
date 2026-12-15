@@ -118,7 +118,7 @@ button.rescan.busy .i { animation: turn 1.4s linear infinite; color: var(--tui-l
 .mix.off { box-shadow: inset 0 0 0 1px var(--tui-ink-3); }
 /* A phone has no room for both: a row whose key is known shows the key
    in place of the file badge, and no tempo. */
-@media (max-width: 40rem) { .pane .list .bpm { display: none; } .keycell { width: auto; } .keycell:empty { display: none; } .pane .list li.song:has(.keychip) > .fmt { display: none; } }
+
 
 /* Wide: one line a row, in three cells that are cut short where they do
    not fit and never wrapped, so every row is the same height and a
@@ -130,4 +130,148 @@ button.rescan.busy .i { animation: turn 1.4s linear infinite; color: var(--tui-l
   .pane .list .words .title, .pane .list .words .c-artist, .pane .list .words .c-album { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-wrap: nowrap; }
   .pane .list .words .c-artist, .pane .list .words .c-album { font-size: .84rem; color: var(--tui-ink-2); }
   .pane .list li.past .words .c-artist, .pane .list li.past .words .c-album { opacity: .7; }
+}
+/* ---------------------------------------------------------------------
+   THE LIBRARY'S TOP (Library.libraryView): one strip, `libtop lib`,
+   holding the search, the switches and the status.
+
+   Wide, it is one line: the search, the switches, then the status
+   taking what is left, with the rescan button at the far right.
+
+   ON A PHONE the three groups are taken apart (display: contents) and
+   their controls laid out as two lines:
+
+     search ...................... reset | select all | add to | add, play
+     artists/folders | columns | lossless ............. count | rescan
+
+   The filter in words is not drawn at this width: the columns under it
+   show what is chosen, and the count says how much it comes to. */
+.libtop.lib { gap: .5rem .75rem; }
+.libtop.lib > .search { flex: 0 1 20rem; }
+.libtop.lib > .modeswitch { flex: 0 1 auto; }
+.libtop.lib > .modeswitch > .grow-space { display: none; }
+.libtop.lib > .trackhead.status { flex: 1 1 20rem; min-width: 0; flex-wrap: nowrap; padding: 0; }
+.libtop.lib > .trackhead.status .crumb-static { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.libtop.lib > .trackhead.status .count { flex: none; }
+@media (max-width: 40rem) {
+  .libtop.lib { gap: .35rem .35rem; align-items: center; }
+  .libtop.lib > .search, .libtop.lib > .modeswitch, .libtop.lib > .trackhead.status { display: contents; }
+  .libtop.lib::before { content: ""; order: 20; flex: 0 0 100%; height: 0; }
+  .libtop.lib .search input { order: 1; flex: 1 1 4rem; min-width: 3.4rem; padding-top: .4rem; padding-bottom: .4rem; font-size: .9rem; }
+  .libtop.lib .search .reset { order: 2; }
+  .libtop.lib .trackhead.status > button { order: 4; }
+  .libtop.lib .trackhead.status > button.ghost { order: 3; }
+  /* With rows selected the clear button is there, and select all gives
+     it its place. */
+  .libtop.lib .trackhead.status > button.ghost:has(~ button.ghost) { display: none; }
+  .libtop.lib .trackhead.status > .count .said { display: none; }
+  .libtop.lib .trackhead.status > .dest { order: 5; flex: 0 1 6.2rem; min-width: 5rem; }
+  .libtop.lib .trackhead.status > .dest select { padding-top: .4rem; padding-bottom: .4rem; font-size: .85rem; width: 100%; }
+  .libtop.lib .modeswitch > .seg { order: 21; }
+  .libtop.lib .modeswitch > .seg.cols { order: 22; }
+  .libtop.lib .modeswitch > .mode { order: 23; }
+  .libtop.lib .trackhead.status > .count { order: 24; margin-left: auto; font-size: .66rem; white-space: nowrap; }
+  .libtop.lib .modeswitch > .rescan { order: 26; padding: .25rem; flex: none; }
+  .libtop.lib .trackhead.status > .crumb-static, .libtop.lib .trackhead.status > .grow-space { display: none; }
+  .libtop.lib .segbtn { padding: .36rem .42rem; font-size: .78rem; }
+  .libtop.lib .seg.cols .segbtn { padding: .36rem .36rem; }
+  .libtop.lib .modeswitch > .mode { padding: .36rem .4rem; }
+  .libtop.lib button.glyph, .libtop.lib .reset, .libtop.lib .trackhead.status > button { padding: .4rem .55rem; flex: none; }
+}
+
+/* ---------------------------------------------------------------------
+   A ROW ON A PHONE (Page.queueView, PlaylistView, RowView).
+
+   Two lines, every row the same height, on a grid every row shares,
+   so each kind of fact is a column the eye can run down:
+
+     handle | tick | marks | title .........  |   time | key   | play
+            |      |       | artist · album   | format | tempo |
+
+   The words have the width of both lines. Right of them are two narrow
+   columns of figures in the mono face: how long and what it is made
+   of, then the pair a mix is chosen by, the key as a block of its
+   colour on the Camelot wheel with the tempo under it. A lossless
+   file's format is its figures alone, 24/96, in the colour that says
+   lossless or beyond CD; the word FLAC adds nothing the colour does
+   not say. Nothing wraps: what does not fit ends in an ellipsis and
+   is whole in the row's tooltip.
+
+   The rows are flat and ruled, not cards: a hairline between them and
+   no gaps, which is where most of the height went. The playlists a
+   track is in are a strip at the row's left edge. A selected row is
+   tinted with a bar at its left. The remove button is not drawn at
+   this width: tick the row and press Remove in the bar above the
+   list. */
+@media (max-width: 40rem) {
+  /* Only a list of tracks: the saved playlists' own rows are not these. */
+  .pane .list:has(> li.song > .words) { gap: 0; border-top: 1px solid var(--line); }
+  .pane .list li.song:has(> .words) {
+    display: grid;
+    grid-template-columns: auto auto auto minmax(0, 1fr) 2.85rem 2.55rem auto;
+    grid-template-rows: 1.4rem 1.2rem;
+    align-items: center;
+    column-gap: .35rem;
+    row-gap: 0;
+    padding: .3rem 0;
+    border: 0;
+    border-bottom: 1px solid var(--line);
+    border-radius: 0;
+    position: relative;
+  }
+  .pane .list li.song:has(> .words):not(.playhead):not(.held):not(:has(> input:checked)) { background: transparent; }
+  .pane .list li.song.far { display: block; padding: 0; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; }
+  .pane .list li.song:has(> .words) > .grip { grid-column: 1; grid-row: 1 / 3; width: 1.45rem; height: 2.6rem; }
+  .pane .list li.song:has(> .words) > .grip .i { width: 1rem; height: 1rem; opacity: .5; }
+  /* The tick box keeps its own column: it is how rows are chosen, and
+     a press on the words ticks it too. */
+  .pane .list li.song:has(> .words) > input[type=checkbox] { grid-column: 2; grid-row: 1 / 3; width: 1.3rem !important; height: 1.3rem !important; margin: 0 !important; accent-color: var(--accent); }
+  /* The marks: RowView.marks, a span of bars, drawn as the row's edge. */
+  .pane .list li.song:has(> .words) > span:not([class]) { grid-column: 3; grid-row: 1 / 3; padding: .1rem 0 !important; min-width: 5px !important; gap: 1px !important; }
+  .pane .list li.song:has(> .words) > span:not([class]) > span { width: 3px !important; border-radius: 1px !important; }
+  .pane .list li.song:has(> .words) > .words { display: contents; }
+  .pane .list .words .title { grid-column: 4; grid-row: 1; font-size: .92rem; line-height: 1.4rem; font-weight: 550; letter-spacing: -.005em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-wrap: nowrap; }
+  .pane .list .words .line { grid-column: 4; grid-row: 2; font-size: .75rem; line-height: 1.2rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-wrap: nowrap; }
+  .pane .list li.song:has(> .words) > .time { grid-column: 5; grid-row: 1; justify-self: end; font: .72rem var(--mono); color: var(--tui-ink-2, var(--muted)); font-variant-numeric: tabular-nums; }
+  .pane .list li.song:has(> .words) > .fmt { grid-column: 5; grid-row: 2; justify-self: end; font-size: .62rem; line-height: 1.2rem; padding: 0; border: 0; background: none; box-shadow: none; letter-spacing: .02em; }
+  .pane .list li.song:has(> .words) > .fmt::before, .pane .list li.song:has(> .words) > .fmt::after { content: none; display: none; }
+  .pane .list li.song:has(> .words) > .fmt.hires { color: var(--hires); }
+  .pane .list li.song:has(> .words) > .fmt.lossless { color: var(--ok); }
+  .pane .list li.song:has(> .words) > .fmt:has(.figs) { font-size: 0; }
+  .pane .list li.song:has(> .words) > .fmt .figs, .pane .list li.song:has(> .words) > .fmt.hires .figs { display: inline; margin: 0; font-size: .64rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .pane .list li.song:has(> .words) > .keycell { grid-column: 6; grid-row: 1; width: auto; justify-content: flex-end; gap: .2rem; }
+  .pane .list li.song:has(> .words) > .keycell .keychip { min-width: 1.8rem; padding: 0 .2rem; font-size: .64rem; line-height: 1.5; border-radius: 3px; }
+  .pane .list li.song:has(> .words) > .keycell .mix { width: .34rem; height: .34rem; }
+  .pane .list li.song:has(> .words) > .bpm { grid-column: 6; grid-row: 2; width: 1.8rem; justify-self: end; text-align: center; font: .64rem var(--mono); font-variant-numeric: tabular-nums; }
+  .pane .list li.song:has(> .words) > .icon-btn { display: none; }
+  .pane .list li.song:has(> .words) > .icon-btn:last-child, .pane .list li.song:has(> .words) > .veto { display: flex; grid-column: 7; grid-row: 1 / 3; align-self: stretch; width: 2.5rem; margin: -.3rem 0 -.3rem .05rem !important; padding: 0 !important; border-left: 1px solid var(--line) !important; border-radius: 0 !important; }
+  /* Selected: the whole row takes the accent, with a bar at its left. */
+  .pane .list li.song:has(> .words):has(> input:checked):not(.playhead) { background: color-mix(in srgb, var(--accent) 20%, transparent); }
+  .pane .list li.song:has(> .words):has(> input:checked) { box-shadow: inset 3px 0 0 var(--accent); }
+  .pane .list li.current { box-shadow: inset 3px 0 0 var(--tone, var(--accent)); }
+  .pane .list li.past .title { text-decoration: none; }
+  .pane .list li.past { opacity: .45; }
+  .pane .list li.held { box-shadow: 0 10px 26px rgba(0, 0, 0, .45); }
+
+  /* Above the list. The switch between the queue and the playlists is
+     one line and says which is open, so the queue's own heading is not
+     drawn at this width; a playlist's keeps its name and loses its
+     instructions. The bar over the list is one short line. */
+  .modeswitch { flex-wrap: nowrap; gap: .3rem; }
+  .modeswitch .segbtn { white-space: nowrap; padding: .38rem .45rem; font-size: .8rem; }
+  .modeswitch .mode { flex: none; padding: .38rem .5rem; min-width: 2.35rem; font-size: .8rem; display: inline-flex; align-items: center; justify-content: center; }
+  .modeswitch .mode.clear { margin-left: auto; }
+  .modeswitch .mode .i { width: 1.15rem; height: 1.15rem; }
+  .pane-queue > .panehead { display: none; }
+  .pane-saved .panehead { align-items: center; }
+  .pane-saved .panesub { display: none; }
+  .pane { gap: .4rem; }
+  .pane .search input, .pane .search button { padding-top: .4rem; padding-bottom: .4rem; font-size: .9rem; }
+  .pane .row-actions { padding: 0 !important; gap: .25rem; min-height: 2rem; flex-wrap: nowrap; justify-content: flex-start; overflow-x: auto; scrollbar-width: none; }
+  .pane .row-actions::-webkit-scrollbar { display: none; }
+  .pane .row-actions > * { flex: none; }
+  .pane .row-actions .grow-space { display: none; }
+  .pane .row-actions button { padding: .28rem .5rem; font-size: .78rem; white-space: nowrap; }
+  .pane .row-actions .count { font-size: .66rem; }
+  .pane .row-actions button.ghost { padding: .25rem .45rem; }
 }
