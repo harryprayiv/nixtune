@@ -142,6 +142,11 @@ body r want =
         <> whole "to" r.to
         <> flag "lossless" r.lossless
         <> flag "identified" r.identified
+        -- No file the catalog doubts is the recording its tags say: a
+        -- concert tagged as the studio take is in no mix. A catalog
+        -- from before it checked anything does not know the line and
+        -- leaves nothing out.
+        <> [ "sure\t1" ]
         <> flag "once" r.once
         <> whole "bpm_from" r.bpmFrom
         <> whole "bpm_to" r.bpmTo

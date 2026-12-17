@@ -16,6 +16,10 @@
 -- | needed to play music: with no catalog, or a silent one, album mode
 -- | orders from tags alone, as it did before there was a catalog.
 -- |
+-- | The catalog also judges whether each file is the recording its tags
+-- | say (`doubted`). Album order leaves out the files it doubts, and a
+-- | smart playlist asks for none of them (Rule.body, `sure`).
+-- |
 -- | The Library's track list is the catalog's too (`query`): one row
 -- | for each sound, in whatever order a heading asks for, with more
 -- | about each file than MPD's listing carries (`Fact`). With no
@@ -25,6 +29,9 @@ module Canon
   , Ids
   , Filed
   , ask
+  , doubted
+  , parseDoubted
+  , isDoubted
   , idsOf
   , parse
   , uncopy
@@ -48,7 +55,7 @@ import Affjax.Web as AX
 import Data.Array as Array
 import Data.Either (Either(..))
 import Data.Int as Int
-import Data.Maybe (Maybe(..), fromMaybe)
+import Data.Maybe (Maybe(..), fromMaybe, maybe)
 import Data.Number as Number
 import Data.String (Pattern(..), Replacement(..), joinWith, replaceAll, split)
 import Data.String as String
@@ -78,7 +85,9 @@ data Answer
   -- It names one, and it did not answer.
   | Silent
   -- The rows it has, sorted by file. A file it has not read has none.
-  | Known (Array Filed)
+  -- And the files of those asked about that it doubts are the
+  -- recordings their tags say (`doubted`), sorted.
+  | Known (Array Filed) (Array String)
 
 -- | How long the page waits for the catalog, in milliseconds. The
 -- | host's nginx gives up on the catalog sooner than this
@@ -104,13 +113,50 @@ post url body = do
     _ -> Nothing
 
 -- | Ask about these files. Never fails: no answer is `Silent`.
+-- |
+-- | Two questions: which release each file is from, and which of the
+-- | files the catalog doubts. The second is asked only when the first
+-- | was answered.
 ask :: Maybe String -> Array String -> Aff Answer
 ask Nothing _ = pure NoCatalog
 ask (Just path) files = do
   r <- post (path <> "/v1/tracks") (joinWith "\n" files)
-  pure $ case r of
-    Just body -> Known (parse body)
-    Nothing -> Silent
+  case r of
+    Just body -> Known (parse body) <$> doubted path files
+    Nothing -> pure Silent
+
+-- | Which of these files the catalog doubts are the recordings their
+-- | tags say: a concert tagged as the studio take, a file cut short
+-- | (nixtune-catalog, Verdict, the verdict `suspect`). Sorted. None
+-- | when the catalog does not answer, which is also what a catalog from
+-- | before it checked anything does: it has no such question.
+doubted :: String -> Array String -> Aff (Array String)
+doubted path files = map (maybe [] parseDoubted) (post (path <> "/v1/suspect") (joinWith "\n" files))
+
+-- | The reply: a line a file, the path alone, in COPY's text format.
+parseDoubted :: String -> Array String
+parseDoubted body = Array.sort (Array.mapMaybe row (split (Pattern "\n") body))
+  where
+  row line = case map uncopy (split (Pattern "\t") line) of
+    [ Just file ] | file /= "" -> Just file
+    _ -> Nothing
+
+-- | Whether a file is among the sorted files the catalog doubts.
+isDoubted :: Array String -> String -> Boolean
+isDoubted files file = go 0 (Array.length files - 1)
+  where
+  go lo hi
+    | lo > hi = false
+    | otherwise =
+        let
+          mid = (lo + hi) / 2
+        in
+          case Array.index files mid of
+            Nothing -> false
+            Just f -> case compare file f of
+              EQ -> true
+              LT -> go lo (mid - 1)
+              GT -> go (mid + 1) hi
 
 -- | The catalog's reply: a line a file, seven fields between tabs, in
 -- | PostgreSQL's COPY text format. A line of any other shape is left

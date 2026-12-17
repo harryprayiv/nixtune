@@ -4619,6 +4619,44 @@ deferred Nixtune.system             -- see: nixtune.allium
 --      on a phone, and the count there reads "3 of 40" without
 --      "selected".
 
+-- P90  A file the catalog doubts is in no album and no mix
+--      (2026-12-17). AMENDS P39a and the smart playlists. Built. The
+--      core's cases pass; not yet used on a player.
+--   WHY. The owner's library was tagged by a program that gave concert
+--   recordings the ids and names of the studio takes of the same songs.
+--   An album queued in Kissaten mode was then half concerts. The
+--   catalog now judges every file (nixtune-catalog.allium rule Judge),
+--   and `suspect` is its word for one a witness disagrees with.
+--   a. ALBUM ORDER. After the catalog has said which releases the
+--      tracks are (P39a), it is asked which of them it doubts (POST
+--      <catalogPath>/v1/suspect, the same file names). Those files are
+--      taken out before anything is ordered, so one is never the copy
+--      chosen for a track and never a track of its own. The note ends
+--      with how many: "2 files were left out: the catalog doubts they
+--      are the recordings their tags say." When every file asked for is
+--      doubted nothing is sent and the note says that alone.
+--   b. A SMART PLAYLIST always asks with `sure 1` (Rule.body), so the
+--      catalog leaves doubted files out of the result, and out of the
+--      choosing between copies. "More like this" is a rule and is
+--      covered by the same line.
+--   c. NOT JUDGED IS NOT DOUBTED. A file with no verdict yet, or
+--      `unchecked`, `untagged` or `plausible`, is treated as it always
+--      was. Only `suspect` keeps a file out.
+--   d. OLD AND NEW TOGETHER. A catalog from before this has no such
+--      question and no such line: it answers 404 to the first, which is
+--      read as none doubted, and ignores the second. A page from before
+--      this asks neither.
+--   NOT BUILT: a mark on a doubted row, its reasons, a list of only the
+--   doubted. The Library still lists every file, and a track added from
+--   it by hand, or a whole filter sent with Kissaten mode off, is added
+--   whatever the catalog thinks of it.
+--   Tried: 168 cases of the core pass, three of them new (three tracks
+--   with one doubted send two and say "1 file was left out"; all three
+--   doubted send nothing; none doubted sends three and says nothing of
+--   it; the reply is read a path a line and looked up in; a rule's
+--   request always has the line). A new expectation broken on purpose
+--   failed the run.
+
 
 --
 -- KnownIssue far_rows_are_one_height

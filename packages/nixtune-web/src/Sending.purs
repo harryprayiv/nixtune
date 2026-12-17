@@ -263,12 +263,21 @@ releasesSaid :: { dest :: Dest, play :: Boolean } -> Array Mpd.Song -> Canon.Ans
 releasesSaid w songs answer = do
   change _ { albumBusy = false }
   let
+    -- A file the catalog doubts is the recording its tags say is in no
+    -- album: it carries the album's name and is a concert, or a file
+    -- cut short.
+    kept = case answer of
+      Canon.Known _ doubts -> Array.filter (\s -> not (Canon.isDoubted doubts s.file)) songs
+      _ -> songs
+    left = Array.length songs - Array.length kept
     a = case answer of
-      Canon.Known rows -> Album.assembleWith (Canon.idsOf rows) songs
-      _ -> Album.assemble songs
-    total = Array.length songs
+      Canon.Known rows _ -> Album.assembleWith (Canon.idsOf rows) kept
+      _ -> Album.assemble kept
+    total = Array.length kept
   deliver w.dest w.play (map _.file a.songs)
-  note
+  if Array.null kept && left > 0 then
+    note ("Nothing was added: the catalog doubts " <> (if left == 1 then "this file is the recording its tags say." else "every one of these " <> show left <> " files is the recording its tags say."))
+  else note
     ( said w.dest w.play (tally (Array.length a.songs))
         <> " "
         <> (if a.albums == 1 then "One album" else show a.albums <> " albums")
@@ -277,10 +286,14 @@ releasesSaid w songs answer = do
         <> case answer of
           Canon.NoCatalog -> ""
           Canon.Silent -> " The catalog did not answer, so this went by tags alone."
-          Canon.Known _
+          Canon.Known _ _
+            | total == 0 -> ""
             | a.matched == total -> " Every track was placed by its release."
             | a.matched == 0 -> " The catalog has no release for any of these, so this went by tags alone."
             | otherwise -> " " <> show a.matched <> " of " <> show total <> " were placed by their release, the rest by tags."
+        <> ( if left == 0 then ""
+             else " " <> show left <> (if left == 1 then " file was" else " files were") <> " left out: the catalog doubts " <> (if left == 1 then "it is" else "they are") <> " the " <> (if left == 1 then "recording its tags say." else "recordings their tags say.")
+           )
     )
 
 -- | Tracks, by URI, to the queue or onto the end of a playlist. More

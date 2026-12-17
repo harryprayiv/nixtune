@@ -744,6 +744,33 @@ rule ApiTracks {
         -- One request a connection. Requests take turns on one session.
 }
 
+rule ApiSuspect {
+    -- Added 2026-12-17.
+    when: HttpRequest(POST, "/v1/suspect", body)
+    requires: config.api_enable
+    requires: Bytes(body) <= config.api_max_body and Count(Lines(body)) <= config.api_max_paths
+    ensures:
+        Replied(200, for rel in NonEmptyLines(body) where exists File f with f.rel = rel and f.stage = probed and
+            Verdict(f.path).verdict = suspect: CopyLine(rel))
+
+    @guidance
+        -- Which of the paths asked about the catalog doubts are the
+        -- recordings their tags say (rule Judge). A path with any other
+        -- verdict, or not judged yet, has no line: only a witness that
+        -- disagrees keeps a file out of anything.
+        -- A QUESTION OF ITS OWN, NOT AN EIGHTH FIELD. A page reads a
+        -- line of /v1/tracks only when it has seven fields, and the
+        -- players and the machine that keeps the catalog are not
+        -- updated together. A page from before this asks nothing new
+        -- and loses nothing; a catalog from before this answers 404,
+        -- which the page reads as "none doubted".
+        -- /v1/query takes `sure 1` for the same: no suspect file is in
+        -- the result, and it is left out before copies are chosen
+        -- between, so a doubted copy never stands for a sound or, with
+        -- `once`, for a recording. It is part of what makes two
+        -- requests one held result.
+}
+
 rule ApiQuery {
     when: HttpRequest(POST, "/v1/query", body)
     requires: config.api_enable
@@ -1038,10 +1065,22 @@ invariant TheApiOnlyReads {
 --   AcoustID has linked to the studio id, with no other copy in the
 --   library, is verified. Nothing here listens for an audience.
 --
--- KnownIssue verdicts_are_not_used_by_the_page
---   The api does not send a file's verdict and album mode does not
---   leave suspect files out. The verdicts are read with
---   `nixtune-catalog suspects` and in the database.
+-- KnownIssue verdicts_are_partly_used_by_the_page
+--   Changed 2026-12-17. Album order (Kissaten mode) leaves out the
+--   files the catalog doubts, and a smart playlist asks for none of
+--   them (rule ApiSuspect; nixtune-page.allium P90). NOT built: a mark
+--   on a doubted row in the Library and the queue, the reasons shown in
+--   the page, and a way to list only the doubted files there. A track
+--   added by hand from the Library, or a whole filter sent to MPD with
+--   Kissaten mode off, is not checked. The reasons are read with
+--   `nixtune-catalog suspects`.
+--   Tried 2026-12-17 with the real api over HTTP against PostgreSQL 16
+--   and the seven generated files: /v1/suspect named the two suspect
+--   files of seven asked about; /v1/query with `every` gave seven rows
+--   and with `sure` five; `once` for one recording counted three copies
+--   without `sure` and two with it; /v1/tracks still answers seven
+--   fields; GET /v1/suspect is 405. 164 tests pass, no warnings on a
+--   build from nothing. Not seen: either on blade, or from a page.
 --
 -- KnownIssue energy_is_a_first_reckoning
 --   Sound.energy (1 to 10, from lufs, onset_rate, brightness,

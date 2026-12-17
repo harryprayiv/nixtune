@@ -18,6 +18,8 @@ import Mpd as Mpd
 import Fader as Fader
 import Browse (Axis(..), TagValue, columnOf)
 import Canon as Canon
+import Data.Array as Array
+import Rule as Rule
 import Data.Tuple (Tuple(..))
 import Rooms (ballDelay, linkOf, parseStatus)
 import Rooms as Rooms
@@ -890,6 +892,34 @@ cases =
       back = did [ ReleasesSaid { dest: ToQueue, play: true } (Mpd.parseSongs (song 1 "so-what.flac")) Canon.Silent ] asked.state
     in
       check "on a host with a catalog, Kissaten mode asks which releases the tracks are, and goes by tags if it is not told" (asked.releases == 1 && asked.state.albumBusy && not back.state.albumBusy && map (contains (Pattern "did not answer")) back.state.libNote == Just true && length back.lists == 1)
+  , let
+      three = Mpd.parseSongs (song 1 "so-what.flac" <> song 2 "so-what-live.flac" <> song 3 "blue-in-green.flac")
+      from = (withCatalog twoHeld { albumMode = true }) { albumBusy = true }
+      some = did [ ReleasesSaid { dest: ToQueue, play: false } three (Canon.Known [] [ "so-what-live.flac" ]) ] from
+      every = did [ ReleasesSaid { dest: ToQueue, play: false } three (Canon.Known [] [ "blue-in-green.flac", "so-what-live.flac", "so-what.flac" ]) ] from
+      none = did [ ReleasesSaid { dest: ToQueue, play: false } three (Canon.Known [] []) ] from
+      adds r = Array.sort (Array.concat r.lists)
+    in
+      check "Kissaten mode leaves out the files the catalog doubts are the recordings their tags say, and says how many"
+        ( adds some == [ "add \"blue-in-green.flac\"", "add \"so-what.flac\"" ]
+            && map (contains (Pattern "1 file was left out: the catalog doubts it is the recording its tags say.")) some.state.libNote == Just true
+            && null every.lists && null every.cmd
+            && map (contains (Pattern "Nothing was added: the catalog doubts every one of these 3 files")) every.state.libNote == Just true
+            && Array.length (adds none) == 3
+            && map (contains (Pattern "left out: the catalog")) none.state.libNote == Just false
+        )
+  , check "the catalog's list of doubted files is read a path a line, sorted, and looked up in"
+      ( Canon.parseDoubted "b/two.flac\na\\tb/one.flac\n\nc\tx\n" == [ "a\tb/one.flac", "b/two.flac" ]
+          && Canon.parseDoubted "" == []
+          && Canon.isDoubted [ "a.flac", "c.flac", "e.flac" ] "c.flac"
+          && Canon.isDoubted [ "a.flac", "c.flac", "e.flac" ] "e.flac"
+          && not (Canon.isDoubted [ "a.flac", "c.flac", "e.flac" ] "d.flac")
+          && not (Canon.isDoubted [] "a.flac")
+      )
+  , check "a smart playlist asks for no file the catalog doubts, whatever else the rule says"
+      ( Array.elem "sure\t1" (split (Pattern "\n") (Rule.body Rule.blank 50))
+          && Array.elem "sure\t1" (split (Pattern "\n") (Rule.body (Rule.blank { who = "Metallica", once = true }) 50))
+      )
   -- ---- the saved playlists (Saved) ----
   , let
       st = shelved { status = shelved.status { queueLength = 3 }, plName = " New " }

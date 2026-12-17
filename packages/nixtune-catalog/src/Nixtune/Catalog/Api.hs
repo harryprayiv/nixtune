@@ -25,6 +25,18 @@
 --                     backslash inside a value are escaped. A path the
 --                     catalog has not read has no line.
 --
+--   POST /v1/suspect  The body is file paths, as for /v1/tracks. The
+--                     reply is one line for each of them the catalog
+--                     doubts is the recording its tags say (Verdict,
+--                     the verdict `suspect`): the path, alone on the
+--                     line, in the same format. A path with any other
+--                     verdict, or none yet, has no line. A page asks
+--                     this before it puts tracks in album order, and
+--                     leaves those files out. It is a question of its
+--                     own, and not an eighth field of /v1/tracks,
+--                     because a page reads a line of /v1/tracks only
+--                     when it has seven.
+--
 --   POST /v1/query    The track list a player's page shows: the files
 --                     that pass a filter, one row for each sound, in
 --                     an order, a window at a time. The body is lines
@@ -52,6 +64,13 @@
 --                       lossless  1 for files of a lossless format only
 --                       identified  1 for files that carry a MusicBrainz
 --                                 recording id only
+--                       sure      1 to leave out every file the catalog
+--                                 doubts is the recording its tags say
+--                                 (the verdict `suspect`), before copies
+--                                 are chosen between. A smart playlist
+--                                 asks this way, so a concert tagged as
+--                                 the studio take is in no mix. A file
+--                                 not yet judged is kept
 --                       once      1 for one row for each recording: of
 --                                 the files that carry one recording id
 --                                 the one from the earliest release is
@@ -192,6 +211,7 @@ module Nixtune.Catalog.Api
   , maxHeld
   , resultStatement
   , windowStatement
+  , suspectStatement
   ) where
 
 import Control.Concurrent (forkFinally)
@@ -374,6 +394,12 @@ route s held r body = case (target r, method r) of
     where
       paths = filter (not . B.null) (map (B.dropWhileEnd (== '\r')) (B.lines body))
   ("/v1/tracks", _) -> pure (plain 405 "POST only\n")
+  ("/v1/suspect", "POST")
+    | length paths > maxPaths -> pure (plain 413 "too many paths\n")
+    | otherwise -> asking s held (suspect paths . sDb) (respond 200 "text/tab-separated-values; charset=utf-8" . B.unlines . map copyLine)
+    where
+      paths = filter (not . B.null) (map (B.dropWhileEnd (== '\r')) (B.lines body))
+  ("/v1/suspect", _) -> pure (plain 405 "POST only\n")
   ("/v1/query", "POST") -> asking s held (queried (readQuery body)) (respond 200 "text/tab-separated-values; charset=utf-8" . B.unlines . map copyLine)
   ("/v1/query", _) -> pure (plain 405 "POST only\n")
   _ -> pure (plain 404 "no such thing here\n")
@@ -391,6 +417,21 @@ tracks paths db = do
     \ where f.stage = 'probed' and f.rel in (select rel from asked)\
     \ order by f.rel, f.path"
 
+-- | Which of these paths the catalog doubts are the recordings their
+-- tags say. A catalog that checks nothing has no verdicts, and the
+-- answer is none of them.
+suspect :: [ByteString] -> Db -> IO [[Maybe ByteString]]
+suspect paths db = do
+  exec db "delete from asked"
+  copyIn db "asked (rel)" [ [ Just p ] | p <- paths ]
+  rows db suspectStatement
+
+suspectStatement :: ByteString
+suspectStatement =
+  "select distinct f.rel from files f join verdicts v on v.path = f.path\
+  \ where f.stage = 'probed' and v.verdict = 'suspect' and f.rel in (select rel from asked)\
+  \ order by f.rel"
+
 -- | A query, as read from a request's body.
 data Query = Query
   { wants :: ![(ByteString, ByteString)]
@@ -399,6 +440,8 @@ data Query = Query
   , lossless :: !Bool
   , identified :: !Bool
   -- ^ only files that carry a MusicBrainz recording id
+  , sure :: !Bool
+  -- ^ no file the catalog doubts is the recording its tags say
   , perRecording :: !Bool
   -- ^ one row for each recording, not one for each sound
   , perFile :: !Bool
@@ -435,6 +478,7 @@ readQuery body =
           <> take 1 [ ("like", v) | ("like", v) <- pairs, not (B.null v) ]
     , lossless = lookup "lossless" pairs == Just "1"
     , identified = lookup "identified" pairs == Just "1"
+    , sure = lookup "sure" pairs == Just "1"
     , perRecording = lookup "once" pairs == Just "1"
     , perFile = lookup "every" pairs == Just "1"
     , years = (year "from", year "to")
@@ -518,7 +562,7 @@ queryKey q =
   B.pack
     ( show
         ( wants q
-        , (lossless q, identified q, perRecording q, perFile q)
+        , (lossless q, identified q, perRecording q, perFile q, sure q)
         , years q
         , tempo q
         , likeBy q
@@ -597,6 +641,7 @@ resultStatement table qid q =
        )
     <> (if lossless q then " and lower(substring(f.rel from '[^.]+$')) in " <> losslessFiles else "")
     <> (if identified q then " and t.mb_recording is not null" else "")
+    <> (if sure q then " and not exists (select 1 from verdicts v where v.path = t.path and v.verdict = 'suspect')" else "")
     <> maybe "" (\y -> " and left(coalesce(nullif(t.original_date, ''), t.date), 4) >= '" <> fourDigits y <> "'") (fst (years q))
     <> maybe "" (\y -> " and left(coalesce(nullif(t.original_date, ''), t.date), 4) <= '" <> fourDigits y <> "'") (snd (years q))
     <> "), best as (\

@@ -1,7 +1,7 @@
 module ApiSpec (spec) where
 
 import Data.ByteString.Char8 qualified as B
-import Nixtune.Catalog.Api (Problem (..), Query (..), Request (..), keepFor, maxBody, maxPage, parseHead, queryKey, readQuery, respond, resultStatement, sortKeys, windowStatement)
+import Nixtune.Catalog.Api (Problem (..), Query (..), Request (..), keepFor, maxBody, maxPage, parseHead, queryKey, readQuery, respond, resultStatement, sortKeys, suspectStatement, windowStatement)
 import Nixtune.Catalog.Settings (Command (..), Settings (..), parse)
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 import Test.QuickCheck (property)
@@ -25,13 +25,27 @@ spec = describe "Api" $ do
     (lossless q, sortBy q, descending q, offset q, limit q) `shouldBe` (True, "year", True, 400, 200)
 
   it "reads an empty query as the whole library in its own order" $
-    readQuery "" `shouldBe` Query [] False False False False (Nothing, Nothing) (Nothing, Nothing) [] False "path" False 0 200
+    readQuery "" `shouldBe` Query [] False False False False False (Nothing, Nothing) (Nothing, Nothing) [] False "path" False 0 200
 
   it "reads what a smart playlist asks: who, identified, once, and the years" $ do
     let q = readQuery "who\tMetallica\nidentified\t1\nonce\t1\nfrom\t1983\nto\t1991\nsort\tdate\n"
     wants q `shouldBe` [ ("who", "Metallica") ]
     (identified q, perRecording q, years q, sortBy q) `shouldBe` (True, True, (Just 1983, Just 1991), "date")
     years (readQuery "from\t1983; drop table files\nto\t-4\n") `shouldBe` (Nothing, Nothing)
+  it "leaves out the files the catalog doubts only when asked to, and calls that another result" $ do
+    let asked = readQuery "who\tMetallica\nsure\t1\n"
+        plainly = readQuery "who\tMetallica\n"
+        doubt = "not exists (select 1 from verdicts v where v.path = t.path and v.verdict = 'suspect')"
+    (sure asked, sure plainly, sure (readQuery "sure\tyes\n")) `shouldBe` (True, False, False)
+    resultStatement "result" 1 asked `shouldSatisfy` B.isInfixOf doubt
+    resultStatement "result" 1 plainly `shouldSatisfy` (not . B.isInfixOf "verdicts")
+    (queryKey asked == queryKey plainly) `shouldBe` False
+    -- Before copies are chosen between, so a doubted copy is never the
+    -- one that stands for a sound or a recording.
+    fst (B.breakSubstring "best as" (resultStatement "result" 1 asked)) `shouldSatisfy` B.isInfixOf doubt
+  it "asks which of some paths are doubted with a statement that names none of them" $ do
+    suspectStatement `shouldSatisfy` B.isInfixOf "v.verdict = 'suspect' and f.rel in (select rel from asked)"
+    B.count '\'' suspectStatement `shouldBe` 4
   it "reads a tempo range and places on the wheel, and nothing that is not one" $ do
     let q = readQuery "bpm_from\t118\nbpm_to\t126\nkey\t8a\nkey\t9A\nkey\t13A\nkey\t8C\nkey\t8A' or true\nsound\t1\nsort\tbpm\n"
     tempo q `shouldBe` (Just 118, Just 126)
