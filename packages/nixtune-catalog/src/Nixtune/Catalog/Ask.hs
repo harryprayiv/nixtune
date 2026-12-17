@@ -31,10 +31,19 @@ module Nixtune.Catalog.Ask
   , matchesFrom
   , recordingUrl
   , recordingFrom
+  , recordingsUrl
+  , recordingsFrom
+  , shaped
   , askSound
   , askRecording
+  , askRecordingAgain
+  , askRecordings
+  , again
+  , busy
+  , busyWaits
   ) where
 
+import Control.Concurrent (threadDelay)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as B
 import Data.Char (isHexDigit, toLower)
@@ -152,11 +161,67 @@ askSound curl key secs letters = do
 -- address.
 recordingUrl :: ByteString -> Maybe String
 recordingUrl ident
-  | map B.length groups == [ 8, 4, 4, 4, 12 ] && all (B.all isHexDigit) groups =
-      Just ("https://musicbrainz.org/ws/2/recording/" <> B.unpack (B.map toLower ident) <> "?fmt=json")
+  | shaped ident = Just ("https://musicbrainz.org/ws/2/recording/" <> B.unpack (B.map toLower ident) <> "?fmt=json")
   | otherwise = Nothing
+
+-- | Whether a tag's value is shaped like an id.
+shaped :: ByteString -> Bool
+shaped ident = map B.length groups == [ 8, 4, 4, 4, 12 ] && all (B.all isHexDigit) groups
   where
     groups = B.split '-' ident
+
+-- | Where many recordings are asked about at once: MusicBrainz's
+-- search, asked for the recordings with any of these ids. One question
+-- then does the work of as many as there are ids, which is kinder to a
+-- server that turns away one question in five and a hundred times
+-- quicker. Ids that are not shaped like one are left out.
+--
+-- The search knows a recording only by the id it goes by now. An id
+-- that has been merged into another, or that there is no recording
+-- for, is simply not in the answer, and is asked about by itself
+-- afterwards (`recordingUrl`), where MusicBrainz says which it is.
+recordingsUrl :: [ByteString] -> String
+recordingsUrl idents =
+  "https://musicbrainz.org/ws/2/recording?fmt=json&limit=100&query=rid%3A%28"
+    <> B.unpack (B.intercalate "%20OR%20" (map (B.map toLower) (filter shaped idents)))
+    <> "%29"
+
+-- | What curl printed, as the answer and the number the server
+-- answered with, which curl is asked to add on a line of its own.
+numbered :: ByteString -> (ByteString, Maybe Int)
+numbered out = case B.elemIndexEnd '\n' trimmed of
+  Just i -> (B.take i trimmed, fst <$> B.readInt (B.drop (i + 1) trimmed))
+  Nothing -> ("", fst <$> B.readInt trimmed)
+  where
+    trimmed = B.dropWhileEnd (`elem` [ '\n', '\r', ' ' ]) out
+
+-- | One recording out of an answer of either kind.
+recordingIn :: Value -> Maybe Recording
+recordingIn doc = do
+  ident <- Json.at [ "id" ] doc >>= Json.text
+  pure
+    Recording
+      { nowId = B.map toLower ident
+      , lengthMs = round <$> (Json.at [ "length" ] doc >>= Json.number)
+      , rTitle = Json.at [ "title" ] doc >>= Json.text
+      , note = case Json.at [ "disambiguation" ] doc >>= Json.text of
+          Just d | not (B.null d) -> Just d
+          _ -> Nothing
+      }
+
+-- | The search's answer read: the recordings it found, each under the
+-- id it goes by.
+recordingsFrom :: ByteString -> Either String [Recording]
+recordingsFrom out = case numbered out of
+  (body, Just 200) -> case Json.parse body of
+    Nothing -> Left "MusicBrainz's answer is not JSON"
+    Just doc -> case Json.at [ "recordings" ] doc of
+      Just (Array rs) -> Right (mapMaybe recordingIn rs)
+      _ -> Left "MusicBrainz's answer lists no recordings"
+  (_, Just n)
+    | n == 503 || n == 429 -> Left busy
+    | otherwise -> Left ("MusicBrainz answered " <> show n)
+  (_, Nothing) -> Left "MusicBrainz gave no answer"
 
 -- | What curl printed for a recording, read: the answer, and on a line
 -- of its own after it the number the server answered with, which curl
@@ -164,35 +229,63 @@ recordingUrl ident
 -- that is busy, or anything else, is a reason, and the id is asked
 -- about again later.
 recordingFrom :: ByteString -> Either String (Maybe Recording)
-recordingFrom out = case B.readInt code of
-  Just (200, _) -> case Json.parse body of
+recordingFrom out = case numbered out of
+  (body, Just 200) -> case Json.parse body of
     Nothing -> Left "MusicBrainz's answer is not JSON"
-    Just doc -> case Json.at [ "id" ] doc >>= Json.text of
-      Nothing -> Left "MusicBrainz's answer names no recording"
-      Just ident ->
-        Right . Just $
-          Recording
-            { nowId = B.map toLower ident
-            , lengthMs = round <$> (Json.at [ "length" ] doc >>= Json.number)
-            , rTitle = Json.at [ "title" ] doc >>= Json.text
-            , note = case Json.at [ "disambiguation" ] doc >>= Json.text of
-                Just d | not (B.null d) -> Just d
-                _ -> Nothing
-            }
-  Just (n, _)
+    Just doc -> maybe (Left "MusicBrainz's answer names no recording") (Right . Just) (recordingIn doc)
+  (_, Just n)
     | n == 404 || n == 400 -> Right Nothing
-    | n == 503 || n == 429 -> Left "MusicBrainz is busy"
+    | n == 503 || n == 429 -> Left busy
     | otherwise -> Left ("MusicBrainz answered " <> show n)
-  Nothing -> Left "MusicBrainz gave no answer"
-  where
-    (body, code) = case B.elemIndexEnd '\n' trimmed of
-      Just i -> (B.take i trimmed, B.drop (i + 1) trimmed)
-      Nothing -> ("", trimmed)
-    trimmed = B.dropWhileEnd (`elem` [ '\n', '\r', ' ' ]) out
+  (_, Nothing) -> Left "MusicBrainz gave no answer"
+
+-- | What a server too busy to answer is read as.
+busy :: String
+busy = "MusicBrainz is busy"
+
+-- | How long to wait before asking MusicBrainz the same thing again,
+-- in seconds, each time it gives no answer. After the last it is a
+-- failure.
+--
+-- MusicBrainz gives no answer to a good share of questions at any time
+-- of day, however slowly it is asked: its limit is on everybody
+-- together as well as on each asker. On blade on 2026-12-17 about one
+-- question in five got "busy", or a connection closed while it was
+-- being made, and the next question a few seconds later was answered.
+busyWaits :: [Int]
+busyWaits = [ 2, 4, 8, 16, 32 ]
+
+-- | Ask about one recording id, and ask again after each wait for as
+-- long as there is no answer of any kind: a busy server, a connection
+-- that was closed, an answer that cannot be read. "There is no such
+-- recording" is an answer and is not asked again.
+askRecordingAgain :: [Int] -> Curl -> String -> IO (Either String (Maybe Recording))
+askRecordingAgain waits curl address = again waits (askRecording curl address)
+
+-- | Ask, and ask again after each wait for as long as there is no
+-- answer.
+again :: [Int] -> IO (Either String a) -> IO (Either String a)
+again waits ask = do
+  r <- ask
+  case (r, waits) of
+    (Left _, w : rest) -> threadDelay (w * 1000000) >> again rest ask
+    _ -> pure r
+
+-- | Ask MusicBrainz's search about many recording ids at once.
+askRecordings :: Curl -> [ByteString] -> IO (Either String [Recording])
+askRecordings curl idents = do
+  out <- capture patience (cPath curl) [ "-sS", "-L", "--max-redirs", "3", "--proto-redir", "=https", "--max-time", "30", "-A", cAgent curl, "-w", "\n%{http_code}", recordingsUrl idents ] ""
+  pure (out >>= recordingsFrom)
 
 -- | Ask MusicBrainz about one recording id. The caller has made the
 -- address with `recordingUrl`.
+--
+-- curl follows where it is sent on (-L). MusicBrainz answers a
+-- question about an id that has been merged into another by sending
+-- the asker on to the other, and the answer there carries the id it
+-- goes by now (`nowId`). It is kept to MusicBrainz's own protocol and
+-- to three steps.
 askRecording :: Curl -> String -> IO (Either String (Maybe Recording))
 askRecording curl address = do
-  out <- capture patience (cPath curl) [ "-sS", "--max-time", "30", "-A", cAgent curl, "-w", "\n%{http_code}", address ] ""
+  out <- capture patience (cPath curl) [ "-sS", "-L", "--max-redirs", "3", "--proto-redir", "=https", "--max-time", "30", "-A", cAgent curl, "-w", "\n%{http_code}", address ] ""
   pure (out >>= recordingFrom)

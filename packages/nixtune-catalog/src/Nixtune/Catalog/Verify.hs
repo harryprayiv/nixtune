@@ -11,7 +11,10 @@
 --           a recording where the analysis is most of a minute.
 --
 --   ASK     MusicBrainz is asked about every recording id in the tags,
---           and AcoustID about every fingerprint (Ask). This is waiting
+--           fifty at a time through its search and then one at a time
+--           for the ids the search did not know, which are the merged
+--           and the deleted. AcoustID is asked about every fingerprint
+--           (Ask). This is waiting
 --           and no work: each service is asked no faster than it allows
 --           (`recordingEvery`, `soundEvery`), whatever the pace is. So
 --           it runs beside the print and the analysis, on a connection
@@ -28,6 +31,11 @@
 --           than the evidence and a change in how evidence is weighed
 --           reaches every file on the next pass with nothing asked
 --           again.
+--
+-- MusicBrainz gives no answer to a good share of questions whatever
+-- the hour: it says it is busy, or closes the connection. Such a
+-- question is asked again after two seconds, then four, up to five
+-- times (Ask.busyWaits), before it counts as a failure.
 --
 -- A service that fails is asked again later: a recording or a sound
 -- whose question failed is tried again after a day. Five failures in a
@@ -60,13 +68,14 @@ import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as B
 import Data.Char (isAlphaNum, isSpace, toLower)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (sortOn)
+import Data.List (partition, sortOn)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, mapMaybe)
+import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8', encodeUtf8)
 import Data.Time.Clock.POSIX (getPOSIXTime)
-import Nixtune.Catalog.Ask (Curl (..), Match (..), Named (..), Recording (..), agent, askRecording, askSound, recordingUrl)
+import Nixtune.Catalog.Ask (Curl (..), Match (..), Named (..), Recording (..), again, agent, askRecording, askRecordingAgain, askRecordings, askSound, busyWaits, recordingUrl, shaped)
 import Nixtune.Catalog.Machine (Plan (..))
 import Nixtune.Catalog.Pace (crew)
 import Nixtune.Catalog.Print (Print (..), different, likeness, same, signed, unsigned)
@@ -243,9 +252,16 @@ framesFrom v = [ unsigned (fromIntegral n) | part <- B.split ',' v, Just (n, res
 -- Ask
 
 -- | The least time between two questions to MusicBrainz, in seconds.
--- It allows one a second and turns away a program that asks faster.
+-- It allows one a second. At 1.1 it turned away about one question in
+-- three from blade on 2026-12-17, so the catalog keeps well under.
 recordingEvery :: Double
-recordingEvery = 1.1
+recordingEvery = 1.5
+
+-- | How many recording ids are asked about in one question to
+-- MusicBrainz's search (Ask.recordingsUrl). Fifty ids make an address
+-- of about two thousand characters.
+together :: Int
+together = 50
 
 -- | The least time between two questions to AcoustID. It allows three
 -- a second.
@@ -283,9 +299,13 @@ askAll hands b db due = do
   exec db "create temporary table if not exists answered (audio_id text primary key, state text, error text)"
   exec db "create temporary table if not exists answer (audio_id text, acoustid text, mb_recording text, score real, seconds real, title text, artist text, sources integer)"
   t0 <- now
+  -- The ids the search did not know, which are asked about one at a
+  -- time. Kept for as long as this process runs; after a restart they
+  -- are in a question to the search once more, which costs little.
+  missed <- newIORef Set.empty
   recordingLine <-
     if bMusicBrainz b
-      then (: []) <$> line "MusicBrainz" recordingEvery t0 (recordingsWaiting db) (askOneRecording b db)
+      then (: []) <$> line "MusicBrainz" recordingEvery t0 (recordingQuestions db missed) (askAbout b db missed)
       else pure []
   soundLine <- case bKey b of
     Just key -> (: []) <$> line "AcoustID" soundEvery t0 (soundsWaiting db) (askOneSound b key db)
@@ -365,8 +385,59 @@ recordingsWaiting db = do
       \ where f.stage = 'probed' and t.mb_recording is not null and t.mb_recording <> ''\
       \ and not exists (select 1 from recordings r where r.mb_recording = t.mb_recording\
       \ and (r.state <> 'failed' or r.asked_at > now() - interval '1 day'))\
-      \ order by 1 limit 50"
+      \ order by 1 limit 400"
   pure [ r | [ Just r ] <- rs ]
+
+-- | A question for MusicBrainz: about many ids at once, through its
+-- search, or about one.
+data Question = Many ![ByteString] | One !ByteString
+
+-- | The next questions. Ids the search has not been asked about go to
+-- it, `together` at a time. Only when there are none of those are the
+-- ids it did not know asked about one by one.
+recordingQuestions :: Db -> IORef (Set.Set ByteString) -> IO [Question]
+recordingQuestions db missed = do
+  waiting <- recordingsWaiting db
+  known <- readIORef missed
+  let (singly, fresh) = partition (`Set.member` known) waiting
+  pure (if null fresh then map One singly else map Many (chunks fresh))
+  where
+    chunks [] = []
+    chunks xs = let (a, rest) = splitAt together xs in a : chunks rest
+
+askAbout :: Bench -> Db -> IORef (Set.Set ByteString) -> Question -> IO (Either String ())
+askAbout b db missed = \case
+  One ident -> askOneRecording b db ident
+  Many idents -> askManyRecordings b db missed idents
+
+-- | Ask the search about many ids and keep what it knows. An id it
+-- does not know is remembered, to be asked about by itself. What is in
+-- a tag and is not shaped like an id is written down as unknown and
+-- nobody is asked. When the search gives no answer nothing is written
+-- and every id is still waiting.
+askManyRecordings :: Bench -> Db -> IORef (Set.Set ByteString) -> [ByteString] -> IO (Either String ())
+askManyRecordings b db missed idents = do
+  let (good, odd') = partition shaped idents
+  answer <- if null good then pure (Right []) else again busyWaits (askRecordings (bCurl b) good)
+  case answer of
+    Left why -> pure (Left why)
+    Right found -> do
+      let byId = Map.fromList [ (nowId r, r) | r <- found ]
+          knownRows = [ [ Just ident, Just "known", Just (nowId r), int <$> lengthMs r, rTitle r, note r, Nothing ] | ident <- good, Just r <- [ Map.lookup (lower ident) byId ] ]
+          oddRows = [ [ Just ident, Just "unknown", Nothing, Nothing, Nothing, Nothing, Nothing ] | ident <- odd' ]
+      storeRecordings db (knownRows <> oddRows)
+      modifyIORef' missed (\s -> foldr Set.insert s [ ident | ident <- good, not (Map.member (lower ident) byId) ])
+      pure (Right ())
+
+storeRecordings :: Db -> [[Maybe ByteString]] -> IO ()
+storeRecordings db rs = unless (null rs) $ do
+  exec db "truncate told"
+  copyIn db "told (mb_recording, state, now_id, length_ms, title, note, error)" rs
+  exec db
+    "insert into recordings (mb_recording, state, now_id, length_ms, title, note, error, asked_at)\
+    \ select mb_recording, state, now_id, length_ms, title, note, error, now() from told\
+    \ on conflict (mb_recording) do update set state = excluded.state, now_id = excluded.now_id, length_ms = excluded.length_ms,\
+    \ title = excluded.title, note = excluded.note, error = excluded.error, asked_at = excluded.asked_at"
 
 -- | Ask about one recording id and keep the answer. What is in the tag
 -- and is not shaped like an id is written down as unknown and nobody
@@ -375,18 +446,14 @@ askOneRecording :: Bench -> Db -> ByteString -> IO (Either String ())
 askOneRecording b db ident = do
   answer <- case recordingUrl ident of
     Nothing -> pure (Right Nothing)
-    Just address -> askRecording (bCurl b) address
+    -- A question that gets no answer is asked again, a little later
+    -- each time, before it is written down as failed.
+    Just address -> askRecordingAgain busyWaits (bCurl b) address
   let row = case answer of
         Right (Just r) -> [ Just ident, Just "known", Just (nowId r), int <$> lengthMs r, rTitle r, note r, Nothing ]
         Right Nothing -> [ Just ident, Just "unknown", Nothing, Nothing, Nothing, Nothing, Nothing ]
         Left why -> [ Just ident, Just "failed", Nothing, Nothing, Nothing, Nothing, Just (text why) ]
-  exec db "truncate told"
-  copyIn db "told (mb_recording, state, now_id, length_ms, title, note, error)" [ row ]
-  exec db
-    "insert into recordings (mb_recording, state, now_id, length_ms, title, note, error, asked_at)\
-    \ select mb_recording, state, now_id, length_ms, title, note, error, now() from told\
-    \ on conflict (mb_recording) do update set state = excluded.state, now_id = excluded.now_id, length_ms = excluded.length_ms,\
-    \ title = excluded.title, note = excluded.note, error = excluded.error, asked_at = excluded.asked_at"
+  storeRecordings db [ row ]
   pure (either Left (const (Right ())) answer)
 
 soundsWaiting :: Db -> IO [(ByteString, Int, ByteString)]

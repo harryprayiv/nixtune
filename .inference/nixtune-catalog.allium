@@ -78,9 +78,11 @@ config {
     edge: Duration = 15.seconds             -- how much of each end loud_in and loud_out are the loudness of
     print_length: Duration = 120.seconds    -- how much of a recording is fingerprinted; AcoustID's own figure
     print_retry: Duration = 30.days         -- before a sound that could not be fingerprinted is tried again
-    recording_every: Duration = 1.1.seconds -- least time between two questions to MusicBrainz
+    recording_every: Duration = 1.5.seconds -- least time between two questions to MusicBrainz
+    together: Integer = 50                  -- recording ids in one question to MusicBrainz's search
     sound_every: Duration = 0.4.seconds     -- and to AcoustID
     ask_retry: Duration = 1.day             -- before a question that failed is asked again
+    busy_waits: List<Duration> = [2, 4, 8, 16, 32].seconds   -- before asking MusicBrainz again a question it gave no answer to
     ask_after_failure: Duration = 60.seconds
     ask_give_up: Integer = 5                -- failures in a row that end the asking of a service until after the next walk
     slide: Integer = 80                     -- frames each way two fingerprints are slid to line them up; about 10 s
@@ -526,15 +528,45 @@ rule AskMusicBrainz {
     let waiting = distinct mb_recording of Tracks where file.stage = probed and mb_recording != "" and
         not (recording.state != failed or recording.asked_at > now - config.ask_retry)
     ensures:
-        for id in waiting, no faster than config.recording_every:
-            if not ShapedLikeAnId(id): Recording(id) = unknown       -- nobody is asked
-            else: Recording(id) = MusicBrainz(id): known with what it said, unknown on 404 or 400, failed otherwise
+        -- First through the search, config.together ids to a question.
+        for ids in waiting not in missed, config.together at a time, no faster than config.recording_every:
+            for id in ids where not ShapedLikeAnId(id): Recording(id) = unknown     -- nobody is asked
+            let found = MusicBrainzSearch(shaped ids)
+            if found is no answer: nothing is written; every id is still waiting
+            else:
+                for id in ids where found has id: Recording(id) = known with what it said
+                missed += ids the answer does not have
+        -- Then, when no id is left for the search, one at a time.
+        for id in waiting in missed, no faster than config.recording_every:
+            Recording(id) = MusicBrainz(id): known with what it said, unknown on 404 or 400, failed otherwise
 
     @guidance
+        -- MANY AT ONCE. Added 2026-12-17, after MusicBrainz gave no
+        -- answer to a third of blade's questions at one every 1.1 s.
+        -- Its search answers for fifty ids in one question, so 65,000
+        -- ids are about 1,300 questions where they were 65,000. The
+        -- search knows a recording only by the id it goes by now. An id
+        -- merged into another, or with no recording, is not in its
+        -- answer, and only those are asked about singly, where
+        -- MusicBrainz says which it is. `missed` is kept in memory, so
+        -- after a restart those ids go to the search once more.
         -- Only an id of 36 characters, hexadecimal in groups of 8, 4,
         -- 4, 4 and 12, is ever put in an address.
-        -- 503 and 429 are "busy": failed, and asked again after
-        -- ask_retry.
+        -- NO ANSWER IS NOT AN ANSWER. 503 and 429 ("busy"), a
+        -- connection that fails, and an answer that cannot be read are
+        -- all no answer. The same id is asked about again after each of
+        -- config.busy_waits; only when all are used is it failed, and
+        -- asked again after ask_retry. 404 and 400 are answers.
+        -- Changed twice on 2026-12-17, both from blade's journal. At
+        -- first one busy answer failed the id for a day and left
+        -- MusicBrainz alone for a minute. Then only "busy" was asked
+        -- again, and connections reset by MusicBrainz were still
+        -- failures.
+        -- A MERGED ID IS FOLLOWED. MusicBrainz answers a question about
+        -- an id merged into another with 301 and the other's address.
+        -- curl follows it (three steps at most, https only) and the
+        -- answer's own id is kept as now_id. Before 2026-12-17 a merged
+        -- id failed with "MusicBrainz answered 301".
 }
 
 rule AskAcoustID {
@@ -914,6 +946,42 @@ invariant TheApiOnlyReads {
 --   155 tests pass with GHC 9.4.7 and no warnings on a build from
 --   nothing. The NixOS module was evaluated with verification on, on
 --   with no contact or key, and off; not built.
+--   On blade, 2026-12-17: the package built and passed its tests under
+--   Nix with GHC 9.12.4. The service started at 10:47:24 with fpcalc
+--   from chromaprint 1.6.1, and by 10:56:37 had walked the library and
+--   judged 85231 files for the first time (all unchecked or untagged:
+--   nothing had been asked). MusicBrainz answered busy to the first two
+--   questions, a minute apart; rule AskMusicBrainz was changed for it
+--   the same day (busy_waits). `nixtune-catalog suspects` failed with a
+--   pattern match error because app/CatalogMain.hs on that machine was
+--   still the one from before; the build only warns of a command with
+--   no case. With the key added the journal says AcoustID is asked.
+--   Later the same day on blade, with the first change in and a key
+--   in place: 807 sounds fingerprinted by the real fpcalc in about four
+--   minutes at cpu.percent 65 (so the library is some hours), 2 pairs
+--   of twins compared, 16 files plausible. MusicBrainz answered 20
+--   questions and gave no answer to about one in five: "Connection
+--   reset by peer" twice, 301 once (a merged id, which was a fault
+--   here), busy once after all five waits. AcoustID answered "invalid
+--   API key" five times and was left alone; the key in use had not
+--   been confirmed to be an application's key.
+--   159 tests pass after both changes, no warnings on a build from
+--   nothing.
+--   By 11:44 on blade: 1800 sounds fingerprinted, 46 recording ids
+--   answered in 15 minutes, with "busy" after about every third
+--   question at one every 1.1 s. That is why MusicBrainz is now asked
+--   through its search, fifty ids to a question, at one every 1.5 s.
+--   AcoustID's "invalid API key" was confirmed to be the key itself:
+--   the same answer came back to curl run by hand with that key.
+--   The search was tried with the stand-in only: one question for four
+--   ids, three found, the fourth asked about singly and answered 404;
+--   two calls where there were four; a second run asked nothing; the
+--   seven verdicts as before. 162 tests pass, no warnings on a build
+--   from nothing.
+--   Not seen: MusicBrainz's real search answer. If its recordings came
+--   back without `length`, every id would be known with no length and
+--   every file plausible at best; `select state, count(*),
+--   count(length_ms) from recordings group by state` shows it.
 --   Not seen: the real fpcalc's output, AcoustID's real answer (in
 --   particular whether it takes `sources` in `meta`), MusicBrainz's
 --   real answer, the judging query's speed on 80,000 files.
