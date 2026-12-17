@@ -17,10 +17,10 @@
 --           (Ask). This is waiting
 --           and no work: each service is asked no faster than it allows
 --           (`recordingEvery`, `soundEvery`), whatever the pace is. So
---           it runs beside the print and the analysis, on a connection
---           to the database of its own, and a library takes about a
---           day whatever the machine. It rests when the catalog is
---           outside its hours.
+--           it runs the whole time the service does, beside the walk,
+--           the print and the analysis, each service from a thread and
+--           a connection to the database of its own. It rests when the
+--           catalog is outside its hours.
 --
 --   TWINS   Sounds tagged as one recording are compared with each
 --           other, each pair once.
@@ -39,8 +39,9 @@
 --
 -- A service that fails is asked again later: a recording or a sound
 -- whose question failed is tried again after a day. Five failures in a
--- row and that service is left alone until after the next walk, with
--- the reason in the journal once.
+-- row and that service is left alone until the next round of asking,
+-- which is as long as the time between two walks, with the reason in
+-- the journal once.
 --
 -- THE KEY. AcoustID wants an application key, which is free and is
 -- registered at acoustid.org. The catalog reads it from a file, hands
@@ -60,7 +61,7 @@ module Nixtune.Catalog.Verify
   ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (forConcurrently_)
+import Control.Concurrent.Async (concurrently_, forConcurrently_)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Control.Exception (IOException, try)
 import Control.Monad (filterM, forM, forM_, unless, when)
@@ -293,11 +294,18 @@ data Line = Line
 -- | Ask the services until nothing is waiting, or until `due`. With a
 -- `due`, an empty queue is looked at again every minute, because the
 -- fingerprints are being made while this runs.
-askAll :: Hands -> Bench -> Db -> Maybe Double -> IO ()
-askAll hands b db due = do
+--
+-- Each service is asked from a thread of its own, on a connection of
+-- its own (`db` for MusicBrainz, `soundDb` for AcoustID). They were
+-- asked in turn from one at first, and on blade on 2026-12-17 the
+-- seconds spent waiting to ask a busy MusicBrainz again were seconds
+-- AcoustID was not asked in: 482 questions in half an hour where its
+-- pace allows 4,500.
+askAll :: Hands -> Bench -> Db -> Db -> Maybe Double -> IO ()
+askAll hands b db soundDb due = do
   exec db "create temporary table if not exists told (mb_recording text primary key, state text, now_id text, length_ms integer, title text, note text, error text)"
-  exec db "create temporary table if not exists answered (audio_id text primary key, state text, error text)"
-  exec db "create temporary table if not exists answer (audio_id text, acoustid text, mb_recording text, score real, seconds real, title text, artist text, sources integer)"
+  exec soundDb "create temporary table if not exists answered (audio_id text primary key, state text, error text)"
+  exec soundDb "create temporary table if not exists answer (audio_id text, acoustid text, mb_recording text, score real, seconds real, title text, artist text, sources integer)"
   t0 <- now
   -- The ids the search did not know, which are asked about one at a
   -- time. Kept for as long as this process runs; after a restart they
@@ -308,60 +316,62 @@ askAll hands b db due = do
       then (: []) <$> line "MusicBrainz" recordingEvery t0 (recordingQuestions db missed) (askAbout b db missed)
       else pure []
   soundLine <- case bKey b of
-    Just key -> (: []) <$> line "AcoustID" soundEvery t0 (soundsWaiting db) (askOneSound b key db)
+    Just key -> (: []) <$> line "AcoustID" soundEvery t0 (soundsWaiting soundDb) (askOneSound b key soundDb)
     Nothing -> pure []
-  let ls = recordingLine <> soundLine
-      report = forM_ ls $ \l -> do
-        n <- readIORef (lAsked l)
-        when (n > 0) (hSay hands ("verify: " <> lName l <> " was asked " <> show n <> " times since the last walk"))
-      past t = maybe False (t >=)
-      go = do
+  concurrently_ (asked recordingLine) (asked soundLine)
+  where
+    asked ls = unless (null ls) (go ls)
+    report ls = forM_ ls $ \l -> do
+      n <- readIORef (lAsked l)
+      when (n > 0) (hSay hands ("verify: " <> lName l <> " was asked " <> show n <> " times in this round"))
+    past t = maybe False (t >=)
+    go ls = do
         t <- now
         if past t due
-          then report
+          then report ls
           else do
             working <- hOpen hands
             if not working
-              then threadDelay 30000000 >> go
+              then threadDelay 30000000 >> go ls
               else do
                 alive <- filterM (fmap (< giveUp) . readIORef . lFails) ls
                 if null alive
-                  then report
+                  then report ls
                   else do
                     ready <- forM alive (\l -> (,) l <$> readIORef (lAt l))
                     worked <- try' (map fst (sortOn snd ready))
                     if worked
-                      then go
+                      then go ls
                       else case due of
-                        Nothing -> report
+                        Nothing -> report ls
                         Just at -> do
                           t' <- now
                           threadDelay (round (max 1 (min 60 (at - t')) * 1e6))
-                          go
-      try' [] = pure False
-      try' (l : rest) = do
-        job <- lNext l
-        case job of
-          Nothing -> try' rest
-          Just ask -> do
-            at <- readIORef (lAt l)
-            t <- now
-            when (at > t) (threadDelay (round ((at - t) * 1e6)))
-            r <- ask
-            t' <- now
-            case r of
-              Right () -> do
-                writeIORef (lFails l) 0
-                modifyIORef' (lAsked l) (+ 1)
-                writeIORef (lAt l) (t' + lEvery l)
-              Left why -> do
-                n <- (+ 1) <$> readIORef (lFails l)
-                writeIORef (lFails l) n
-                writeIORef (lAt l) (t' + afterFailure)
-                when (n == 1) (hSay hands ("verify: " <> lName l <> ": " <> why))
-                when (n == giveUp) (hSay hands ("verify: " <> lName l <> " has failed " <> show giveUp <> " times in a row and is left alone until after the next walk"))
-            pure True
-  unless (null ls) go
+                          go ls
+    try' [] = pure False
+    try' (l : rest) = do
+      job <- lNext l
+      case job of
+        Nothing -> try' rest
+        Just ask -> do
+          at <- readIORef (lAt l)
+          t <- now
+          when (at > t) (threadDelay (round ((at - t) * 1e6)))
+          r <- ask
+          t' <- now
+          case r of
+            Right () -> do
+              writeIORef (lFails l) 0
+              modifyIORef' (lAsked l) (+ 1)
+              writeIORef (lAt l) (t' + lEvery l)
+            Left why -> do
+              n <- (+ 1) <$> readIORef (lFails l)
+              writeIORef (lFails l) n
+              writeIORef (lAt l) (t' + afterFailure)
+              when (n == 1) (hSay hands ("verify: " <> lName l <> ": " <> why))
+              when (n == giveUp) (hSay hands ("verify: " <> lName l <> " has failed " <> show giveUp <> " times in a row and is left alone until the next round"))
+          pure True
+
 
 -- | A line over a queue that is filled from the database fifty at a
 -- time.

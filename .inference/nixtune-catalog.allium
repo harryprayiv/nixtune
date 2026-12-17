@@ -581,14 +581,21 @@ rule AskAcoustID {
             else: Asked = failed with the reason; an earlier answer stays
 
     @guidance
-        -- V2. ASKING IS WAITING, NOT WORK. Both services are asked from
-        -- a thread of their own with its own connection to the
-        -- database, beside the fingerprinting and the analysis, at the
-        -- services' pace whatever cpu_percent is. It rests while the
-        -- catalog is outside its hours.
+        -- V2. ASKING IS WAITING, NOT WORK. Each service is asked from a
+        -- thread of its own with its own connection to the database,
+        -- for as long as the catalog runs: through the walk, the probe,
+        -- the fingerprinting and the analysis, at the service's pace
+        -- whatever cpu_percent is. It rests while the catalog is
+        -- outside its hours. Changed 2026-12-17: at first one thread
+        -- asked both in turn, and only between passes. On blade the
+        -- waits before asking a busy MusicBrainz again were time
+        -- AcoustID was not asked in (482 questions in half an hour,
+        -- where its pace allows about 4,500), and a third of every
+        -- half hour went to the pass with nobody asked.
         -- A failure leaves that service alone for ask_after_failure.
-        -- ask_give_up in a row leave it alone until after the next
-        -- walk, said once in the journal.
+        -- ask_give_up in a row leave it alone until the next round of
+        -- asking, a round being as long as the time between two walks,
+        -- said once in the journal.
 }
 
 invariant TheKeyIsNeverOnACommandLine {
@@ -978,6 +985,28 @@ invariant TheApiOnlyReads {
 --   two calls where there were four; a second run asked nothing; the
 --   seven verdicts as before. 162 tests pass, no warnings on a build
 --   from nothing.
+--   On blade by 16:03, with the search in since 14:51: of 6517
+--   recordings known, 6464 have a length, so the search answers with
+--   what is needed. In one half hour MusicBrainz was asked 179 times
+--   and AcoustID 482, with the key now accepted; 11721 files had a new
+--   verdict at 15:40. 16458 sounds were fingerprinted by 15:25. That
+--   pace of asking is why each service now has its own thread and is
+--   asked through the walks as well (V2). Tried here with the stand-
+--   ins: as a service over two walks both were asked from the start,
+--   and once on an empty database gave the seven verdicts as before.
+--   162 tests pass, no warnings on a build from nothing.
+--   THE TWINS, MEASURED. 1176 pairs on blade, by likeness in tenths
+--   from 0: 38, 27, 13, 21, 35, 41, 89, 168, 332, 397, with 15 at
+--   exactly 1 and 2 too short to compare. Most pairs are over 0.6, a
+--   small clump is under 0.2, and the fewest are between 0.2 and 0.3.
+--   config.different (0.25) sits in that dip and config.same (0.45)
+--   above it, so the first measurement does not ask for either to
+--   move. 78 pairs, about one in fifteen, are under 0.25. Whether those
+--   are different performances has not been checked by ear.
+--   The first suspects read on blade: a 0:40 file tagged as a 5:35
+--   recording, which is a cut-off file; two files a minute and more
+--   longer than the recording they are tagged as; and two copies of
+--   one album track each unlike both other sounds tagged as it.
 --   Not seen: MusicBrainz's real search answer. If its recordings came
 --   back without `length`, every id would be known with no length and
 --   every file plausible at best; `select state, count(*),
@@ -990,14 +1019,19 @@ invariant TheApiOnlyReads {
 --   lines; and after a day `nixtune-catalog suspects` has been read
 --   against the owner's ears.
 --
--- KnownIssue likeness_lines_are_not_measured
---   config.same and config.different are set from how Chromaprint's
---   bits behave in general and have not been measured on pairs known to
---   be one performance or two. Between the two lines the twins say
---   nothing, so a wrong line costs a missed reason before it costs a
---   false one. Closes when: the likeness of some pairs the owner knows
---   (two rips of one record, a studio take and a concert) has been
---   read from the `twins` table.
+-- KnownIssue likeness_lines_are_not_checked_by_ear
+--   config.same and config.different were set from how Chromaprint's
+--   bits behave in general. The first 1176 pairs on blade (2026-12-17,
+--   under verification_tried_with_stand_ins) fall where the lines
+--   expect: a dip between 0.2 and 0.3, most pairs over 0.6. Nobody has
+--   yet listened to pairs under 0.25 to hear whether they are two
+--   performances, and three sounds tagged as one album track were all
+--   unlike each other, which is either three different recordings or
+--   a comparison that fails on some pair of masters. The comparison
+--   lines two fingerprints up at one slide for their whole length, so
+--   two rips that run at slightly different speeds drift apart and
+--   would read as unlike. Closes when: the owner has listened to a
+--   handful of pairs under 0.25.
 --
 -- KnownIssue a_quiet_concert_of_the_right_length_passes
 --   A concert take within a few seconds of the studio one, whose sound

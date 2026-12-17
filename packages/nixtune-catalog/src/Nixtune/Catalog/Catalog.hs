@@ -43,8 +43,9 @@
 --          file is checked against the recording its tags say it is
 --          (Verify, Verdict). Sounds are fingerprinted before the
 --          analysis, in the same time between walks; the two services
---          are asked beside both, on a connection of their own; and
---          every file is judged again after each probe.
+--          are asked the whole time the catalog runs, each from a
+--          thread and a connection of its own; and every file is judged
+--          again after each probe.
 --
 --   STATUS With a status file configured, the counts of files at each
 --          stage, the pace and the time of the last whole pass are
@@ -59,7 +60,7 @@ module Nixtune.Catalog.Catalog
   ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (concurrently_, forConcurrently_)
+import Control.Concurrent.Async (forConcurrently_, link, withAsync)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Control.Exception (IOException, try)
 import Control.Monad (forM, forM_, unless, void, when)
@@ -202,7 +203,7 @@ serve s = do
   mapM_ say verifySaid
   -- The services are asked from a thread of their own, which has its
   -- own connection: one psql child answers one caller at a time.
-  askDb <- forM verifying (\_ -> Psql.open (psqlPath s) (database s))
+  askDb <- forM verifying (\_ -> (,) <$> Psql.open (psqlPath s) (database s) <*> Psql.open (psqlPath s) (database s))
   let hands = Hands (allowed pacer) (restFrom pacer) ((/= Closed) <$> look pacer) say
   recount board db
   let pass = do
@@ -213,7 +214,17 @@ serve s = do
         forM_ verifying (\_ -> Verify.judgeAll hands db)
         passDone board db
       printing due = forM_ verifying $ \b -> forM_ (bFpcalc b) (\fpcalc -> Verify.printAll hands plan db fpcalc due)
-      asking due = forM_ verifying $ \b -> forM_ askDb (\other -> Verify.askAll hands b other due)
+      asking due = forM_ verifying $ \b -> forM_ askDb (\(one, other) -> Verify.askAll hands b one other due)
+      -- The services are asked for as long as the catalog runs, walk or
+      -- no walk, in rounds as long as the time between two walks. A
+      -- round that ends early, because nothing is configured or a
+      -- service was given up on, waits out its time.
+      askForever = do
+        due <- (+ fromIntegral (rescanMinutes s * 60)) <$> now
+        asking (Just due)
+        t <- now
+        when (t < due) (threadDelay (round ((due - t) * 1e6)))
+        askForever
       -- The machine is still watched while waiting, so the pace in
       -- the status file stays true and the file stays fresh.
       waitUntil due = do
@@ -226,10 +237,9 @@ serve s = do
         pass
         say ("pass done; the next walk is in " <> show (rescanMinutes s) <> " minutes" <> maybe "" (const ", and files are checked against their tags until then") verifying <> maybe "" (const ", and recordings are analysed until then") rig)
         due <- (+ fromIntegral (rescanMinutes s * 60)) <$> now
-        concurrently_ (asking (Just due)) $ do
-          printing (Just due)
-          forM_ rig (\r -> analyseAll plan pacer board db r (Just due))
-          waitUntil due
+        printing (Just due)
+        forM_ rig (\r -> analyseAll plan pacer board db r (Just due))
+        waitUntil due
         forever'
   if once s
     then do
@@ -238,9 +248,9 @@ serve s = do
       asking Nothing
       forM_ verifying (\_ -> Verify.judgeAll hands db >> recount board db)
       forM_ rig (\r -> analyseAll plan pacer board db r Nothing)
-      forM_ askDb Psql.close
+      forM_ askDb (\(one, other) -> Psql.close one >> Psql.close other)
       Psql.close db
-    else forever'
+    else withAsync askForever (\asker -> link asker >> forever')
 
 -- | Write down which ffmpeg is making the audio ids, and say so when
 -- it is not the one that made the ids already there.
