@@ -8,7 +8,9 @@ description:
   every audio file: where it is, every tag it carries, its format, and
   an id made from its sound alone, which a retag does not change. Given
   Essentia's music extractor it also analyses every recording for its
-  tempo, key and timbre. It works at a share of the machine set in the
+  tempo, key and timbre. Given Chromaprint's fpcalc and leave to ask
+  MusicBrainz and AcoustID, it checks every file against the recording
+  its tags say it is. It works at a share of the machine set in the
   configuration, at a higher share when the machine is otherwise quiet,
   and only in the hours it is allowed. Specified in
   .inference/nixtune-catalog.allium.
@@ -32,16 +34,21 @@ library
   exposed-modules:
     Nixtune.Catalog.Analyse
     Nixtune.Catalog.Api
+    Nixtune.Catalog.Ask
     Nixtune.Catalog.Catalog
+    Nixtune.Catalog.Child
     Nixtune.Catalog.Json
     Nixtune.Catalog.Machine
     Nixtune.Catalog.Pace
+    Nixtune.Catalog.Print
     Nixtune.Catalog.Probe
     Nixtune.Catalog.Psql
     Nixtune.Catalog.Report
     Nixtune.Catalog.Schema
     Nixtune.Catalog.Settings
     Nixtune.Catalog.Sound
+    Nixtune.Catalog.Verdict
+    Nixtune.Catalog.Verify
     Nixtune.Catalog.Walk
   build-depends:
     , async       >=2.2  && <2.3
@@ -74,13 +81,17 @@ test-suite catalog-tests
   other-modules:
     AnalyseSpec
     ApiSpec
+    AskSpec
     JsonSpec
     MachineSpec
     PaceSpec
+    PrintSpec
     ProbeSpec
     PsqlSpec
     ReportSpec
+    SettingsSpec
     SoundSpec
+    VerdictSpec
     WalkSpec
   ghc-options:      -threaded
   build-depends:

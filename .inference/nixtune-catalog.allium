@@ -49,6 +49,9 @@ config {
     rescan: Duration = 30.minutes
     fetch_command: Path? = null
     fetch_intake: Path? = null              -- required with fetch_command
+    verify_enable: Boolean = false          -- fingerprint every sound and judge every file (rule Judge)
+    verify_contact: String? = null          -- how the owner is reached; MusicBrainz is asked only with one
+    verify_acoustid_key_file: Path? = null  -- AcoustID is asked only with one
     status_file: Path? = "/run/nixtune-catalog/catalog.prom"   -- null: none kept
     api_enable: Boolean = false             -- a second service, nixtune-catalog-api
     api_address: String = "127.0.0.1"
@@ -73,6 +76,21 @@ config {
     quiet_below: Number = -60               -- LUFS, momentary; at or under it a recording is making no sound
     profile_points: Integer = 64
     edge: Duration = 15.seconds             -- how much of each end loud_in and loud_out are the loudness of
+    print_length: Duration = 120.seconds    -- how much of a recording is fingerprinted; AcoustID's own figure
+    print_retry: Duration = 30.days         -- before a sound that could not be fingerprinted is tried again
+    recording_every: Duration = 1.1.seconds -- least time between two questions to MusicBrainz
+    sound_every: Duration = 0.4.seconds     -- and to AcoustID
+    ask_retry: Duration = 1.day             -- before a question that failed is asked again
+    ask_after_failure: Duration = 60.seconds
+    ask_give_up: Integer = 5                -- failures in a row that end the asking of a service until after the next walk
+    slide: Integer = 80                     -- frames each way two fingerprints are slid to line them up; about 10 s
+    shared: Integer = 100                   -- fewest frames two must share to be compared; about 12 s
+    same: Number = 0.45                     -- likeness at or over which two sounds are one performance
+    different: Number = 0.25                -- at or under which they are two
+    strong: Number = 0.8                    -- AcoustID score at or over which a match counts
+    twins_at_most: Integer = 12             -- a recording id on more sounds than this is not compared pair by pair
+    length_agrees: Duration = max(4.seconds, 2 percent)     -- of the recording's length
+    length_differs: Duration = max(10.seconds, 5 percent)
 }
 
 -- ---------------------------------------------------------------------
@@ -410,6 +428,218 @@ rule Arrived {
 }
 
 -- ---------------------------------------------------------------------
+-- Verification: is a file the recording its tags say? Added 2026-12-17.
+--
+-- WHY. The owner tagged the library with Picard, which gave concert
+-- recordings the ids, and so the names, of the studio takes of the same
+-- songs. Album mode then plays an "album" half made of concerts. Nothing
+-- was kept from before the tagging, so what a file is can only be
+-- judged from the file. No witness is infallible: AcoustID's links are
+-- made from other people's tags, which carry the same mistake. So three
+-- witnesses that do not depend on one another are asked, and a file is
+-- called verified only when the two outside ones agree and the third
+-- does not object.
+--
+-- V1. A VERDICT IS NOT A CORRECTION. Nothing is renamed and no tag is
+-- written. The library is still only ever read.
+
+entity Print {
+    -- One for each sound (audio_id).
+    audio_id: String
+    state: printed | failed
+    error: String?
+    seconds: Integer?           -- the file's length, as fpcalc measured it
+    compact: String?            -- the fingerprint as AcoustID takes it
+    frames: List<Integer>       -- the same as 32 bit numbers, about eight a second
+    printed_at: Timestamp
+}
+
+entity Recording {
+    -- What MusicBrainz says a recording id found in the tags stands for.
+    mb_recording: String        -- as it is in the tags
+    state: known | unknown | failed
+    now_id: String?             -- the id it answers with; another, when merged
+    length_ms: Integer?
+    title: String?
+    note: String?               -- the editors' note: "live, 1960-04-09: Kurhaus"
+    error: String?
+    asked_at: Timestamp
+}
+
+entity Asked {
+    -- That AcoustID has been asked what a sound is.
+    audio_id: String
+    state: answered | failed
+    error: String?
+    asked_at: Timestamp
+}
+
+entity HeardAs {
+    -- One recording AcoustID has a matching sound linked to. A sound it
+    -- knows with no recording linked has an empty mb_recording.
+    audio_id: String
+    acoustid: String
+    mb_recording: String
+    score: Number
+    seconds: Number?
+    title: String?
+    artist: String?
+    sources: Integer?           -- how many times that link has been sent in
+}
+
+entity Twin {
+    -- Two sounds tagged as one recording, the lesser audio_id first.
+    a: String
+    b: String
+    likeness: Number?           -- null: too short to compare
+}
+
+entity Verdict {
+    path: Path
+    verdict: verified | plausible | suspect | unchecked | untagged
+    reasons: String             -- in words, for a person; empty for verified
+    judged_at: Timestamp
+}
+
+rule Fingerprint {
+    -- After a pass, before the analysis, until the next walk is due.
+    when: VerifyTurn()
+    requires: config.verify_enable
+    let waiting = Tracks where file.stage = probed and
+        not (print.state = printed or print.printed_at > now - config.print_retry)
+    ensures:
+        for t in waiting.one_per_audio_id.take(8 * workers):
+            -- fpcalc is run twice, once for each form; it prints one a run.
+            Print(t.audio_id) = Fpcalc(t.file, config.print_length), or failed with the reason
+
+    @guidance
+        -- At the catalog's pace, like the probe (rules Purse, Crew).
+        -- A packed fingerprint with any character outside letters,
+        -- digits, - and _ is not one and is not kept, so nothing else
+        -- can reach the form sent to AcoustID.
+        -- A file that is not there when its turn comes marks nothing.
+}
+
+rule AskMusicBrainz {
+    when: AskTurn()
+    requires: config.verify_contact != null
+    let waiting = distinct mb_recording of Tracks where file.stage = probed and mb_recording != "" and
+        not (recording.state != failed or recording.asked_at > now - config.ask_retry)
+    ensures:
+        for id in waiting, no faster than config.recording_every:
+            if not ShapedLikeAnId(id): Recording(id) = unknown       -- nobody is asked
+            else: Recording(id) = MusicBrainz(id): known with what it said, unknown on 404 or 400, failed otherwise
+
+    @guidance
+        -- Only an id of 36 characters, hexadecimal in groups of 8, 4,
+        -- 4, 4 and 12, is ever put in an address.
+        -- 503 and 429 are "busy": failed, and asked again after
+        -- ask_retry.
+}
+
+rule AskAcoustID {
+    when: AskTurn()
+    requires: config.verify_acoustid_key_file != null and KeyIsLettersAndDigits()
+    let waiting = Prints where state = printed and a probed file holds the sound and
+        not (asked.state != failed or asked.asked_at > now - config.ask_retry)
+    ensures:
+        for p in waiting, no faster than config.sound_every:
+            let answer = AcoustID(p.compact, p.seconds)
+            if answer worked: HeardAs(p.audio_id) = answer's matches, replacing what was there; Asked = answered
+            else: Asked = failed with the reason; an earlier answer stays
+
+    @guidance
+        -- V2. ASKING IS WAITING, NOT WORK. Both services are asked from
+        -- a thread of their own with its own connection to the
+        -- database, beside the fingerprinting and the analysis, at the
+        -- services' pace whatever cpu_percent is. It rests while the
+        -- catalog is outside its hours.
+        -- A failure leaves that service alone for ask_after_failure.
+        -- ask_give_up in a row leave it alone until after the next
+        -- walk, said once in the journal.
+}
+
+invariant TheKeyIsNeverOnACommandLine {
+    -- The AcoustID key is read from a file, goes to curl on standard
+    -- input, and is in no argument, journal line or table. The unit
+    -- takes the file as a systemd credential, so it may be readable by
+    -- root alone.
+}
+
+invariant WhatLeavesTheMachine {
+    -- To MusicBrainz: recording ids from the tags. To AcoustID: a
+    -- fingerprint and a length. To both: config.verify_contact. No
+    -- file name, tag or path.
+}
+
+rule CompareTwins {
+    when: PassProbed()
+    let pairs = pairs (a < b) of printed sounds whose tracks share an mb_recording, where
+        the recording is on at most config.twins_at_most sounds and Twin(a, b) = null
+    ensures:
+        for (a, b) in pairs: Twin(a, b).likeness = Likeness(Print(a).frames, Print(b).frames)
+
+    @guidance
+        -- Likeness: at each slide of up to config.slide frames either
+        -- way, the share of bits on which the overlapping frames agree,
+        -- stretched so a half is 0 and all is 1; the best slide's
+        -- figure. Null when no slide leaves config.shared frames in
+        -- common. It asks nobody outside the library.
+}
+
+rule Judge {
+    -- Every probed file, on every pass, from the tables.
+    when: PassProbed() after CompareTwins
+    ensures:
+        for t in Tracks where file.stage = probed:
+            let length =
+                agrees   if |t.duration - recording.length| <= config.length_agrees
+                differs  if it is > config.length_differs
+                near     if between
+                unknown  if MusicBrainz gave no length or was not asked
+            let heard = HeardAs(t.audio_id) where score >= config.strong and mb_recording != ""
+            let sound =
+                unasked  if Asked(t.audio_id).state != answered
+                agrees   if heard names t.mb_recording or recording.now_id
+                unknown  if heard is empty
+                differs  otherwise
+            let alike, unlike = counts of Twins of t.audio_id, among sounds now tagged t.mb_recording,
+                with likeness >= config.same and <= config.different
+            let twins =
+                fine      if unlike = 0 or alike >= unlike
+                split     if alike = 0 and unlike = 1
+                outvoted  otherwise
+            Verdict(t.path) =
+                untagged   if t.mb_recording is empty
+                unchecked  if nothing was asked and there are no twins
+                suspect    if recording.state = unknown
+                verified   if length = agrees and sound = agrees and twins = fine
+                suspect    if length = differs or twins = outvoted or (sound = differs and length != agrees)
+                plausible  otherwise
+        Verdicts of paths no longer probed are removed.
+
+    @guidance
+        -- V3. THE LENGTH OUTRANKS ACOUSTID. A file that runs a minute
+        -- longer than the recording it is tagged as is suspect even
+        -- when AcoustID links its sound to that recording, because that
+        -- link is the mistake being looked for.
+        -- V4. ACOUSTID NAMING OTHER RECORDINGS IS NOT ENOUGH ALONE.
+        -- MusicBrainz often has one performance under several ids
+        -- nobody has merged. With a length that agrees the file is
+        -- plausible; without one it is suspect.
+        -- V5. TWO SOUNDS THAT DIFFER ARE NOT CHOSEN BETWEEN. With one
+        -- other sound tagged as the recording and the two unlike, both
+        -- are plausible with the reason.
+        -- V6. A VERDICT IS NEVER OLDER THAN ITS EVIDENCE BY MORE THAN
+        -- ONE PASS, and a change to this rule reaches every file on the
+        -- next pass with nothing asked again.
+        -- `nixtune-catalog suspects` lists the suspect files with their
+        -- reasons and, from HeardAs, the other recordings AcoustID has
+        -- for a sound of the file's length. `nixtune-catalog check FILE`
+        -- judges one file without the database and without its twins.
+}
+
+-- ---------------------------------------------------------------------
 -- The status file
 
 rule Status {
@@ -419,6 +649,7 @@ rule Status {
         WrittenWhole(config.status_file, Report{
             files: for stage in {found, probed, failed, gone}: Count(File where stage = stage),
             wanted: for state in {wanted, asked, arrived, failed}: Count(Wanted where state = state),
+            checked: for v in {verified, plausible, suspect, unchecked, untagged}: Count(Verdict where verdict = v),
             pace: if mode = closed then 0 else mode.percent,
             last_pass: Meta["last_pass"] or 0,
             written: now
@@ -650,6 +881,65 @@ invariant TheApiOnlyReads {
 --   Closes when: on blade, `nixtune-catalog sound FILE` on a real
 --   record prints every line with a figure, and after a day
 --   `select pg_size_pretty(pg_total_relation_size('sound'))` is known.
+--
+-- KnownIssue verification_tried_with_stand_ins
+--   Added 2026-12-17. fpcalc could not be fetched where this was
+--   written, and neither service can be reached from there. What was
+--   run: the real ffmpeg and ffprobe on seven generated files, a
+--   stand-in fpcalc whose fingerprint depends on which performance a
+--   file's name says it holds, a stand-in curl answering as MusicBrainz
+--   and AcoustID do, and PostgreSQL 16.
+--   Results, 2026-12-17:
+--     one whole run (`run --once`): 7 sounds fingerprinted, MusicBrainz
+--       asked 4 times, AcoustID 7, 3 pairs compared. Two rips of a
+--       studio take: verified, likeness 1.00. A 31 s file tagged as the
+--       20 s studio recording, whose sound AcoustID links to both the
+--       studio id and a concert id: suspect, "it runs 0:31 and the
+--       recording it is tagged as runs 0:20; it sounds unlike 2 of the
+--       2 other sounds tagged as this recording", likeness 0.08 to each
+--       rip. An id MusicBrainz answers 404 for: suspect. No id:
+--       untagged. An id with no length and a sound AcoustID does not
+--       know: plausible. A right one: verified.
+--     a second run asked nothing again (15 calls of curl before, 15
+--       after) and changed no verdict.
+--     as a service over two walks: the asking ran beside the
+--       fingerprinting on its own connection, and the verdicts settled
+--       on the second pass.
+--     both services failing: the reason in the journal once for each,
+--       a failed row for each question tried, verdicts from the twins
+--       alone.
+--     the key: in the form on curl's input, in no argument of any call.
+--     `suspects` and `check FILE` print what the tables hold.
+--     the status file carries the five verdict counts.
+--   155 tests pass with GHC 9.4.7 and no warnings on a build from
+--   nothing. The NixOS module was evaluated with verification on, on
+--   with no contact or key, and off; not built.
+--   Not seen: the real fpcalc's output, AcoustID's real answer (in
+--   particular whether it takes `sources` in `meta`), MusicBrainz's
+--   real answer, the judging query's speed on 80,000 files.
+--   Closes when: on blade, `nixtune-catalog check FILE` on a real
+--   record prints a fingerprint, MusicBrainz's line and AcoustID's
+--   lines; and after a day `nixtune-catalog suspects` has been read
+--   against the owner's ears.
+--
+-- KnownIssue likeness_lines_are_not_measured
+--   config.same and config.different are set from how Chromaprint's
+--   bits behave in general and have not been measured on pairs known to
+--   be one performance or two. Between the two lines the twins say
+--   nothing, so a wrong line costs a missed reason before it costs a
+--   false one. Closes when: the likeness of some pairs the owner knows
+--   (two rips of one record, a studio take and a concert) has been
+--   read from the `twins` table.
+--
+-- KnownIssue a_quiet_concert_of_the_right_length_passes
+--   A concert take within a few seconds of the studio one, whose sound
+--   AcoustID has linked to the studio id, with no other copy in the
+--   library, is verified. Nothing here listens for an audience.
+--
+-- KnownIssue verdicts_are_not_used_by_the_page
+--   The api does not send a file's verdict and album mode does not
+--   leave suspect files out. The verdicts are read with
+--   `nixtune-catalog suspects` and in the database.
 --
 -- KnownIssue energy_is_a_first_reckoning
 --   Sound.energy (1 to 10, from lufs, onset_rate, brightness,

@@ -26,6 +26,7 @@ module Nixtune.Catalog.Report
 import Control.Exception (IOException, try)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as B
+import Nixtune.Catalog.Verdict (verdicts)
 import System.Directory (renameFile)
 
 -- | The numbers.
@@ -35,6 +36,8 @@ import System.Directory (renameFile)
 --   sound     how many recordings are at each state of analysis
 --             (`sounds`), likewise; all 0 where nothing is analysed
 --   wanted    how many wanted tracks are in each state, likewise
+--   checked   how many files have each verdict (Verdict), likewise;
+--             all 0 where nothing is verified
 --   pace      the percent of the machine the catalog may use now; 0
 --             while it rests (outside its hours, or the machine is in
 --             use and its steady share is 0)
@@ -47,6 +50,7 @@ data Report = Report
   { files :: ![(ByteString, Int)]
   , sound :: ![(ByteString, Int)]
   , wanted :: ![(ByteString, Int)]
+  , checked :: ![(ByteString, Int)]
   , pace :: !Int
   , lastPass :: !(Maybe Integer)
   , written :: !Integer
@@ -84,6 +88,10 @@ render r =
          , "# TYPE nixtune_catalog_wanted gauge"
          ]
       <> [ "nixtune_catalog_wanted{state=\"" <> s <> "\"} " <> count s (wanted r) | s <- wants ]
+      <> [ "# HELP nixtune_catalog_verdict Files, by whether each is believably the recording its tags say. suspect: a witness disagrees, and a person should look."
+         , "# TYPE nixtune_catalog_verdict gauge"
+         ]
+      <> [ "nixtune_catalog_verdict{verdict=\"" <> s <> "\"} " <> count s (checked r) | s <- verdicts ]
       <> [ "# HELP nixtune_catalog_pace_percent The share of the machine the catalog may use now. 0 while it rests."
          , "# TYPE nixtune_catalog_pace_percent gauge"
          , "nixtune_catalog_pace_percent " <> number (toInteger (pace r))

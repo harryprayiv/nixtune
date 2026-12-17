@@ -16,6 +16,20 @@
 --            again (Catalog, the ANALYSE stage).
 --   wanted   tracks somebody wants that the library lacks, and how far
 --            the fetch command has got with each (Catalog, rule Fetch).
+--   prints   a recording's fingerprint, in both its forms (Print), or
+--            why none could be made. One row for each audio id.
+--   asked    that AcoustID has been asked what a sound is, and
+--   heard_as what it answered: the recordings it has that sound linked
+--            to, each with the score of the match (Ask).
+--   recordings  what MusicBrainz says a recording id in the tags stands
+--            for: its length, its title, the editors' note, and the id
+--            it answers to now if it has been merged (Ask).
+--   twins    how alike two sounds are that are tagged as one recording
+--            (Print.likeness), each pair once, the lesser id first.
+--   verdicts whether each file is believably the recording its tags
+--            say, and why (Verdict). Written again from the tables
+--            above on every pass, so it never holds anything they do
+--            not.
 --   meta     the schema's version and the walk counter.
 module Nixtune.Catalog.Schema
   ( schema
@@ -111,4 +125,46 @@ schema =
     \ added_at timestamptz not null default now(),\
     \ asked_at timestamptz)"
   , "create unique index if not exists wanted_once on wanted (source, source_ref, coalesce(mb_recording, ''), coalesce(isrc, ''), coalesce(artist, ''), coalesce(title, ''))"
+  , "create table if not exists prints (\
+    \ audio_id text primary key,\
+    \ state text not null check (state in ('printed', 'failed')),\
+    \ error text,\
+    \ seconds integer,\
+    \ compact text,\
+    \ frames integer[],\
+    \ printed_at timestamptz not null default now())"
+  , "create table if not exists asked (\
+    \ audio_id text primary key,\
+    \ state text not null check (state in ('answered', 'failed')),\
+    \ error text,\
+    \ asked_at timestamptz not null default now())"
+  -- A sound AcoustID knows with no recording linked to it is a row
+  -- with an empty mb_recording.
+  , "create table if not exists heard_as (\
+    \ audio_id text not null,\
+    \ acoustid text not null,\
+    \ mb_recording text not null,\
+    \ score real not null,\
+    \ seconds real, title text, artist text, sources integer,\
+    \ primary key (audio_id, acoustid, mb_recording))"
+  , "create index if not exists heard_as_recording on heard_as (mb_recording)"
+  , "create table if not exists recordings (\
+    \ mb_recording text primary key,\
+    \ state text not null check (state in ('known', 'unknown', 'failed')),\
+    \ now_id text,\
+    \ length_ms integer, title text, note text,\
+    \ error text,\
+    \ asked_at timestamptz not null default now())"
+  , "create table if not exists twins (\
+    \ a text not null,\
+    \ b text not null,\
+    \ likeness real,\
+    \ primary key (a, b))"
+  , "create index if not exists twins_b on twins (b)"
+  , "create table if not exists verdicts (\
+    \ path text primary key references files (path) on delete cascade,\
+    \ verdict text not null check (verdict in ('verified', 'plausible', 'suspect', 'unchecked', 'untagged')),\
+    \ reasons text not null default '',\
+    \ judged_at timestamptz not null default now())"
+  , "create index if not exists verdicts_verdict on verdicts (verdict)"
   ]

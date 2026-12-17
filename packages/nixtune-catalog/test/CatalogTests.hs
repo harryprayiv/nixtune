@@ -2,14 +2,18 @@ module Main (main) where
 
 import AnalyseSpec qualified
 import ApiSpec qualified
+import AskSpec qualified
 import JsonSpec qualified
 import MachineSpec qualified
 import PaceSpec qualified
+import PrintSpec qualified
 import ProbeSpec qualified
 import PsqlSpec qualified
 import ReportSpec qualified
+import SettingsSpec qualified
 import SoundSpec qualified
 import Test.Hspec (hspec)
+import VerdictSpec qualified
 import WalkSpec qualified
 
 main :: IO ()
@@ -24,3 +28,7 @@ main = hspec $ do
   SoundSpec.spec
   AnalyseSpec.spec
   ApiSpec.spec
+  SettingsSpec.spec
+  PrintSpec.spec
+  AskSpec.spec
+  VerdictSpec.spec

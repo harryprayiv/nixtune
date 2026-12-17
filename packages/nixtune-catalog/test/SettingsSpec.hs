@@ -1,0 +1,32 @@
+module SettingsSpec (spec) where
+
+import Data.Either (isLeft)
+import Nixtune.Catalog.Settings
+import Test.Hspec
+
+-- | The settings a command line gives, whichever command it is for.
+given :: [String] -> Maybe Settings
+given args = case parse args of
+  Right (Run s) -> Just s
+  Right (Check s _) -> Just s
+  Right (Suspects s) -> Just s
+  _ -> Nothing
+
+spec :: Spec
+spec = describe "the command line, for checking files against their tags" $ do
+  it "takes fpcalc, a contact and a key file for run" $
+    fmap (\s -> (fpcalcPath s, contact s, acoustidKeyFile s, curlPath s)) (given [ "run", "--root", "/music", "--fpcalc", "/bin/fpcalc", "--contact", "harry@example.org", "--acoustid-key-file", "/run/secrets/acoustid", "--curl", "/bin/curl" ])
+      `shouldBe` Just (Just "/bin/fpcalc", Just "harry@example.org", Just "/run/secrets/acoustid", "/bin/curl")
+  it "checks nothing unless told to" $
+    fmap (\s -> (fpcalcPath s, contact s, acoustidKeyFile s)) (given [ "run", "--root", "/music" ]) `shouldBe` Just (Nothing, Nothing, Nothing)
+  it "wants the key file by its whole path, and a contact on one line" $ do
+    parse [ "run", "--root", "/music", "--acoustid-key-file", "key" ] `shouldSatisfy` isLeft
+    parse [ "run", "--root", "/music", "--contact", "a\nb" ] `shouldSatisfy` isLeft
+    parse [ "run", "--root", "/music", "--contact", "" ] `shouldSatisfy` isLeft
+  it "takes a file first for check, and needs fpcalc" $ do
+    (fmap fpcalcPath (given [ "check", "/music/a.flac", "--fpcalc", "fpcalc" ])) `shouldBe` Just (Just "fpcalc")
+    parse [ "check", "/music/a.flac" ] `shouldSatisfy` isLeft
+    parse [ "check", "--fpcalc", "fpcalc" ] `shouldSatisfy` isLeft
+  it "lists 200 suspects unless told how many" $ do
+    fmap listed (given [ "suspects" ]) `shouldBe` Just 200
+    fmap listed (given [ "suspects", "--limit", "25" ]) `shouldBe` Just 25

@@ -39,6 +39,13 @@
 --          there when its turn comes (a NAS that went away) marks
 --          nothing, and the stage rests until the next pass.
 --
+--   VERIFY With fpcalc, a contact or an AcoustID key configured, every
+--          file is checked against the recording its tags say it is
+--          (Verify, Verdict). Sounds are fingerprinted before the
+--          analysis, in the same time between walks; the two services
+--          are asked beside both, on a connection of their own; and
+--          every file is judged again after each probe.
+--
 --   STATUS With a status file configured, the counts of files at each
 --          stage, the pace and the time of the last whole pass are
 --          kept in it (Report), for the node exporter and for a status
@@ -52,7 +59,7 @@ module Nixtune.Catalog.Catalog
   ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (forConcurrently_)
+import Control.Concurrent.Async (concurrently_, forConcurrently_)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Control.Exception (IOException, try)
 import Control.Monad (forM, forM_, unless, void, when)
@@ -77,6 +84,8 @@ import Nixtune.Catalog.Settings (Settings (..), Wish (..))
 import Nixtune.Catalog.Json qualified as Json
 import Nixtune.Catalog.Sound (Loudness (..), Traits (..), Wheel (..), analysisVersion, arrayLiteral, camelot)
 import Nixtune.Catalog.Sound qualified as Sound
+import Nixtune.Catalog.Verify (Bench (..), Hands (..))
+import Nixtune.Catalog.Verify qualified as Verify
 import Nixtune.Catalog.Walk (Found (..), nameCrc, relativeTo, walk)
 import Numeric (showFFloat)
 import System.Directory (doesDirectoryExist, doesFileExist)
@@ -189,13 +198,22 @@ serve s = do
   board <- newStatus s db
   pacer <- Pacer (limits s) (pCores plan) <$> newIORef watching <*> newIORef Nothing <*> newIORef 0 <*> newMVar (purse t0 own0) <*> pure (paceChanged board) <*> pure (beat board)
   rig <- analysisRig s
+  (verifying, verifySaid) <- Verify.bench s
+  mapM_ say verifySaid
+  -- The services are asked from a thread of their own, which has its
+  -- own connection: one psql child answers one caller at a time.
+  askDb <- forM verifying (\_ -> Psql.open (psqlPath s) (database s))
+  let hands = Hands (allowed pacer) (restFrom pacer) ((/= Closed) <$> look pacer) say
   recount board db
   let pass = do
         walkAll s pacer db
         recount board db
         probeAll s plan pacer board db
         fetchAll s pacer db
+        forM_ verifying (\_ -> Verify.judgeAll hands db)
         passDone board db
+      printing due = forM_ verifying $ \b -> forM_ (bFpcalc b) (\fpcalc -> Verify.printAll hands plan db fpcalc due)
+      asking due = forM_ verifying $ \b -> forM_ askDb (\other -> Verify.askAll hands b other due)
       -- The machine is still watched while waiting, so the pace in
       -- the status file stays true and the file stays fresh.
       waitUntil due = do
@@ -206,13 +224,22 @@ serve s = do
           waitUntil due
       forever' = do
         pass
-        say ("pass done; the next walk is in " <> show (rescanMinutes s) <> " minutes" <> maybe "" (const ", and recordings are analysed until then") rig)
+        say ("pass done; the next walk is in " <> show (rescanMinutes s) <> " minutes" <> maybe "" (const ", and files are checked against their tags until then") verifying <> maybe "" (const ", and recordings are analysed until then") rig)
         due <- (+ fromIntegral (rescanMinutes s * 60)) <$> now
-        forM_ rig (\r -> analyseAll plan pacer board db r (Just due))
-        waitUntil due
+        concurrently_ (asking (Just due)) $ do
+          printing (Just due)
+          forM_ rig (\r -> analyseAll plan pacer board db r (Just due))
+          waitUntil due
         forever'
   if once s
-    then pass >> forM_ rig (\r -> analyseAll plan pacer board db r Nothing) >> Psql.close db
+    then do
+      pass
+      printing Nothing
+      asking Nothing
+      forM_ verifying (\_ -> Verify.judgeAll hands db >> recount board db)
+      forM_ rig (\r -> analyseAll plan pacer board db r Nothing)
+      forM_ askDb Psql.close
+      Psql.close db
     else forever'
 
 -- | Write down which ffmpeg is making the audio ids, and say so when
@@ -254,7 +281,7 @@ newStatus s db = do
         [ [ Just v ] ] -> fst <$> B.readInteger v
         _ -> Nothing
   let waiting = const (unheard s) <$> extractorPath s
-  (\held -> Status (statusFile s) held waiting) <$> newMVar (Report [] [] [] 0 finished 0)
+  (\held -> Status (statusFile s) held waiting) <$> newMVar (Report [] [] [] [] 0 finished 0)
 
 -- | Change what is reported and write the file.
 publish :: Status -> (Report -> Report) -> IO ()
@@ -292,7 +319,8 @@ recount st db = forM_ (sPath st) $ \_ -> do
   waiting <- maybe (pure []) (\from -> rows db ("select count(distinct t.audio_id) " <> from)) (sUnheard st)
   let pairs rs = [ (k, fromInteger n) | [ Just k, Just v ] <- rs, Just (n, _) <- [ B.readInteger v ] ]
       still = [ ("waiting", fromInteger n) | [ Just v ] <- waiting, Just (n, _) <- [ B.readInteger v ] ]
-  publish st (\r -> r { files = pairs byStage, sound = pairs bySound <> still, wanted = pairs byState })
+  byVerdict <- Verify.counts db
+  publish st (\r -> r { files = pairs byStage, sound = pairs bySound <> still, wanted = pairs byState, checked = byVerdict })
 
 -- | A whole pass has finished. The time is written to the database as
 -- well as to the file.
@@ -669,6 +697,8 @@ status s = do
   forM_ recent $ \r -> say ("sound failed lately: " <> unwords [ untext v | Just v <- r ])
   wants <- rows db "select state, count(*) from wanted group by state order by state"
   forM_ wants $ \r -> say ("wanted " <> unwords [ untext v | Just v <- r ])
+  judged <- rows db "select verdict, count(*) from verdicts group by verdict order by verdict"
+  forM_ judged $ \r -> say ("verdict " <> unwords [ untext v | Just v <- r ])
   Psql.close db
 
 -- | Add one wanted track.

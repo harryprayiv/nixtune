@@ -87,6 +87,58 @@
 # goes, so stopping the service loses at most the few recordings in hand.
 #
 # ============================================================================
+# THE CHECK AGAINST THE TAGS
+# ============================================================================
+#
+# With verify.enable, every file is checked against the MusicBrainz
+# recording id in its tags: is this file believably that recording? A
+# tagger can give a concert recording the id of the studio take of the
+# same song, and every name on the file is then the studio album's.
+# packages/nixtune-catalog/src/Nixtune/Catalog/Verdict.hs says how the
+# evidence is weighed. There are three witnesses:
+#
+#   the length   MusicBrainz is asked how long the recording is, and the
+#                file should run about that long. Needs verify.contact.
+#   the sound    AcoustID is sent the file's fingerprint and asked which
+#                recordings that sound is linked to. Needs
+#                verify.acoustidKeyFile.
+#   the twins    other files tagged as the same recording are compared
+#                with this one by fingerprint. Needs nothing.
+#
+# Each file gets a verdict: verified, plausible, suspect, unchecked or
+# untagged. Nothing is renamed and no tag is written. The library is
+# still only ever read.
+#
+#   nixtune-catalog suspects     lists the suspect files, why each is
+#                                one, and what AcoustID calls a sound of
+#                                that length
+#   nixtune-catalog check FILE   checks one file and writes nothing
+#
+# Run either as the catalog's account, which is the one the database
+# admits: sudo -u nixtune-catalog nixtune-catalog suspects
+#
+# WHAT LEAVES THE MACHINE. To MusicBrainz, the recording ids in the tags.
+# To AcoustID, a fingerprint of the first two minutes of each recording
+# and its length. No file name, tag or path. MusicBrainz is asked once a
+# second and AcoustID three times in two, which is under what each
+# allows, so a library of 80,000 recordings is asked about in about a
+# day, whatever cpu.percent is.
+#
+# verify.contact is put in the name the catalog gives MusicBrainz, which
+# asks every program to say how its owner can be reached. An address or
+# a page of yours.
+#
+# verify.acoustidKeyFile holds an application key, which is free and is
+# registered at https://acoustid.org/new-application. The file is read
+# by systemd as root and handed to the service as a credential, so it
+# can be a secret only root reads. The key goes to curl on its standard
+# input and is never on a command line, in the journal or in the
+# database.
+#
+# Fingerprinting is about a second of one processor a recording, and is
+# done before the analysis in the time between two walks.
+#
+# ============================================================================
 # THE STATUS FILE
 # ============================================================================
 #
@@ -106,6 +158,9 @@
 #                                            does; in use, and waiting again
 #   nixtune_catalog_sound{state="failed"}    recordings that could not be
 #   nixtune_catalog_wanted{state="..."}      wanted, asked, arrived, failed
+#   nixtune_catalog_verdict{verdict="..."}   files that are verified,
+#                                            plausible, suspect, unchecked,
+#                                            untagged
 #   nixtune_catalog_pace_percent             its share now; 0 while resting
 #   nixtune_catalog_last_pass_timestamp_seconds   when a whole pass last ended
 #   nixtune_catalog_written_timestamp_seconds     when the file was written
@@ -175,6 +230,10 @@ let
   # so that is the message a person sees.
   canAnalyse = lib.meta.availableOn pkgs.stdenv.hostPlatform cfg.analysis.package;
 
+  # Where systemd puts the AcoustID key for the service to read
+  # (LoadCredential, below).
+  acoustidKey = "/run/credentials/nixtune-catalog.service/acoustid";
+
   args = [
     "run"
     "--database"
@@ -219,6 +278,20 @@ let
     cfg.analysis.scratch
     "--analyse-max-minutes"
     (toString cfg.analysis.maxMinutes)
+  ]
+  ++ lib.optionals cfg.verify.enable [
+    "--fpcalc"
+    "${cfg.verify.package}/bin/fpcalc"
+    "--curl"
+    "${pkgs.curl}/bin/curl"
+  ]
+  ++ lib.optionals (cfg.verify.enable && cfg.verify.contact != null) [
+    "--contact"
+    cfg.verify.contact
+  ]
+  ++ lib.optionals (cfg.verify.enable && cfg.verify.acoustidKeyFile != null) [
+    "--acoustid-key-file"
+    acoustidKey
   ]
   ++ lib.optionals (cfg.fetch.command != null) [
     "--fetch-command"
@@ -412,6 +485,44 @@ in
       };
     };
 
+    verify = {
+      enable = lib.mkEnableOption ''
+        checking every file against the recording its tags say it is,
+        by fingerprint, length and the other files tagged the same. See
+        "The check against the tags" at the top of nix/module/catalog.nix
+      '';
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = pkgs.chromaprint;
+        defaultText = lib.literalExpression "pkgs.chromaprint";
+        description = "The package whose bin/fpcalc makes the fingerprints.";
+      };
+      contact = lib.mkOption {
+        type = lib.types.nullOr (lib.types.strMatching "[^[:cntrl:]]+");
+        default = null;
+        example = "you@example.org";
+        description = ''
+          An address or a page you can be reached at. MusicBrainz asks
+          every program that uses it to say, and is asked how long each
+          recording is only when this is set. It is sent to MusicBrainz
+          and AcoustID with every question and is on the service's
+          command line.
+        '';
+      };
+      acoustidKeyFile = lib.mkOption {
+        type = lib.types.nullOr (lib.types.strMatching "/.*");
+        default = null;
+        example = "/run/secrets/acoustid";
+        description = ''
+          A file holding an AcoustID application key and nothing else.
+          AcoustID is asked what each sound is only when this is set.
+          systemd reads the file as root, so it need not be readable by
+          the catalog's account. How it gets onto the machine is the
+          consumer's business.
+        '';
+      };
+    };
+
     api = {
       enable = lib.mkEnableOption ''
         nixtune-catalog-api, which answers players' pages over HTTP from
@@ -476,6 +587,10 @@ in
         message = "services.nixtune-catalog.database.url is set while database.createLocally is on. Turn createLocally off to use another database.";
       }
     ];
+
+    # So `nixtune-catalog status`, `suspects` and `check` can be run by
+    # hand on the machine that keeps the catalog.
+    environment.systemPackages = [ cfg.package ];
 
     users.users.nixtune-catalog = {
       isSystemUser = true;
@@ -549,6 +664,9 @@ in
       serviceConfig = {
         ExecStart = lib.escapeShellArgs ([ (lib.getExe cfg.package) ] ++ args);
         EnvironmentFile = lib.mkIf (cfg.database.environmentFile != null) cfg.database.environmentFile;
+        LoadCredential = lib.mkIf (cfg.verify.enable && cfg.verify.acoustidKeyFile != null) [
+          "acoustid:${cfg.verify.acoustidKeyFile}"
+        ];
         # A database that is restarting, or a NAS that is down at boot:
         # try again in half a minute, for ever. Every stage keeps its
         # place in the tables.

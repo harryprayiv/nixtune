@@ -1,0 +1,676 @@
+-- | The verification stage: is each file the recording its tags say?
+--
+-- Verdict says what the question is and how the evidence is weighed.
+-- This module gathers the evidence and keeps it, in four parts that
+-- each keep their place in the database like every other stage.
+--
+--   PRINT   Every sound is fingerprinted once (Print), from whichever
+--           file of it is first by path. This is work for a processor
+--           and is done at the catalog's pace, before the analysis in
+--           the time between two walks, because it is a second or two
+--           a recording where the analysis is most of a minute.
+--
+--   ASK     MusicBrainz is asked about every recording id in the tags,
+--           and AcoustID about every fingerprint (Ask). This is waiting
+--           and no work: each service is asked no faster than it allows
+--           (`recordingEvery`, `soundEvery`), whatever the pace is. So
+--           it runs beside the print and the analysis, on a connection
+--           to the database of its own, and a library takes about a
+--           day whatever the machine. It rests when the catalog is
+--           outside its hours.
+--
+--   TWINS   Sounds tagged as one recording are compared with each
+--           other, each pair once.
+--
+--   JUDGE   Every file's evidence is read back and weighed, and the
+--           verdict written down with its reasons. This is done again
+--           on every pass, from the tables, so a verdict is never older
+--           than the evidence and a change in how evidence is weighed
+--           reaches every file on the next pass with nothing asked
+--           again.
+--
+-- A service that fails is asked again later: a recording or a sound
+-- whose question failed is tried again after a day. Five failures in a
+-- row and that service is left alone until after the next walk, with
+-- the reason in the journal once.
+--
+-- THE KEY. AcoustID wants an application key, which is free and is
+-- registered at acoustid.org. The catalog reads it from a file, hands
+-- it to curl on standard input, and never writes it to the journal,
+-- the database or a command line.
+module Nixtune.Catalog.Verify
+  ( Bench (..)
+  , Hands (..)
+  , bench
+  , keyOk
+  , printAll
+  , askAll
+  , judgeAll
+  , counts
+  , check
+  , suspects
+  ) where
+
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.Async (forConcurrently_)
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
+import Control.Exception (IOException, try)
+import Control.Monad (filterM, forM, forM_, unless, when)
+import Data.ByteString (ByteString)
+import Data.ByteString.Char8 qualified as B
+import Data.Char (isAlphaNum, isSpace, toLower)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
+import Data.List (sortOn)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe, mapMaybe)
+import Data.Text qualified as T
+import Data.Text.Encoding (decodeUtf8', encodeUtf8)
+import Data.Time.Clock.POSIX (getPOSIXTime)
+import Nixtune.Catalog.Ask (Curl (..), Match (..), Named (..), Recording (..), agent, askRecording, askSound, recordingUrl)
+import Nixtune.Catalog.Machine (Plan (..))
+import Nixtune.Catalog.Pace (crew)
+import Nixtune.Catalog.Print (Print (..), different, likeness, same, signed, unsigned)
+import Nixtune.Catalog.Print qualified as Print
+import Nixtune.Catalog.Probe (Facts (..), Tools (..), probe)
+import Nixtune.Catalog.Psql (Db, copyIn, exec, rows)
+import Nixtune.Catalog.Psql qualified as Psql
+import Nixtune.Catalog.Schema (schema)
+import Nixtune.Catalog.Settings (Settings (..))
+import Nixtune.Catalog.Verdict (Evidence (..), Recorded (..), Sounded (..), clock, judge, strong, word)
+import Numeric (showFFloat)
+import System.Directory (doesFileExist)
+import System.Exit (exitFailure)
+import System.IO (hPutStrLn, stderr)
+
+-- | What the stage has to work with, from the settings.
+data Bench = Bench
+  { bFpcalc :: !(Maybe FilePath)
+  , bCurl :: !Curl
+  , bMusicBrainz :: !Bool
+  -- ^ a contact was given, so MusicBrainz is asked
+  , bKey :: !(Maybe ByteString)
+  -- ^ the AcoustID key, so AcoustID is asked
+  }
+
+-- | The catalog's pacing, as the stage needs it. Catalog owns the pace
+-- and hands these over.
+data Hands = Hands
+  { hAllowed :: !(IO Int)
+  -- ^ wait until work is allowed, and say at what percent
+  , hRested :: !(Double -> Integer -> IO ())
+  -- ^ rest after reading so many bytes in so long
+  , hOpen :: !(IO Bool)
+  -- ^ whether the catalog may work at all just now
+  , hSay :: !(String -> IO ())
+  }
+
+now :: IO Double
+now = realToFrac <$> getPOSIXTime
+
+text :: String -> ByteString
+text = encodeUtf8 . T.pack
+
+untext :: ByteString -> String
+untext = either (const "") T.unpack . decodeUtf8'
+
+int :: Integral a => a -> ByteString
+int = B.pack . show . toInteger
+
+whole :: Maybe ByteString -> Maybe Int
+whole v = v >>= B.readInt >>= \(n, rest) -> if B.null rest then Just n else Nothing
+
+lower :: ByteString -> ByteString
+lower = B.map toLower
+
+-- | An AcoustID key is letters and digits. Anything else in the file is
+-- not sent.
+keyOk :: ByteString -> Bool
+keyOk k = not (B.null k) && B.length k <= 64 && B.all isAlphaNum k
+
+-- | What the settings give the stage, and what to say about it in the
+-- journal. Nothing when no part of the stage is configured.
+bench :: Settings -> IO (Maybe Bench, [String])
+bench s = do
+  (key, keySaid) <- case acoustidKeyFile s of
+    Nothing -> pure (Nothing, [ "verify: no AcoustID key file is set, so AcoustID is not asked what a sound is" ])
+    Just path -> do
+      r <- try (B.readFile path)
+      pure $ case r of
+        Left (e :: IOException) -> (Nothing, [ "verify: the AcoustID key file cannot be read, so AcoustID is not asked: " <> show e ])
+        Right bytes ->
+          let k = B.filter (not . isSpace) bytes
+           in if keyOk k
+                then (Just k, [ "verify: AcoustID is asked what each sound is" ])
+                else (Nothing, [ "verify: the AcoustID key file does not hold a key (letters and digits, up to 64), so AcoustID is not asked" ])
+  let told = fromMaybe "no contact given" (contact s)
+      b = Bench (fpcalcPath s) (Curl (curlPath s) (agent told)) (contact s /= Nothing) key
+      printSaid = case fpcalcPath s of
+        Just p -> [ "verify: every sound is fingerprinted by " <> p ]
+        Nothing -> [ "verify: no fpcalc is set, so nothing is fingerprinted and no sound is compared" ]
+      brainzSaid =
+        if bMusicBrainz b
+          then [ "verify: MusicBrainz is asked about each recording id in the tags" ]
+          else [ "verify: no contact is set, so MusicBrainz is not asked about recordings" ]
+  pure $
+    if fpcalcPath s == Nothing && contact s == Nothing
+      then (Nothing, [])
+      else (Just b, printSaid <> brainzSaid <> keySaid)
+
+-- ---------------------------------------------------------------------
+-- Print
+
+data Taken = Taken !ByteString !(Either String Print) | Away
+
+-- | Fingerprint sounds until none is waiting, or until `due`.
+printAll :: Hands -> Plan -> Db -> FilePath -> Maybe Double -> IO ()
+printAll hands plan db fpcalc due = do
+  exec db "create temporary table if not exists printed (audio_id text primary key, state text, error text, seconds integer, compact text, frames integer[])"
+  let finish total why = when (total > 0) (hSay hands ("verify: " <> why <> ", " <> show total <> " sounds fingerprinted since the last walk"))
+      loop total = do
+        t <- now
+        if maybe False (t >=) due
+          then finish total "the next walk is due"
+          else do
+            percent <- hAllowed hands
+            let workers = crew percent (pCores plan) (pReaders plan)
+            batch <-
+              rows db $
+                "select distinct on (t.audio_id) t.audio_id, t.path, f.size from tracks t join files f on f.path = t.path\
+                \ where f.stage = 'probed' and not exists (select 1 from prints p where p.audio_id = t.audio_id\
+                \ and (p.state = 'printed' or p.printed_at > now() - interval '30 days'))\
+                \ order by t.audio_id, t.path limit "
+                  <> int (workers * 8)
+            let todo = [ (a, p, maybe 0 (fromMaybe 0 . fmap fst . B.readInteger) size) | [ Just a, Just p, size ] <- batch ]
+            if null todo
+              then finish total "every sound has a fingerprint"
+              else do
+                queue <- newMVar todo
+                done <- newMVar []
+                forConcurrently_ [ 1 .. workers ] (\_ -> printer hands fpcalc queue done)
+                outcomes <- readMVar done
+                let taken = [ (a, r) | Taken a r <- outcomes ]
+                storePrints db taken
+                let n = total + length taken
+                when (n `div` 1000 /= total `div` 1000) (hSay hands ("verify: " <> show n <> " sounds fingerprinted since the last walk"))
+                if null taken
+                  then hSay hands "verify: the files waiting for a fingerprint are not there to read, so it rests until after the next walk"
+                  else loop n
+  loop (0 :: Int)
+
+printer :: Hands -> FilePath -> MVar [(ByteString, ByteString, Integer)] -> MVar [Taken] -> IO ()
+printer hands fpcalc queue done = do
+  next <- modifyMVar queue $ \case
+    [] -> pure ([], Nothing)
+    (x : rest) -> pure (rest, Just x)
+  forM_ next $ \(audio, path, size) -> do
+    _ <- hAllowed hands
+    there <- doesFileExist (untext path)
+    if not there
+      then modifyMVar_ done (pure . (Away :))
+      else do
+        began <- now
+        result <- Print.take' fpcalc (untext path)
+        took <- subtract began <$> now
+        modifyMVar_ done (pure . (Taken audio result :))
+        -- fpcalc reads two minutes of the file, twice. Eight megabytes
+        -- is two minutes of most lossless music.
+        hRested hands took (min size 8000000)
+    printer hands fpcalc queue done
+
+storePrints :: Db -> [(ByteString, Either String Print)] -> IO ()
+storePrints db taken = unless (null taken) $ do
+  let row (audio, Left why) = [ Just audio, Just "failed", Just (text why), Nothing, Nothing, Nothing ]
+      row (audio, Right p) = [ Just audio, Just "printed", Nothing, Just (int (seconds p)), Just (compact p), Just (frameLiteral (frames p)) ]
+  exec db "begin"
+  exec db "truncate printed"
+  copyIn db "printed (audio_id, state, error, seconds, compact, frames)" (map row taken)
+  exec db
+    "insert into prints (audio_id, state, error, seconds, compact, frames, printed_at)\
+    \ select audio_id, state, error, seconds, compact, frames, now() from printed\
+    \ on conflict (audio_id) do update set state = excluded.state, error = excluded.error, seconds = excluded.seconds,\
+    \ compact = excluded.compact, frames = excluded.frames, printed_at = excluded.printed_at"
+  exec db "commit"
+
+-- | Frames as PostgreSQL writes an array of integers.
+frameLiteral :: [Print.Frame] -> ByteString
+frameLiteral fs = "{" <> B.intercalate "," (map (B.pack . show . signed) fs) <> "}"
+
+-- | And read back from `array_to_string(frames, ',')`.
+framesFrom :: ByteString -> [Print.Frame]
+framesFrom v = [ unsigned (fromIntegral n) | part <- B.split ',' v, Just (n, rest) <- [ B.readInt part ], B.null rest ]
+
+-- ---------------------------------------------------------------------
+-- Ask
+
+-- | The least time between two questions to MusicBrainz, in seconds.
+-- It allows one a second and turns away a program that asks faster.
+recordingEvery :: Double
+recordingEvery = 1.1
+
+-- | The least time between two questions to AcoustID. It allows three
+-- a second.
+soundEvery :: Double
+soundEvery = 0.4
+
+-- | How long a service is left alone after it fails, in seconds.
+afterFailure :: Double
+afterFailure = 60
+
+-- | How many failures in a row end the asking of one service until
+-- after the next walk.
+giveUp :: Int
+giveUp = 5
+
+-- | One service being asked: how to get the next question, when it may
+-- next be asked, and how it has been going.
+data Line = Line
+  { lName :: !String
+  , lEvery :: !Double
+  , lNext :: !(IO (Maybe (IO (Either String ()))))
+  -- ^ the next question, as the action that asks it and keeps the
+  -- answer, or nothing when none is waiting
+  , lAt :: !(IORef Double)
+  , lFails :: !(IORef Int)
+  , lAsked :: !(IORef Int)
+  }
+
+-- | Ask the services until nothing is waiting, or until `due`. With a
+-- `due`, an empty queue is looked at again every minute, because the
+-- fingerprints are being made while this runs.
+askAll :: Hands -> Bench -> Db -> Maybe Double -> IO ()
+askAll hands b db due = do
+  exec db "create temporary table if not exists told (mb_recording text primary key, state text, now_id text, length_ms integer, title text, note text, error text)"
+  exec db "create temporary table if not exists answered (audio_id text primary key, state text, error text)"
+  exec db "create temporary table if not exists answer (audio_id text, acoustid text, mb_recording text, score real, seconds real, title text, artist text, sources integer)"
+  t0 <- now
+  recordingLine <-
+    if bMusicBrainz b
+      then (: []) <$> line "MusicBrainz" recordingEvery t0 (recordingsWaiting db) (askOneRecording b db)
+      else pure []
+  soundLine <- case bKey b of
+    Just key -> (: []) <$> line "AcoustID" soundEvery t0 (soundsWaiting db) (askOneSound b key db)
+    Nothing -> pure []
+  let ls = recordingLine <> soundLine
+      report = forM_ ls $ \l -> do
+        n <- readIORef (lAsked l)
+        when (n > 0) (hSay hands ("verify: " <> lName l <> " was asked " <> show n <> " times since the last walk"))
+      past t = maybe False (t >=)
+      go = do
+        t <- now
+        if past t due
+          then report
+          else do
+            working <- hOpen hands
+            if not working
+              then threadDelay 30000000 >> go
+              else do
+                alive <- filterM (fmap (< giveUp) . readIORef . lFails) ls
+                if null alive
+                  then report
+                  else do
+                    ready <- forM alive (\l -> (,) l <$> readIORef (lAt l))
+                    worked <- try' (map fst (sortOn snd ready))
+                    if worked
+                      then go
+                      else case due of
+                        Nothing -> report
+                        Just at -> do
+                          t' <- now
+                          threadDelay (round (max 1 (min 60 (at - t')) * 1e6))
+                          go
+      try' [] = pure False
+      try' (l : rest) = do
+        job <- lNext l
+        case job of
+          Nothing -> try' rest
+          Just ask -> do
+            at <- readIORef (lAt l)
+            t <- now
+            when (at > t) (threadDelay (round ((at - t) * 1e6)))
+            r <- ask
+            t' <- now
+            case r of
+              Right () -> do
+                writeIORef (lFails l) 0
+                modifyIORef' (lAsked l) (+ 1)
+                writeIORef (lAt l) (t' + lEvery l)
+              Left why -> do
+                n <- (+ 1) <$> readIORef (lFails l)
+                writeIORef (lFails l) n
+                writeIORef (lAt l) (t' + afterFailure)
+                when (n == 1) (hSay hands ("verify: " <> lName l <> ": " <> why))
+                when (n == giveUp) (hSay hands ("verify: " <> lName l <> " has failed " <> show giveUp <> " times in a row and is left alone until after the next walk"))
+            pure True
+  unless (null ls) go
+
+-- | A line over a queue that is filled from the database fifty at a
+-- time.
+line :: String -> Double -> Double -> IO [q] -> (q -> IO (Either String ())) -> IO Line
+line name every t0 fill ask = do
+  queue <- newIORef []
+  let next = do
+        held <- readIORef queue
+        waiting <- if null held then fill else pure held
+        case waiting of
+          [] -> pure Nothing
+          (q : rest) -> writeIORef queue rest >> pure (Just (ask q))
+  Line name every next <$> newIORef t0 <*> newIORef 0 <*> newIORef 0
+
+recordingsWaiting :: Db -> IO [ByteString]
+recordingsWaiting db = do
+  rs <-
+    rows
+      db
+      "select distinct t.mb_recording from tracks t join files f on f.path = t.path\
+      \ where f.stage = 'probed' and t.mb_recording is not null and t.mb_recording <> ''\
+      \ and not exists (select 1 from recordings r where r.mb_recording = t.mb_recording\
+      \ and (r.state <> 'failed' or r.asked_at > now() - interval '1 day'))\
+      \ order by 1 limit 50"
+  pure [ r | [ Just r ] <- rs ]
+
+-- | Ask about one recording id and keep the answer. What is in the tag
+-- and is not shaped like an id is written down as unknown and nobody
+-- is asked.
+askOneRecording :: Bench -> Db -> ByteString -> IO (Either String ())
+askOneRecording b db ident = do
+  answer <- case recordingUrl ident of
+    Nothing -> pure (Right Nothing)
+    Just address -> askRecording (bCurl b) address
+  let row = case answer of
+        Right (Just r) -> [ Just ident, Just "known", Just (nowId r), int <$> lengthMs r, rTitle r, note r, Nothing ]
+        Right Nothing -> [ Just ident, Just "unknown", Nothing, Nothing, Nothing, Nothing, Nothing ]
+        Left why -> [ Just ident, Just "failed", Nothing, Nothing, Nothing, Nothing, Just (text why) ]
+  exec db "truncate told"
+  copyIn db "told (mb_recording, state, now_id, length_ms, title, note, error)" [ row ]
+  exec db
+    "insert into recordings (mb_recording, state, now_id, length_ms, title, note, error, asked_at)\
+    \ select mb_recording, state, now_id, length_ms, title, note, error, now() from told\
+    \ on conflict (mb_recording) do update set state = excluded.state, now_id = excluded.now_id, length_ms = excluded.length_ms,\
+    \ title = excluded.title, note = excluded.note, error = excluded.error, asked_at = excluded.asked_at"
+  pure (either Left (const (Right ())) answer)
+
+soundsWaiting :: Db -> IO [(ByteString, Int, ByteString)]
+soundsWaiting db = do
+  rs <-
+    rows
+      db
+      "select p.audio_id, p.seconds, p.compact from prints p\
+      \ where p.state = 'printed' and p.compact is not null and p.seconds is not null\
+      \ and exists (select 1 from tracks t join files f on f.path = t.path where t.audio_id = p.audio_id and f.stage = 'probed')\
+      \ and not exists (select 1 from asked a where a.audio_id = p.audio_id\
+      \ and (a.state <> 'failed' or a.asked_at > now() - interval '1 day'))\
+      \ order by 1 limit 50"
+  pure [ (a, secs, letters) | [ Just a, s, Just letters ] <- rs, Just secs <- [ whole s ] ]
+
+-- | Ask what one sound is and keep the answer, replacing an earlier
+-- one.
+askOneSound :: Bench -> ByteString -> Db -> (ByteString, Int, ByteString) -> IO (Either String ())
+askOneSound b key db (audio, secs, letters) = do
+  answer <- askSound (bCurl b) key secs letters
+  let real d = Just (B.pack (showFFloat (Just 4) d ""))
+      lines' = case answer of
+        Left _ -> []
+        Right ms ->
+          concat
+            [ if null (named m)
+                then [ [ Just audio, Just (acoustid m), Just "", real (score m), Nothing, Nothing, Nothing, Nothing ] ]
+                else [ [ Just audio, Just (acoustid m), Just (recording n), real (score m), nSeconds n >>= real, nTitle n, nArtist n, int <$> nSources n ] | n <- named m ]
+            | m <- ms
+            ]
+  exec db "begin"
+  exec db "truncate answered, answer"
+  copyIn db "answered (audio_id, state, error)" [ [ Just audio, Just (either (const "failed") (const "answered") answer), either (Just . text) (const Nothing) answer ] ]
+  copyIn db "answer (audio_id, acoustid, mb_recording, score, seconds, title, artist, sources)" lines'
+  -- A question that failed leaves an earlier answer where it is.
+  exec db "delete from heard_as where audio_id in (select audio_id from answered where state = 'answered')"
+  exec db "insert into heard_as (audio_id, acoustid, mb_recording, score, seconds, title, artist, sources) select audio_id, acoustid, mb_recording, score, seconds, title, artist, sources from answer on conflict do nothing"
+  exec db
+    "insert into asked (audio_id, state, error, asked_at) select audio_id, state, error, now() from answered\
+    \ on conflict (audio_id) do update set error = excluded.error, asked_at = excluded.asked_at,\
+    \ state = case when asked.state = 'answered' then asked.state else excluded.state end"
+  exec db "commit"
+  pure (either Left (const (Right ())) answer)
+
+-- ---------------------------------------------------------------------
+-- Twins and the judging
+
+-- | A recording id on more sounds than this is not a recording: it is
+-- a tagger's mistake repeated, and comparing every pair of them would
+-- be days of work that says nothing.
+twinsAtMost :: Int
+twinsAtMost = 12
+
+-- | Compare the sounds tagged as one recording that have not been
+-- compared, then weigh every file's evidence and write the verdicts.
+judgeAll :: Hands -> Db -> IO ()
+judgeAll hands db = do
+  exec db "create temporary table if not exists pair (a text, b text, primary key (a, b))"
+  exec db "create temporary table if not exists paired (a text, b text, likeness real)"
+  exec db "create temporary table if not exists page_at (path text)"
+  exec db "create temporary table if not exists judged (path text primary key, verdict text, reasons text)"
+  compared <- twinsLoop 0
+  when (compared > 0) (hSay hands ("verify: " <> show compared <> " pairs of sounds tagged as one recording compared"))
+  exec db "truncate page_at"
+  copyIn db "page_at (path)" [ [ Just "" ] ]
+  changed <- pages 0
+  exec db "delete from verdicts v where not exists (select 1 from tracks t join files f on f.path = t.path where t.path = v.path and f.stage = 'probed')"
+  when (changed > 0) (hSay hands ("verify: " <> show changed <> " files have a new verdict"))
+  where
+    twinsLoop :: Int -> IO Int
+    twinsLoop total = do
+      _ <- hAllowed hands
+      exec db "truncate pair, paired"
+      exec db $
+        "insert into pair (a, b) select distinct x.audio_id, y.audio_id from tracks x\
+        \ join tracks y on y.mb_recording = x.mb_recording and x.audio_id < y.audio_id\
+        \ join prints px on px.audio_id = x.audio_id and px.state = 'printed'\
+        \ join prints py on py.audio_id = y.audio_id and py.state = 'printed'\
+        \ where x.mb_recording is not null and x.mb_recording <> ''\
+        \ and (select count(distinct z.audio_id) from tracks z where z.mb_recording = x.mb_recording) <= "
+          <> int twinsAtMost
+          <> " and not exists (select 1 from twins w where w.a = x.audio_id and w.b = y.audio_id) limit 300"
+      pairs <- rows db "select a, b from pair"
+      if null pairs
+        then pure total
+        else do
+          held <- rows db "select audio_id, array_to_string(frames, ',') from prints where audio_id in (select a from pair union select b from pair)"
+          let prints = Map.fromList [ (a, framesFrom f) | [ Just a, Just f ] <- held ]
+              real d = B.pack (showFFloat (Just 4) d "")
+              -- Two sounds too short to compare are written down with
+              -- no likeness, so the pair is not looked at again.
+              one a b' = [ Just a, Just b', real <$> (Map.lookup a prints >>= \x -> Map.lookup b' prints >>= likeness x) ]
+          copyIn db "paired (a, b, likeness)" [ one a b' | [ Just a, Just b' ] <- pairs ]
+          exec db "insert into twins (a, b, likeness) select a, b, likeness from paired on conflict do nothing"
+          twinsLoop (total + length pairs)
+    threshold d = B.pack (showFFloat (Just 4) d "")
+    twinCount :: ByteString -> ByteString
+    twinCount test =
+      "(select count(*) from twins w where w.likeness "
+        <> test
+        <> " and ((w.a = t.audio_id and exists (select 1 from tracks o where o.audio_id = w.b and o.mb_recording = t.mb_recording))\
+           \ or (w.b = t.audio_id and exists (select 1 from tracks o where o.audio_id = w.a and o.mb_recording = t.mb_recording))))"
+    pages :: Int -> IO Int
+    pages total = do
+      _ <- hAllowed hands
+      page <-
+        rows db $
+          "select t.path, t.mb_recording, t.duration_ms, r.state, r.now_id, r.length_ms, a.state,\
+          \ (select string_agg(h.mb_recording || '=' || h.score::text, ',') from heard_as h where h.audio_id = t.audio_id), "
+            <> twinCount (">= " <> threshold same)
+            <> ", "
+            <> twinCount ("<= " <> threshold different)
+            <> " from tracks t join files f on f.path = t.path and f.stage = 'probed'\
+               \ left join recordings r on r.mb_recording = t.mb_recording\
+               \ left join asked a on a.audio_id = t.audio_id\
+               \ where t.path > (select path from page_at) order by t.path limit 2000"
+      case mapMaybe weighed page of
+        [] -> pure total
+        found -> do
+          exec db "begin"
+          exec db "truncate judged"
+          copyIn db "judged (path, verdict, reasons)" [ [ Just p, Just v, Just why ] | (p, v, why) <- found ]
+          before <- rows db "select count(*) from judged j left join verdicts v on v.path = j.path where v.path is null or v.verdict <> j.verdict or v.reasons <> j.reasons"
+          exec db
+            "insert into verdicts (path, verdict, reasons, judged_at) select path, verdict, reasons, now() from judged\
+            \ on conflict (path) do update set verdict = excluded.verdict, reasons = excluded.reasons, judged_at = excluded.judged_at\
+            \ where verdicts.verdict <> excluded.verdict or verdicts.reasons <> excluded.reasons"
+          exec db "truncate page_at"
+          copyIn db "page_at (path)" [ [ Just (maximum [ p | (p, _, _) <- found ]) ] ]
+          exec db "commit"
+          let n = case before of
+                [ [ c ] ] -> fromMaybe 0 (whole c)
+                _ -> 0
+          pages (total + n)
+    weighed = \case
+      [ Just path, recordingId, duration, rState, rNow, rLength, aState, heard, alikeN, unlikeN ] ->
+        let (v, why) = judge (evidence recordingId duration rState rNow rLength aState heard (fromMaybe 0 (whole alikeN)) (fromMaybe 0 (whole unlikeN)))
+         in Just (path, word v, text (joined why))
+      _ -> Nothing
+
+-- | The reasons as one line.
+joined :: [String] -> String
+joined [] = ""
+joined (w : ws) = w <> concatMap ("; " <>) ws
+
+-- | A row of the judging query as evidence.
+evidence :: Maybe ByteString -> Maybe ByteString -> Maybe ByteString -> Maybe ByteString -> Maybe ByteString -> Maybe ByteString -> Maybe ByteString -> Int -> Int -> Evidence
+evidence recordingId duration rState rNow rLength aState heard alikeN unlikeN =
+  Evidence
+    { tagged = lower <$> recordingId
+    , fileMs = whole duration
+    , recorded = case rState of
+        Just "known" -> Recorded (maybe "" lower rNow) (whole rLength)
+        Just "unknown" -> NoSuch
+        _ -> NotAsked
+    , sounded = case aState of
+        Just "answered" -> Sounded (maybe [] heardFrom heard)
+        _ -> Unasked
+    , alike = alikeN
+    , unlike = unlikeN
+    }
+  where
+    heardFrom v = [ (lower r, d) | part <- B.split ',' v, let (r, s) = B.break (== '=') part, Just d <- [ readDouble (B.drop 1 s) ] ]
+    readDouble s = case reads (B.unpack s) :: [(Double, String)] of
+      [ (d, "") ] -> Just d
+      _ -> Nothing
+
+-- | How many files have each verdict, for the status file.
+counts :: Db -> IO [(ByteString, Int)]
+counts db = do
+  rs <- rows db "select verdict, count(*) from verdicts group by verdict"
+  pure [ (v, n) | [ Just v, c ] <- rs, Just n <- [ whole c ] ]
+
+-- ---------------------------------------------------------------------
+-- The commands
+
+-- | Check one file and say what was found. For trying fpcalc, the key
+-- and the network on a machine before the service is given them. It
+-- reads no database and writes nothing, and it does not know the
+-- file's twins.
+check :: Settings -> FilePath -> IO ()
+check s file = do
+  (made, said) <- bench s
+  mapM_ putStrLn said
+  case (made, fpcalcPath s) of
+    (Just b, Just fpcalc) -> do
+      facts <- probe (Tools (ffprobePath s) (ffmpegPath s)) file
+      case facts of
+        Left why -> hPutStrLn stderr ("not read: " <> why) >> exitFailure
+        Right f -> do
+          putStrLn ("tagged as: " <> maybe "?" untext (artist f) <> " - " <> maybe "?" untext (title f) <> maybe "" (\a -> " (" <> untext a <> ")") (album f))
+          putStrLn ("recording id in its tags: " <> maybe "none" untext (mbRecording f))
+          putStrLn ("it runs: " <> maybe "an unknown time" clock (durationMs f))
+          taken <- Print.take' fpcalc file
+          case taken of
+            Left why -> hPutStrLn stderr ("no fingerprint: " <> why) >> exitFailure
+            Right p -> do
+              putStrLn ("fingerprint: " <> show (length (frames p)) <> " frames, " <> show (B.length (compact p)) <> " characters packed")
+              known <- case (bMusicBrainz b, mbRecording f >>= recordingUrl) of
+                (True, Just address) -> do
+                  r <- askRecording (bCurl b) address
+                  case r of
+                    Left why -> putStrLn ("MusicBrainz: " <> why) >> pure NotAsked
+                    Right Nothing -> putStrLn "MusicBrainz: knows no recording with that id" >> pure NoSuch
+                    Right (Just rec') -> do
+                      putStrLn
+                        ( "MusicBrainz: "
+                            <> maybe "?" untext (rTitle rec')
+                            <> maybe "" (\n -> " (" <> untext n <> ")") (note rec')
+                            <> ", "
+                            <> maybe "no length given" clock (lengthMs rec')
+                            <> (if Just (nowId rec') /= (lower <$> mbRecording f) then ", now under the id " <> untext (nowId rec') else "")
+                        )
+                      pure (Recorded (nowId rec') (lengthMs rec'))
+                _ -> pure NotAsked
+              heard <- case bKey b of
+                Nothing -> pure Unasked
+                Just key -> do
+                  r <- askSound (bCurl b) key (seconds p) (compact p)
+                  case r of
+                    Left why -> putStrLn why >> pure Unasked
+                    Right ms -> do
+                      when (null ms) (putStrLn "AcoustID: does not know this sound")
+                      forM_ ms $ \m -> do
+                        putStrLn ("AcoustID: a sound it knows, score " <> showFFloat (Just 2) (score m) "" <> (if null (named m) then ", with no recording linked" else ""))
+                        forM_ (named m) $ \n ->
+                          putStrLn
+                            ( "  "
+                                <> maybe "?" untext (nArtist n)
+                                <> " - "
+                                <> maybe "?" untext (nTitle n)
+                                <> maybe "" (\d -> ", " <> clock (round (d * 1000))) (nSeconds n)
+                                <> maybe "" (\c -> ", said " <> show c <> " times") (nSources n)
+                                <> " ["
+                                <> untext (recording n)
+                                <> "]"
+                                <> (if Just (recording n) == (lower <$> mbRecording f) then "  <- the id in its tags" else "")
+                            )
+                      pure (Sounded (concat [ if null (named m) then [ ("", score m) ] else [ (recording n, score m) | n <- named m ] | m <- ms ]))
+              let (v, why) = judge (Evidence (lower <$> mbRecording f) (durationMs f) known heard 0 0)
+              putStrLn ("verdict: " <> B.unpack (word v))
+              mapM_ (putStrLn . ("  " <>)) why
+    _ -> hPutStrLn stderr "check needs --fpcalc" >> exitFailure
+
+-- | The verdicts counted, how far the stage has got, and the suspect
+-- files with why each is one and what AcoustID would call it instead.
+suspects :: Settings -> IO ()
+suspects s = do
+  db <- Psql.open (psqlPath s) (database s)
+  mapM_ (exec db) schema
+  let out = putStrLn . untext
+  byVerdict <- rows db "select verdict, count(*) from verdicts group by verdict order by verdict"
+  forM_ byVerdict $ \r -> out ("files " <> B.unwords [ v | Just v <- r ])
+  progress <-
+    rows
+      db
+      "select (select count(distinct t.audio_id) from tracks t join files f on f.path = t.path where f.stage = 'probed'),\
+      \ (select count(*) from prints where state = 'printed'),\
+      \ (select count(*) from asked where state = 'answered'),\
+      \ (select count(distinct t.mb_recording) from tracks t join files f on f.path = t.path where f.stage = 'probed' and t.mb_recording <> ''),\
+      \ (select count(*) from recordings where state <> 'failed')"
+  forM_ progress $ \case
+    [ Just sounds, Just printed', Just asked', Just ids, Just known ] -> do
+      out ("sounds " <> sounds <> ", fingerprinted " <> printed' <> ", AcoustID asked about " <> asked')
+      out ("recording ids in the tags " <> ids <> ", MusicBrainz asked about " <> known)
+    _ -> pure ()
+  found <-
+    rows db $
+      "select v.path, v.reasons, t.artist, t.title, t.album, r.title, r.note,\
+      \ (select string_agg(distinct coalesce(h.artist, '?') || ' - ' || coalesce(h.title, '?') || ' [' || h.mb_recording || ']', '; ')\
+      \ from heard_as h where h.audio_id = t.audio_id and h.score >= "
+        <> B.pack (showFFloat (Just 2) strong "")
+        <> " and h.mb_recording <> '' and h.mb_recording <> lower(coalesce(t.mb_recording, ''))\
+           \ and (h.seconds is null or t.duration_ms is null or abs(h.seconds * 1000 - t.duration_ms) <= 4000))\
+           \ from verdicts v join tracks t on t.path = v.path left join recordings r on r.mb_recording = t.mb_recording\
+           \ where v.verdict = 'suspect' order by v.path limit "
+        <> int (listed s)
+  forM_ found $ \case
+    [ Just path, why, artistOf, titleOf, albumOf, theirTitle, theirNote, others ] -> do
+      out ""
+      out path
+      out ("  tagged as: " <> fromMaybe "?" artistOf <> " - " <> fromMaybe "?" titleOf <> maybe "" (\a -> " (" <> a <> ")") albumOf)
+      forM_ theirTitle (\t -> out ("  MusicBrainz calls that recording: " <> t <> maybe "" (\n -> " (" <> n <> ")") theirNote))
+      forM_ why (\w -> unless (B.null w) (out ("  why: " <> w)))
+      forM_ others (\o -> out ("  AcoustID knows a sound this long as: " <> o))
+    _ -> pure ()
+  Psql.close db
