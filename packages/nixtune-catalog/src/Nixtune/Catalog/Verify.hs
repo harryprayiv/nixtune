@@ -55,6 +55,7 @@ module Nixtune.Catalog.Verify
   , printAll
   , levelAll
   , copiesLike
+  , keysLike
   , askAll
   , judgeAll
   , counts
@@ -83,6 +84,7 @@ import Data.Text.Encoding (decodeUtf8', encodeUtf8)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Nixtune.Catalog.Api (pairsWhere, placeSql)
 import Nixtune.Catalog.Ask (Album (..), Curl (..), Match (..), Named (..), Pressing (..), Recording (..), again, agent, askAlbum, askRecording, askRecordingAgain, askRecordings, askSound, busyWaits, recordingUrl, shaped)
+import Nixtune.Catalog.Json qualified as Json
 import Nixtune.Catalog.Levels (Levels)
 import Nixtune.Catalog.Levels qualified as Levels
 import Nixtune.Catalog.Machine (Plan (..))
@@ -95,6 +97,7 @@ import Nixtune.Catalog.Psql (Db, copyIn, exec, rows)
 import Nixtune.Catalog.Psql qualified as Psql
 import Nixtune.Catalog.Schema (schema)
 import Nixtune.Catalog.Settings (Settings (..))
+import Nixtune.Catalog.Sound (Said (..), camelot, chordsSaid, chosenKey, edmaFirst, keysSaid, wheelOf)
 import Nixtune.Catalog.Verdict (Evidence (..), Recorded (..), Sounded (..), clock, judge, strong, word)
 import Numeric (showFFloat)
 import System.Directory (doesFileExist)
@@ -1046,6 +1049,50 @@ copiesLike s word' = do
             _ -> "which does not clip"
         _ -> "neither is called the better: the figures do not separate them, or are not there"
     _ -> pure ()
+
+-- | Every estimate of the key of the tracks with `word` in their
+-- artist, album or title: Krumhansl's, Temperley's and EDMA's, the
+-- chords', the one the catalog goes by (Sound.chosenKey), and the one
+-- it went by before (Sound.edmaFirst). Then both counted over those
+-- tracks, so a whole artist's keys can be read at a glance. It reads
+-- the documents kept from the analysis; no file is read and nothing
+-- is written.
+keysLike :: Settings -> String -> IO ()
+keysLike s word' = do
+  db <- Psql.open (psqlPath s) (database s)
+  mapM_ (exec db) schema
+  exec db "create temporary table key_like (word text)"
+  copyIn db "key_like (word)" [ [ Just (text word') ] ]
+  found <-
+    rows db $
+      "select distinct on (t.audio_id) coalesce(t.artist, '?') || ' - ' || coalesce(t.title, '?') || coalesce(' (' || t.album || ')', ''), sd.detail::text\
+      \ from tracks t join files f on f.path = t.path join sound sd on sd.audio_id = t.audio_id and sd.state = 'analysed' and sd.detail is not null\
+      \ cross join key_like k\
+      \ where f.stage = 'probed' and (t.artist ilike '%' || k.word || '%' or t.album ilike '%' || k.word || '%' or t.title ilike '%' || k.word || '%')\
+      \ order by t.audio_id, t.path limit "
+        <> int (listed s)
+  let read' = [ (untext name, said, chordsSaid doc) | [ Just name, Just d ] <- found, Just doc <- [ Json.parse d ], let said = keysSaid doc ]
+      named k = untext (tonicSaid k) <> " " <> untext (modeSaid k) <> maybe "" (\w -> ", " <> untext (camelot w)) (wheelOf (tonicSaid k) (modeSaid k))
+      one k = untext (who k) <> ": " <> untext (tonicSaid k) <> " " <> untext (modeSaid k) <> maybe "" (\d -> " " <> showFFloat (Just 2) d "") (sure k)
+      agreed said k = length [ () | o <- said, wheelOf (tonicSaid o) (modeSaid o) == wheelOf (tonicSaid k) (modeSaid k) ]
+      tally picks = sortOn (\(n, k) -> (negate n, k)) [ (length g, k) | g@(k : _) <- groupRuns (sortOn id picks) ]
+      groupRuns [] = []
+      groupRuns (x : xs) = let (same', rest) = span (== x) xs in (x : same') : groupRuns rest
+      counted picks = joined' [ k <> " " <> show n | (n, k) <- tally picks ]
+      joined' [] = "none"
+      joined' (w : ws) = w <> concatMap (", " <>) ws
+  when (null read') (putStrLn ("no analysed track has \"" <> word' <> "\" in its artist, album or title"))
+  forM_ (sortOn (\(n, _, _) -> n) read') $ \(name, said, chords) -> do
+    putStrLn name
+    putStrLn ("  gone by: " <> maybe "no estimate" (\k -> named k <> " (" <> show (agreed said k) <> " of " <> show (length said) <> " estimates)") (chosenKey said))
+    putStrLn ("  " <> joined' (map one said) <> maybe "" (\c -> "; chords: " <> untext (tonicSaid c) <> " " <> untext (modeSaid c)) chords)
+  unless (null read') $ do
+    putStrLn ""
+    putStrLn (show (length read') <> " tracks")
+    putStrLn ("  by agreement (now):   " <> counted [ named k | (_, said, _) <- read', Just k <- [ chosenKey said ] ])
+    putStrLn ("  EDMA first (before):  " <> counted [ named k | (_, said, _) <- read', Just k <- [ edmaFirst said ] ])
+    putStrLn ("  by the chords:        " <> counted [ untext (tonicSaid c) <> " " <> untext (modeSaid c) | (_, _, Just c) <- read' ])
+    putStrLn ("  all estimates agree on " <> show (length [ () | (_, said, _) <- read', Just k <- [ chosenKey said ], length said > 1, agreed said k == length said ]) <> " of them")
 
 -- | The verdicts counted, how far the stage has got, and the suspect
 -- files with why each is one and what AcoustID would call it instead.

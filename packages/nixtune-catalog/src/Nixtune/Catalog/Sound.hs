@@ -47,11 +47,13 @@
 -- catalog keeps the few that help put two tracks next to each other:
 --
 --   bpm           rhythm.bpm
---   key, scale    tonal.key_key and tonal.key_scale; a later extractor
---                 writes tonal.key_edma.key and .scale, or the same
---                 under key_krumhansl or key_temperley, and those are
---                 read too
---   keyStrength   how sure the extractor is of the key, 0 to 1
+--   key, scale    the key the extractor's estimates agree on
+--                 (`chosenKey`). The extractor gives up to three, by
+--                 three sets of weights for what a key sounds like:
+--                 tonal.key_krumhansl, tonal.key_temperley and
+--                 tonal.key_edma, the last tuned on electronic dance
+--                 music. An older extractor gives one, tonal.key_key.
+--   keyStrength   how sure the extractor is of the chosen key, 0 to 1
 --   loudness      lowlevel.average_loudness, 0 to 1: the extractor's
 --                 own measure, kept beside ffmpeg's because rows
 --                 analysed before version 2 have only this one
@@ -87,6 +89,12 @@ module Nixtune.Catalog.Sound
   , Wheel (..)
   , wheelOf
   , camelot
+  , Said (..)
+  , keysSaid
+  , chordsSaid
+  , chosenKey
+  , edmaFirst
+  , keyRule
   , pitchClass
   , arrayLiteral
   , describe
@@ -95,8 +103,9 @@ module Nixtune.Catalog.Sound
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as B
 import Data.Char (toLower, toUpper)
-import Data.List (intercalate)
+import Data.List (groupBy, intercalate, sortOn)
 import Data.Maybe (catMaybes, isNothing, listToMaybe, mapMaybe)
+import Data.Ord (Down (..))
 import Nixtune.Catalog.Json (Value (..), at, number, numbers, text)
 import Numeric (showFFloat)
 
@@ -338,13 +347,97 @@ wheelOf tonic mode = do
 camelot :: Wheel -> ByteString
 camelot w = B.pack (show (place w)) <> (if minor w then "A" else "B")
 
+-- | One estimate of a key: whose it is, the tonic, the mode, and how
+-- sure it was.
+data Said = Said
+  { who :: !ByteString
+  , tonicSaid :: !ByteString
+  , modeSaid :: !ByteString
+  , sure :: !(Maybe Double)
+  }
+  deriving stock (Eq, Show)
+
+-- | Which way of choosing among the estimates a row's key was chosen
+-- by. A row chosen by an earlier way is chosen again from the
+-- document kept with it, without the file being analysed again.
+--
+--   0  the first estimate found, EDMA's before the others
+--   1  `chosenKey`
+keyRule :: Int
+keyRule = 1
+
+-- | Every estimate of the key in an extractor's document, in the order
+-- they are trusted when nothing else separates them: Krumhansl's and
+-- Temperley's weights, which were measured on listeners and on written
+-- music, before EDMA's, which were fitted to electronic dance music.
+keysSaid :: Value -> [Said]
+keysSaid doc =
+  mapMaybe from [ ("krumhansl", [ "tonal", "key_krumhansl" ]), ("temperley", [ "tonal", "key_temperley" ]), ("edma", [ "tonal", "key_edma" ]) ]
+    <> maybe [] pure (Said "extractor" <$> str [ "tonal", "key_key" ] <*> (B.map toLower <$> str [ "tonal", "key_scale" ]) <*> pure (num [ "tonal", "key_strength" ]))
+  where
+    from (name, path) = Said name <$> str (path <> [ "key" ]) <*> (B.map toLower <$> str (path <> [ "scale" ])) <*> pure (num (path <> [ "strength" ]))
+    num path = at path doc >>= number
+    str path = at path doc >>= text
+
+-- | The key the extractor reckons from the chords it heard, where it
+-- gives one (tonal.chords_key, tonal.chords_scale). It is a fourth
+-- opinion, reached another way: from which chords come up most, where
+-- the others weigh every note sounded. It is shown beside the others
+-- and has no vote, since nothing here has measured how far to trust
+-- it.
+chordsSaid :: Value -> Maybe Said
+chordsSaid doc = Said "chords" <$> (at [ "tonal", "chords_key" ] doc >>= text) <*> (B.map toLower <$> (at [ "tonal", "chords_scale" ] doc >>= text)) <*> pure Nothing
+
+-- | The key to go by, of several estimates.
+--
+-- WHY NOT THE FIRST. Until 2026-12-18 the key was the first estimate
+-- in the document, and EDMA's came first. The owner found Metallica's
+-- records filed mostly under A minor, which they are not: they are in
+-- E minor. EDMA's weights are fitted to electronic dance music and
+-- were deciding the key of every jazz and rock record in the library
+-- by themselves, with two other estimates beside them unread.
+--
+--   a key two or more estimates give   is the key. Its strength is the
+--                                      greatest any of them gave it.
+--   all of them differ                 the one its estimate was surest
+--                                      of; between equals, the order
+--                                      of `keysSaid`
+--
+-- Two estimates give one key when they are the same place on the
+-- wheel, so Eb minor and D# minor are one.
+--
+-- WHAT THIS DOES NOT MEND. All three estimates weigh the notes a track
+-- sounds against what a major and a minor key sound like. Metal that
+-- sits on E and plays F natural over it (the Phrygian mode) sounds the
+-- notes of A minor exactly, and all three may say A minor together.
+-- Agreement among them then says nothing. `nixtune-catalog keys`
+-- prints every estimate for a track, the chords' among them, so that
+-- can be seen on the owner's own files before anything is built on it.
+chosenKey :: [Said] -> Maybe Said
+chosenKey said = case sortOn (\g -> (Down (length g), Down (maximum (map (sure . snd) g)), minimum (map fst g))) groups of
+  (g : _) -> case sortOn fst g of
+    ((_, first) : _) -> Just first { sure = maximum (map (sure . snd) g) }
+    [] -> Nothing
+  [] -> Nothing
+  where
+    placed = [ (n, s) | (n, s) <- zip [ 0 :: Int .. ] said, Just _ <- [ wheelOf (tonicSaid s) (modeSaid s) ] ]
+    groups = groupBy (\a b -> place' a == place' b) (sortOn place' placed)
+    place' (_, s) = (\w -> (place w, minor w)) <$> wheelOf (tonicSaid s) (modeSaid s)
+
+-- | What the key was before `chosenKey`: the extractor's own where it
+-- gave one, and otherwise EDMA's, then Krumhansl's, then Temperley's.
+-- Kept so the difference the change makes can be counted.
+edmaFirst :: [Said] -> Maybe Said
+edmaFirst said = listToMaybe (mapMaybe (\name -> listToMaybe (filter ((== name) . who) said)) [ "extractor", "edma", "krumhansl", "temperley" ])
+
 -- | The traits in an extractor's document. A document with neither a
 -- tempo nor a key is not an analysis, and the reason is given.
 traitsFrom :: Value -> Either String Traits
 traitsFrom doc =
   let found = positive (num [ "rhythm", "bpm" ])
-      tonic = firstOf [ str [ "tonal", "key_key" ], keyed "key" ]
-      mode = B.map toLower <$> firstOf [ str [ "tonal", "key_scale" ], keyed "scale" ]
+      chosen = chosenKey (keysSaid doc)
+      tonic = tonicSaid <$> chosen
+      mode = modeSaid <$> chosen
       traits =
         Traits
           { bpm = found
@@ -354,7 +447,7 @@ traitsFrom doc =
               t <- tonic
               m <- mode
               wheelOf t m
-          , keyStrength = firstOf [ num [ "tonal", "key_strength" ], listToMaybe (mapMaybe (\k -> num [ "tonal", k, "strength" ]) laterKeys) ]
+          , keyStrength = chosen >>= sure
           , loudness = num [ "lowlevel", "average_loudness" ]
           , danceability = num [ "rhythm", "danceability" ]
           , dynamics = num [ "lowlevel", "dynamic_complexity" ]
@@ -368,10 +461,6 @@ traitsFrom doc =
         else Right traits
   where
     num path = at path doc >>= number
-    str path = at path doc >>= text
-    laterKeys = [ "key_edma", "key_krumhansl", "key_temperley" ]
-    keyed field = listToMaybe (mapMaybe (\k -> str [ "tonal", k, field ]) laterKeys)
-    firstOf = listToMaybe . mapMaybe id
     -- A recording with no beat is given a tempo of nothing.
     positive v = case v of
       Just d | d > 0 -> Just d

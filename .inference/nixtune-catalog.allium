@@ -951,6 +951,10 @@ rule MeasureLevels {
                         failed with the reason otherwise
 
     @guidance
+        -- HALF THE TIME TO THE NEXT WALK IS ITS OWN, and the other
+        -- half the analysis's. Both are passes over the whole library,
+        -- and this one runs first: given all the time it would keep
+        -- the analysis from starting until it was done.
         -- EVERY SOUND IS READ, each decoded whole once. The copies go
         -- first because something is being chosen between them today.
         -- How long the pass takes on blade is not known: it is a
@@ -978,6 +982,90 @@ rule MeasureLevels {
         -- warnings on a build from nothing (GHC 9.4.7). Not seen: on
         -- blade.
 }
+
+rule ChooseKey {
+    -- Added 2026-12-18. REPLACES "the first estimate found".
+    when: a recording's key is taken from the extractor's document (Analyse, RekeyAll)
+    let said = the document's estimates, in this order: tonal.key_krumhansl, tonal.key_temperley,
+        tonal.key_edma, and an older extractor's single tonal.key_key
+    ensures:
+        Sound.key, scale, camelot, wheel, minor, key_strength =
+            the key two or more of said give (the same place on the wheel), with the greatest strength any of them gave it;
+            else the one with the greatest strength, the earlier in the order between equals;
+            none where no estimate names a key
+
+    @guidance
+        -- WHY. The owner, 2026-12-18: "It says that Metallica's songs
+        -- are mostly in A minor and obviously that isn't true. They
+        -- are almost all in E minor." The key was the first estimate
+        -- in the document and EDMA's came first. EDMA's weights are
+        -- fitted to electronic dance music. Krumhansl's and
+        -- Temperley's estimates were in every document, unread.
+        -- NOT ESTABLISHED: that this is why Metallica reads as A
+        -- minor. It is a defect that was certainly there. Whether it
+        -- is the cause is seen with `nixtune-catalog keys Metallica`
+        -- (rule KeysCommand): if the line "by agreement" still says A
+        -- minor, it is the other cause, below.
+        -- WHAT THIS DOES NOT MEND (KnownIssue
+        -- a_mode_on_the_fifth_reads_as_the_minor_below).
+}
+
+rule RekeyAll {
+    -- Added 2026-12-18.
+    when: PassDone() or OnceRun()
+    ensures:
+        for each analysed Sound with key_rule < config.key_rule (1) and a kept document:
+            its key is chosen again by ChooseKey from that document; key_rule = config.key_rule
+        a Sound with no kept document keeps its key; key_rule = config.key_rule
+        said once: how many were chosen again and how many changed place on the wheel
+
+    @guidance
+        -- NO FILE IS READ AND NOTHING IS ANALYSED AGAIN. The kept
+        -- document (sound.detail) holds all the estimates.
+        -- Tried 2026-12-18 with the real service against PostgreSQL
+        -- 16, four rows written by hand as the old rule left them (A
+        -- minor, 8A): one whose document has EDMA at A minor 0.91
+        -- against Krumhansl and Temperley at E minor became E minor,
+        -- 9A, strength 0.62; one where all three say A minor stayed;
+        -- one at C major stayed with its strength corrected; one with
+        -- no document kept its key. The journal said "3 recordings
+        -- ... 1 changed place on the wheel". A second run chose
+        -- nothing again. 198 tests pass, no warnings on a build from
+        -- nothing (GHC 9.4.7). Not seen: on blade, or on a document
+        -- written by the real extractor.
+}
+
+rule KeysCommand {
+    -- Added 2026-12-18. `nixtune-catalog keys WORD [--limit N]`.
+    when: Command(keys, word)
+    ensures:
+        for each analysed sound with a kept document whose artist, album or title has word in it (any case), printed:
+            the track; the key gone by and how many of the estimates give it;
+            every estimate with its strength, and the chords' (tonal.chords_key), which has no vote
+        then counted over those tracks: the keys by ChooseKey, the keys as they were chosen before,
+            the keys by the chords, and on how many tracks every estimate agrees
+        no file is read and nothing is written
+}
+
+-- KnownIssue a_mode_on_the_fifth_reads_as_the_minor_below
+--   Added 2026-12-18. Every estimate the extractor makes weighs the
+--   notes a track sounds against what a major and a minor key sound
+--   like. A track that sits on E and plays F natural over it (the
+--   Phrygian mode, common in metal) sounds exactly the notes of A
+--   minor, and all three estimates may say A minor together. ChooseKey
+--   then agrees with them. The same holds a fifth away for Dorian and
+--   Mixolydian pieces, which is a good deal of modal jazz.
+--   On the wheel the two answers are neighbours (8A and 9A), so mixes
+--   built by key are little the worse; a list of an artist's keys is
+--   plainly wrong.
+--   Not built: a tonic taken from which notes are strongest (the kept
+--   document has tonal.hpcp, the weight of each pitch class), or from
+--   the chords' estimate, which the trial's hand-written documents
+--   give as E minor and which has not been seen on a real one. Either
+--   is a change to every modal track's key, and neither was made
+--   without the owner's files to try it on.
+--   Closes when: `nixtune-catalog keys Metallica` on blade shows which
+--   estimate, if any, is right on those records.
 
 rule ApiAlike {
     -- Added 2026-12-18, and amended the same day (noise, better).

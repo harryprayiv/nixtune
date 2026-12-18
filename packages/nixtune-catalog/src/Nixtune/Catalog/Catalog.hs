@@ -237,18 +237,27 @@ serve s = do
           void (look pacer)
           threadDelay (round (min 30 (due - t) * 1e6))
           waitUntil due
+      -- Half of the time to the next walk goes to measuring levels
+      -- and the rest to the analysis. Each is a pass over the whole
+      -- library, and either one given all the time would keep the
+      -- other from starting for days.
+      halfway due = do
+        t <- now
+        pure (t + (due - t) / 2)
       forever' = do
         pass
+        rekeyAll db
         say ("pass done; the next walk is in " <> show (rescanMinutes s) <> " minutes" <> maybe "" (const ", and files are checked against their tags until then") verifying <> maybe "" (const ", and recordings are analysed until then") rig)
         due <- (+ fromIntegral (rescanMinutes s * 60)) <$> now
         printing (Just due)
-        levelling (Just due)
+        halfway due >>= levelling . Just
         forM_ rig (\r -> analyseAll plan pacer board db r (Just due))
         waitUntil due
         forever'
   if once s
     then do
       pass
+      rekeyAll db
       printing Nothing
       asking Nothing
       forM_ verifying (\_ -> Verify.judgeAll hands db >> recount board db)
@@ -257,6 +266,45 @@ serve s = do
       forM_ askDb (\(one, other) -> Psql.close one >> Psql.close other)
       Psql.close db
     else withAsync askForever (\asker -> link asker >> forever')
+
+-- | Choose again the key of every analysed recording whose key was
+-- chosen by an earlier rule (Sound.keyRule), from the extractor's
+-- document that is kept with it. No file is read and nothing is
+-- analysed again: the document holds every estimate the extractor
+-- made, and only which of them is gone by has changed.
+rekeyAll :: Db -> IO ()
+rekeyAll db = do
+  exec db "create temporary table if not exists rekeyed (audio_id text primary key, said boolean, key text, scale text, camelot text, wheel smallint, minor boolean, key_strength real)"
+  exec db ("update sound set key_rule = " <> rule <> " where key_rule < " <> rule <> " and detail is null")
+  (seen, moved) <- loop (0 :: Int) (0 :: Int)
+  when (seen > 0) (say ("keys: the key of " <> show seen <> " recordings was chosen again from the estimates kept with them; " <> show moved <> " changed place on the wheel"))
+  where
+    rule = int Sound.keyRule
+    loop seen moved = do
+      batch <- rows db ("select audio_id, camelot, detail::text from sound where key_rule < " <> rule <> " and detail is not null order by audio_id limit 200")
+      let again = [ (a, old, Json.parse d >>= Sound.chosenKey . Sound.keysSaid) | [ Just a, old, Just d ] <- batch ]
+          placed k = Sound.wheelOf (Sound.tonicSaid k) (Sound.modeSaid k)
+          row (a, _, chosen) = case chosen >>= \k -> (,) k <$> placed k of
+            Just (k, w) ->
+              [ Just a, Just "t", Just (Sound.tonicSaid k), Just (Sound.modeSaid k), Just (camelot w), Just (int (place w))
+              , Just (if minor w then "t" else "f"), (\d -> B.pack (showFFloat (Just 4) d "")) <$> Sound.sure k
+              ]
+            -- A document with no estimate that can be placed leaves
+            -- the row's key as it is.
+            Nothing -> [ Just a, Just "f", Nothing, Nothing, Nothing, Nothing, Nothing, Nothing ]
+          changed = length [ () | (_, old, chosen) <- again, Just k <- [ chosen ], Just w <- [ placed k ], old /= Just (camelot w) ]
+      if null again
+        then pure (seen, moved)
+        else do
+          exec db "begin"
+          exec db "truncate rekeyed"
+          copyIn db "rekeyed (audio_id, said, key, scale, camelot, wheel, minor, key_strength)" (map row again)
+          exec db
+            ( "update sound s set key = r.key, scale = r.scale, camelot = r.camelot, wheel = r.wheel, minor = r.minor,\
+              \ key_strength = r.key_strength from rekeyed r where r.audio_id = s.audio_id and r.said" )
+          exec db ("update sound s set key_rule = " <> rule <> " from rekeyed r where r.audio_id = s.audio_id")
+          exec db "commit"
+          loop (seen + length again) (moved + changed)
 
 -- | Write down which ffmpeg is making the audio ids, and say so when
 -- it is not the one that made the ids already there.

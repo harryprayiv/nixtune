@@ -5,7 +5,7 @@ import Nixtune.Catalog.Api (answer)
 import Nixtune.Catalog.Catalog (hear, serve, status, want)
 import Nixtune.Catalog.Machine (describe, survey)
 import Nixtune.Catalog.Settings (Command (..), parse)
-import Nixtune.Catalog.Verify (albumOf, albumsLike, check, copiesLike, suspects)
+import Nixtune.Catalog.Verify (albumOf, albumsLike, check, copiesLike, keysLike, suspects)
 import System.Environment (getArgs)
 import System.Exit (exitFailure)
 import System.IO (hPutStrLn, stderr)
@@ -31,3 +31,4 @@ main = do
     Right (Suspects s) -> suspects s
     Right (Albums s word) -> albumsLike s word
     Right (Copies s word) -> copiesLike s word
+    Right (Keys s word) -> keysLike s word

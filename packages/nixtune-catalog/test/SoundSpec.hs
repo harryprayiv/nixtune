@@ -6,7 +6,7 @@ import Data.Maybe (fromJust)
 import Data.ByteString.Char8 qualified as B
 import Nixtune.Catalog.Json (Value (..), parse, render)
 import Nixtune.Catalog.Json qualified as Json
-import Nixtune.Catalog.Sound (Loudness (..), Traits (..), Wheel (..), arrayLiteral, camelot, energy, kept, loudnessFrom, pitchClass, profilePoints, traitsFrom, wheelOf)
+import Nixtune.Catalog.Sound (Loudness (..), Said (..), chordsSaid, chosenKey, edmaFirst, keysSaid, Traits (..), Wheel (..), arrayLiteral, camelot, energy, kept, loudnessFrom, pitchClass, profilePoints, traitsFrom, wheelOf)
 import Test.Hspec
 import Test.QuickCheck (choose, elements, forAll, property)
 
@@ -143,6 +143,27 @@ spec = describe "what a recording sounds like" $ do
         let l = heard written
             e = energy (found older) { onsetRate = Just busy, brightness = Just bright } l { lufs = loud }
          in e >= 1 && e <= 10
+  describe "choosing among the extractor's estimates of the key" $ do
+    let said w t m d = Said w t m (Just d)
+        chosen = fmap (\k -> (tonicSaid k, modeSaid k, sure k)) . chosenKey
+    it "goes by the key two estimates give, whatever EDMA says and however sure it is" $ do
+      chosen [ said "krumhansl" "E" "minor" 0.61, said "temperley" "E" "minor" 0.58, said "edma" "A" "minor" 0.93 ] `shouldBe` Just ("E", "minor", Just 0.61)
+      chosen [ said "krumhansl" "C" "major" 0.4, said "temperley" "A" "minor" 0.7, said "edma" "A" "minor" 0.5 ] `shouldBe` Just ("A", "minor", Just 0.7)
+    it "takes two spellings of one key for one key" $
+      chosen [ said "krumhansl" "Eb" "minor" 0.5, said "temperley" "A" "major" 0.9, said "edma" "D#" "minor" 0.6 ] `shouldBe` Just ("Eb", "minor", Just 0.6)
+    it "goes by the surest when all differ, and by Krumhansl before Temperley before EDMA between equals" $ do
+      chosen [ said "krumhansl" "E" "minor" 0.5, said "temperley" "G" "major" 0.8, said "edma" "A" "minor" 0.7 ] `shouldBe` Just ("G", "major", Just 0.8)
+      chosen [ said "krumhansl" "E" "minor" 0.7, said "temperley" "G" "major" 0.7, said "edma" "A" "minor" 0.7 ] `shouldBe` Just ("E", "minor", Just 0.7)
+    it "goes by the one estimate there is, and says nothing of none or of one that is no key" $ do
+      chosen [ said "extractor" "F#" "minor" 0.8 ] `shouldBe` Just ("F#", "minor", Just 0.8)
+      chosen [] `shouldBe` Nothing
+      chosen [ said "edma" "H" "minor" 0.8 ] `shouldBe` Nothing
+    it "reads all three estimates and the chords' out of a document, and what the key used to be" $ do
+      let doc = fromJust (parse "{\"tonal\": {\"key_edma\": {\"key\": \"A\", \"scale\": \"minor\", \"strength\": 0.9}, \"key_krumhansl\": {\"key\": \"E\", \"scale\": \"minor\", \"strength\": 0.6}, \"key_temperley\": {\"key\": \"E\", \"scale\": \"minor\", \"strength\": 0.5}, \"chords_key\": \"E\", \"chords_scale\": \"minor\"}}")
+      map who (keysSaid doc) `shouldBe` [ "krumhansl", "temperley", "edma" ]
+      fmap tonicSaid (chosenKey (keysSaid doc)) `shouldBe` Just "E"
+      fmap tonicSaid (edmaFirst (keysSaid doc)) `shouldBe` Just "A"
+      fmap (\c -> (tonicSaid c, modeSaid c)) (chordsSaid doc) `shouldBe` Just ("E", "minor")
   it "reads the key where a later extractor writes it" $ do
     let t = found later
     (bpm t, key t, camelot <$> wheel t, keyStrength t) `shouldBe` (Just 90, Just "Eb", Just "5B", Just 0.6)

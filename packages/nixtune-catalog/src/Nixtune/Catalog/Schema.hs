@@ -119,6 +119,9 @@ schema =
   , "alter table sound add column if not exists onset_rate real"
   , "alter table sound add column if not exists brightness real"
   , "alter table sound add column if not exists detail jsonb"
+  -- Which way of choosing among the extractor's estimates of the key
+  -- this row's key was chosen by (Sound.keyRule).
+  , "alter table sound add column if not exists key_rule smallint not null default 0"
   , "create index if not exists sound_lufs on sound (lufs)"
   , "create index if not exists sound_bpm on sound (bpm)"
   , "create index if not exists sound_wheel on sound (wheel, minor)"
