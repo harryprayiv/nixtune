@@ -220,6 +220,9 @@ schema =
     \ reasons text not null default '',\
     \ judged_at timestamptz not null default now())"
   , "create index if not exists verdicts_verdict on verdicts (verdict)"
+  -- Whether a suspect's sound is against its tags, or only its length
+  -- (Verdict.bySound).
+  , "alter table verdicts add column if not exists by_sound boolean not null default false"
   ]
 -- | The table of albums a page is waiting to hear about. By itself as
 -- well as in `schema`, because the api writes to it and may be started

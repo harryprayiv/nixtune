@@ -43,7 +43,7 @@ placeMarks :: forall w i. Maybe Fact -> Array (HH.HTML w i)
 placeMarks = case _ of
   Nothing -> []
   Just f ->
-    ( if f.doubted then [ mark "doubt" "The catalog doubts this file is the recording its tags say. Kissaten mode and smart playlists leave it out." ]
+    ( if f.doubted then [ mark "doubt" "The catalog doubts this file is the recording its tags say. Smart playlists leave it out. Kissaten mode leaves it out when its sound is against its tags, and keeps it when only its length is." ]
       else []
     )
       <> case f.extra of

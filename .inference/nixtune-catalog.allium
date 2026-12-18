@@ -1201,6 +1201,89 @@ rule AlbumsCommand {
         nothing is asked of anybody and nothing is written
 }
 
+rule JudgeLengthAndNamesake {
+    -- Added 2026-12-18. AMENDS Judge, from the owner's own list of
+    -- suspects (the first 200 of 2,333).
+    when: a file is judged
+    ensures:
+        -- Length now has three grades where it had two:
+        --   agrees   within max(4 s, 2%)
+        --   differs  beyond max(10 s, 5%)
+        --   far      beyond config.far = max(30 s, 20%)
+        -- A length that is far makes the file suspect by itself, as
+        -- "differs" did. A length that only differs makes it suspect
+        -- with a second witness: AcoustID knowing the sound as
+        -- something else (SoundDiffers), or the one other file tagged
+        -- as the recording being another performance. Without one the
+        -- file is plausible and the length is still given as a reason.
+        --
+        -- AcoustID naming other ids has a new case, Namesake: one of
+        -- the recordings it knows the sound as, at config.strong or
+        -- over, has the title in the file's own tags (letters and
+        -- digits only, any case; what stands in brackets counts). The
+        -- reason is "AcoustID knows this sound under another id with
+        -- the same title". It is not held against the file. It does
+        -- not verify it either.
+
+    @guidance
+        -- WHAT THE LIST SHOWED. Three kinds of entry.
+        -- (1) A length 11 to 20 seconds from MusicBrainz's with
+        --     nothing else against the file: 101 Strings' Gigi, 4:06
+        --     against 3:53. MusicBrainz takes a recording's length
+        --     from one release, and pressings differ by that much in
+        --     fades and gaps.
+        -- (2) "AcoustID knows this sound, and not as the recording it
+        --     is tagged as", where AcoustID named the same title by
+        --     the same artist under another id: Benny Goodman's
+        --     Undecided as Benny Goodman and His Orchestra's
+        --     Undecided. MusicBrainz keeps a compilation's copy of a
+        --     performance under its own id until somebody merges it.
+        -- (3) Real ones: Devil Take the Hindmost known as a Venetian
+        --     Snares track; a 0:08 file tagged as a 4:41 recording; a
+        --     47 minute file tagged as one track; I Heard Love Is
+        --     Blind, 17 s long and known as the take from the
+        --     Concorde.
+        -- (1) and (2) are no longer suspect. (3) all still are.
+        -- WHAT IT COSTS. A live take with the studio take's plain
+        -- title, within thirty seconds of its length, whose sound
+        -- AcoustID files under the studio title, is plausible now. It
+        -- was suspect by the id. The brackets rule catches the ones
+        -- MusicBrainz titles "(live ...)".
+        -- 30 s and 20% are a first reckoning from one list.
+        -- Tried 2026-12-18 with the real service against PostgreSQL
+        -- 16, four files set up by hand after entries in the list (the
+        -- files are seconds long, so the lengths written in for them
+        -- are not real ones): 7 s off with AcoustID naming another id
+        -- and the same title in capitals, plausible; 13 s off and
+        -- nothing else, plausible; 17 s off with AcoustID naming a
+        -- "(live at ...)" title, suspect by sound; 0:20 against 4:41,
+        -- suspect by length. 207 tests pass, no warnings on a build
+        -- from nothing (GHC 9.4.7), eleven of them new and taken from
+        -- the list. Not seen: on blade, where the count of suspects
+        -- (2,333 before) says what it did.
+}
+
+rule ApiDoubts {
+    -- Added 2026-12-18.
+    when: HttpRequest(POST, "/v1/doubts", body)
+    requires: config.api_enable
+    requires: Bytes(body) <= config.api_max_body and Count(Lines(body)) <= config.api_max_paths
+    ensures:
+        Replied(200, for rel in NonEmptyLines(body) where the file is probed and its verdict is suspect:
+            CopyLine(rel, "sound" where verdict.by_sound else "length"))
+
+    @guidance
+        -- by_sound: among the reasons is AcoustID knowing the sound as
+        -- something else, or the file sounding unlike most others
+        -- tagged as its recording, or MusicBrainz having no recording
+        -- with its id. Otherwise the file is doubted for its length.
+        -- A page that plays whole albums leaves out the first kind and
+        -- keeps the second, marked (nixtune-page.allium P96).
+        -- /v1/suspect is unchanged and still names both kinds: smart
+        -- playlists and `sure 1` leave both out, as before.
+        -- 0.08 s for 3,000 files on the library-sized database.
+}
+
 rule ApiSuspect {
     -- Added 2026-12-17.
     when: HttpRequest(POST, "/v1/suspect", body)

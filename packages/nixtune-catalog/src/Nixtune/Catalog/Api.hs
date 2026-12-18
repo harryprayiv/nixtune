@@ -57,6 +57,11 @@
 --                     the reply waits up to `albumWait` seconds for it
 --                     (extrasOnceAsked).
 --
+--   POST /v1/doubts   The body is file paths. The reply is one line for
+--                     each of them the catalog doubts: the path, then
+--                     `sound` where its fingerprint is against its
+--                     tags and `length` where only its length is.
+--
 --   POST /v1/unplaced The body is file paths. The reply is one line for
 --                     each of them the catalog cannot say is on its
 --                     album as first released or not: no release group
@@ -267,6 +272,7 @@ module Nixtune.Catalog.Api
   , wantStatement
   , waitingStatement
   , unplacedStatement
+  , doubtsStatement
   , alikeStatement
   , pairsWhere
   , clearerBy
@@ -489,6 +495,12 @@ route s held r body = case (target r, method r) of
     where
       paths = filter (not . B.null) (map (B.dropWhileEnd (== '\r')) (B.lines body))
   ("/v1/unplaced", _) -> pure (plain 405 "POST only\n")
+  ("/v1/doubts", "POST")
+    | length paths > maxPaths -> pure (plain 413 "too many paths\n")
+    | otherwise -> asking s held (doubts paths . sDb) (respond 200 "text/tab-separated-values; charset=utf-8" . B.unlines . map copyLine)
+    where
+      paths = filter (not . B.null) (map (B.dropWhileEnd (== '\r')) (B.lines body))
+  ("/v1/doubts", _) -> pure (plain 405 "POST only\n")
   ("/v1/alike", "POST")
     | length paths > maxPaths -> pure (plain 413 "too many paths\n")
     | otherwise -> asking s held (alikeOf paths . sDb) (respond 200 "text/tab-separated-values; charset=utf-8" . B.unlines . map copyLine)
@@ -526,6 +538,23 @@ suspectStatement =
   "select distinct f.rel from files f join verdicts v on v.path = f.path\
   \ where f.stage = 'probed' and v.verdict = 'suspect' and f.rel in (select rel from asked)\
   \ order by f.rel"
+
+-- | Which of these paths the catalog doubts, and on what ground: a
+-- line each, the path and `sound` or `length` (Verdict.bySound).
+-- /v1/suspect names the same files without saying which. A page that
+-- plays whole albums asks this one, leaves out the files doubted by
+-- their sound and keeps the ones doubted only by their length.
+doubts :: [ByteString] -> Db -> IO [[Maybe ByteString]]
+doubts paths db = do
+  exec db "delete from asked"
+  copyIn db "asked (rel)" [ [ Just p ] | p <- paths ]
+  rows db doubtsStatement
+
+doubtsStatement :: ByteString
+doubtsStatement =
+  "select distinct on (f.rel) f.rel, case when v.by_sound then 'sound' else 'length' end\
+  \ from asked k join files f on f.rel = k.rel join verdicts v on v.path = f.path\
+  \ where f.stage = 'probed' and v.verdict = 'suspect' order by f.rel, v.by_sound desc"
 
 -- | Seconds /v1/extras waits for MusicBrainz to be asked about albums
 -- it is asked about for the first time. A player's proxy gives up on

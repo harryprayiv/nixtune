@@ -263,11 +263,15 @@ releasesSaid :: { dest :: Dest, play :: Boolean } -> Array Mpd.Song -> Canon.Ans
 releasesSaid w songs answer = do
   change _ { albumBusy = false }
   let
-    -- A file the catalog doubts is the recording its tags say is in no
-    -- album: it carries the album's name and is a concert, or a file
-    -- cut short.
+    -- A file whose SOUND the catalog has against its tags is in no
+    -- album: it carries the album's name and is a concert, or another
+    -- take. A file the catalog doubts only for its length stays. That
+    -- is usually the same recording cut differently, and leaving it
+    -- out took movements out of symphonies: 252 files of one add of
+    -- the owner's classical records (2026-12-18). It keeps its red
+    -- question mark, and the note counts it.
     sure = case answer of
-      Canon.Known _ doubts _ _ _ -> Array.filter (\s -> not (Canon.isDoubted doubts s.file)) songs
+      Canon.Known _ doubts _ _ _ -> Array.filter (\s -> not (Canon.isDoubted doubts.misheard s.file)) songs
       _ -> songs
     left = Array.length songs - Array.length sure
     -- A file a later edition added to an album is not on the record:
@@ -290,6 +294,10 @@ releasesSaid w songs answer = do
       Canon.Known rows _ _ _ pairs -> Album.assembleWith (Canon.idsOf rows) (Canon.likenessOf pairs) (Canon.betterOf pairs) kept
       _ -> Album.assemble kept
     total = Array.length kept
+    -- The tracks sent that the catalog doubts for their length alone.
+    wary = case answer of
+      Canon.Known _ doubts _ _ _ -> Array.length (Array.filter (\s -> Canon.isDoubted doubts.lengthOnly s.file) a.songs)
+      _ -> 0
     -- The tracks kept that the catalog could not judge: it does not
     -- know how their album first came out. Their extras, if they have
     -- any, are in what was sent, and the note has to say so.
@@ -298,7 +306,7 @@ releasesSaid w songs answer = do
       _ -> 0
   deliver w.dest w.play (map _.file a.songs)
   if Array.null kept && left > 0 then
-    note ("Nothing was added: the catalog doubts " <> (if left == 1 then "this file is the recording its tags say." else "every one of these " <> show left <> " files is the recording its tags say."))
+    note ("Nothing was added: by " <> (if left == 1 then "its sound this file is not the recording its tags say." else "their sound none of these " <> show left <> " files is the recording its tags say."))
   else note
     ( said w.dest w.play (tally (Array.length a.songs))
         <> " "
@@ -340,7 +348,10 @@ releasesSaid w songs answer = do
              else " NOT CHECKED FOR EXTRAS: the catalog does not know how the album of " <> (if unjudged == total then (if total == 1 then "this track" else "these tracks") else show unjudged <> " of these tracks") <> " first came out, so bonus tracks and takes were not left out. It has been asked to find out; add them again in a minute."
            )
         <> ( if left == 0 then ""
-             else " " <> show left <> (if left == 1 then " file was" else " files were") <> " left out: the catalog doubts " <> (if left == 1 then "it is" else "they are") <> " the " <> (if left == 1 then "recording its tags say." else "recordings their tags say.")
+             else " " <> show left <> (if left == 1 then " file was" else " files were") <> " left out: by " <> (if left == 1 then "its" else "their") <> " sound " <> (if left == 1 then "it is not the recording its tags say." else "they are not the recordings their tags say.")
+           )
+        <> ( if wary == 0 then ""
+             else " " <> show wary <> (if wary == 1 then " track was kept that runs" else " tracks were kept that run") <> " longer or shorter than the recording " <> (if wary == 1 then "it is" else "they are") <> " tagged as; " <> (if wary == 1 then "it has" else "they have") <> " a red question mark."
            )
     )
 

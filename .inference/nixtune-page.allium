@@ -4864,6 +4864,37 @@ deferred Nixtune.system             -- see: nixtune.allium
 --   the better does not beat the CD). The four cases added today were
 --   each made wrong on purpose and each failed. Not seen: on a player,
 --   or against the real catalog.
+--
+-- P96  Album order keeps a file doubted only for its length
+--      (2026-12-18). AMENDS P90. Built. The core's cases pass; not
+--      yet used on a player.
+--   WHY. The owner queued every classical track: 3,160 queued and "252
+--   files were left out: the catalog doubts they are the recordings
+--   their tags say". That is 7% of them, three times the library's
+--   rate, and the commonest ground is a length that differs: the same
+--   recording cut differently. Leaving those out takes movements out
+--   of symphonies.
+--   a. The second question is now POST <catalogPath>/v1/doubts, which
+--      says of each doubted file whether it is doubted by its SOUND or
+--      only for its LENGTH (nixtune-catalog.allium rule ApiDoubts).
+--   b. A file doubted by its sound is left out of album order, as P90
+--      left out every doubted file. The note: "N files were left out:
+--      by their sound they are not the recordings their tags say."
+--   c. A file doubted only for its length is kept, in its place. The
+--      note: "N tracks were kept that run longer or shorter than the
+--      recording they are tagged as; they have a red question mark."
+--   d. KEPT MEANS KEPT: a file cut off after eight seconds, or a whole
+--      album in one file under a track's name, is doubted for its
+--      length and is now in the album too. The mark and the note are
+--      what say so.
+--   e. Smart playlists and the Mix are as strict as they were: `sure
+--      1` leaves out both kinds.
+--   f. With a catalog from before /v1/doubts nothing is left out and
+--      nothing is counted.
+--   Tried 2026-12-18: the page compiles with no warnings and the
+--   core's cases pass, among them one for this note and one for
+--   reading the reply. Not seen: on a player, or against the real
+--   catalog.
 
 
 --

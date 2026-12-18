@@ -40,6 +40,10 @@ module Canon
   , parseAlike
   , likenessOf
   , betterOf
+  , Doubts
+  , noDoubts
+  , doubts
+  , parseDoubts
   , parseDoubted
   , isDoubted
   , idsOf
@@ -105,7 +109,7 @@ data Answer
   -- Then what the catalog makes of each two of the files that are
   -- copies of one recording (`alike`): whether one can stand in for
   -- the other in the middle of an album.
-  | Known (Array Filed) (Array String) (Array String) (Array String) (Array Alike)
+  | Known (Array Filed) Doubts (Array String) (Array String) (Array Alike)
 
 -- | How long the page waits for the catalog, in milliseconds. The
 -- | host's nginx gives up on the catalog sooner than this
@@ -144,7 +148,7 @@ ask Nothing _ = pure NoCatalog
 ask (Just path) files = do
   r <- post (path <> "/v1/tracks") (joinWith "\n" files)
   case r of
-    Just body -> Known (parse body) <$> doubted path files <*> extras path files <*> unplaced path files <*> alike path files
+    Just body -> Known (parse body) <$> doubts path files <*> extras path files <*> unplaced path files <*> alike path files
     Nothing -> pure Silent
 
 -- | Which of these files are not on their album as it first came out:
@@ -226,6 +230,40 @@ unplaced path files = map (maybe [] parseDoubted) (post (path <> "/v1/unplaced")
 -- | before it checked anything does: it has no such question.
 doubted :: String -> Array String -> Aff (Array String)
 doubted path files = map (maybe [] parseDoubted) (post (path <> "/v1/suspect") (joinWith "\n" files))
+
+-- | The files the catalog doubts, by what it has against them. Both
+-- | sorted.
+-- |
+-- |   misheard    the file's sound is against its tags: its
+-- |               fingerprint is known as another recording, or it
+-- |               sounds unlike the other files tagged as its
+-- |               recording. A concert filed as the studio take is
+-- |               this.
+-- |   lengthOnly  the file only runs longer or shorter than
+-- |               MusicBrainz says the recording does. Often the same
+-- |               recording cut differently: a pause or applause on
+-- |               the end, movements divided otherwise.
+type Doubts = { misheard :: Array String, lengthOnly :: Array String }
+
+noDoubts :: Doubts
+noDoubts = { misheard: [], lengthOnly: [] }
+
+-- | Which of these files the catalog doubts, and on what ground
+-- | (nixtune-catalog, Api, /v1/doubts). None when the catalog does not
+-- | answer or is from before it had the question.
+doubts :: String -> Array String -> Aff Doubts
+doubts path files = map (maybe noDoubts parseDoubts) (post (path <> "/v1/doubts") (joinWith "\n" files))
+
+-- | The reply: a line a file, its path and `sound` or `length`. A line
+-- | with another word, or none, is left out.
+parseDoubts :: String -> Doubts
+parseDoubts body = { misheard: of' "sound", lengthOnly: of' "length" }
+  where
+  rows = Array.mapMaybe row (split (Pattern "\n") body)
+  row line = case map uncopy (split (Pattern "\t") line) of
+    [ Just file, Just word ] -> Just { file, word }
+    _ -> Nothing
+  of' word = Array.sort (map _.file (Array.filter (\r -> r.word == word) rows))
 
 -- | The reply: a line a file, the path alone, in COPY's text format.
 parseDoubted :: String -> Array String

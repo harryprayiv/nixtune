@@ -2,7 +2,7 @@ module ApiSpec (spec) where
 
 import Data.ByteString.Char8 qualified as B
 import Nixtune.Catalog.Api (Problem (..), Query (..), Request (..), keepFor, maxBody, maxPage, parseHead, queryKey, readQuery, respond, resultStatement, sortKeys, suspectStatement, windowStatement)
-import Nixtune.Catalog.Api (albumWait, albumsWaitedFor, alikeStatement, clearerBy, extrasStatement, pairsWhere, widerBy, sameLength, sameLoudness, unplacedStatement, waitingStatement, wantStatement)
+import Nixtune.Catalog.Api (albumWait, albumsWaitedFor, alikeStatement, doubtsStatement, clearerBy, extrasStatement, pairsWhere, widerBy, sameLength, sameLoudness, unplacedStatement, waitingStatement, wantStatement)
 import Nixtune.Catalog.Settings (Command (..), Settings (..), parse)
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 import Test.QuickCheck (property)
@@ -100,6 +100,10 @@ spec = describe "Api" $ do
     alikeStatement `shouldSatisfy` B.isInfixOf "with mine as materialized (select f.path, f.rel, t.audio_id, t.mb_recording, t.duration_ms from asked a join files f on f.rel = a.rel"
     alikeStatement `shouldSatisfy` B.isInfixOf "from mine ta join twins w on w.a = ta.audio_id"
     (sameLength, sameLoudness) `shouldBe` (1.0, 1.0)
+  it "says of each doubted path whether its sound is against it or only its length" $ do
+    doubtsStatement `shouldSatisfy` B.isInfixOf "case when v.by_sound then 'sound' else 'length' end"
+    doubtsStatement `shouldSatisfy` B.isInfixOf "from asked k join files f on f.rel = k.rel join verdicts v on v.path = f.path"
+    doubtsStatement `shouldSatisfy` B.isInfixOf "v.verdict = 'suspect'"
   it "asks which of some paths are doubted with a statement that names none of them" $ do
     suspectStatement `shouldSatisfy` B.isInfixOf "v.verdict = 'suspect' and f.rel in (select rel from asked)"
     B.count '\'' suspectStatement `shouldBe` 4

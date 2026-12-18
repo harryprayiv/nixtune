@@ -41,6 +41,9 @@ module Nixtune.Catalog.Verdict
   , Sounded (..)
   , Evidence (..)
   , judge
+  , sameTitle
+  , far
+  , bySound
   , word
   , verdicts
   , strong
@@ -48,6 +51,8 @@ module Nixtune.Catalog.Verdict
   ) where
 
 import Data.ByteString (ByteString)
+import Data.Char (isAlphaNum, isAscii, toLower)
+import Data.List (isPrefixOf)
 import Data.ByteString.Char8 qualified as B
 
 data Verdict = Verified | Plausible | Suspect | Unchecked | Untagged
@@ -96,6 +101,9 @@ data Evidence = Evidence
   -- like this one
   , unlike :: !Int
   -- ^ and that do not
+  , namesake :: !Bool
+  -- ^ AcoustID knows the sound, strongly, as a recording with the
+  -- title the file carries, whatever that recording's id
   }
   deriving stock (Eq, Show)
 
@@ -104,10 +112,10 @@ data Evidence = Evidence
 strong :: Double
 strong = 0.8
 
-data Length = LengthAgrees | LengthNear !Int | LengthDiffers !Int !Int | LengthUnknown
+data Length = LengthAgrees | LengthNear !Int | LengthDiffers !Int !Int | LengthFar !Int !Int | LengthUnknown
   deriving stock (Eq)
 
-data Sound = SoundAgrees | SoundDiffers | SoundUnknown | SoundUnasked
+data Sound = SoundAgrees | SoundNamesake | SoundDiffers | SoundUnknown | SoundUnasked
   deriving stock (Eq)
 
 data Twins = TwinsFine | TwinsSplit | TwinsOutvoted
@@ -125,6 +133,31 @@ agrees ms = max 4000 (ms `div` 50)
 differs :: Int -> Int
 differs ms = max 10000 (ms `div` 20)
 
+-- | Lengths more than thirty seconds apart, or a fifth of the
+-- recording if that is more, are far apart: another performance, a
+-- file cut short, a whole side in one file. That is enough to doubt a
+-- file by itself. A length that differs by less is not (see `judge`).
+far :: Int -> Int
+far ms = max 30000 (ms `div` 5)
+
+-- | Whether two titles are one, as AcoustID and a file's tags write
+-- them: letters and digits only, whatever their case. "Don’t Leave the
+-- Light On Baby" is "Don't Leave the Light on Baby". "Body and Soul
+-- (take 2)" is not "Body and Soul", and "Hidden Place (live)" is not
+-- "Hidden Place": what stands in brackets is what tells two recordings
+-- of a song apart, so it is kept.
+sameTitle :: ByteString -> ByteString -> Bool
+sameTitle a b = not (B.null (bare a)) && bare a == bare b
+  where
+    -- Bytes over 127 are letters of other alphabets and accented ones,
+    -- in UTF-8, and stay. Curly quotes and dashes are bytes over 127
+    -- too, and are taken out by name.
+    bare = B.filter (\c -> not (isAscii c) || isAlphaNum c) . B.map (\c -> if isAscii c then toLower c else c) . strip
+    strip t = foldr (\mark -> B.concat . pieces mark) t [ "\226\128\152", "\226\128\153", "\226\128\156", "\226\128\157", "\226\128\144", "\226\128\145", "\226\128\147", "\226\128\148" ]
+    pieces mark t = case B.breakSubstring mark t of
+      (before, rest) | B.null rest -> [ before ]
+                     | otherwise -> before : pieces mark (B.drop (B.length mark) rest)
+
 -- | Weigh the evidence: the verdict, and why, in words a person reads
 -- in a list of suspects.
 judge :: Evidence -> (Verdict, [String])
@@ -140,8 +173,19 @@ judge e = case tagged e of
     where
       said = lengthSaid <> soundSaid ident <> twinsSaid
       bad i = case (lengthOf, soundOf i, twins) of
-        (LengthDiffers _ _, _, _) -> True
+        (LengthFar _ _, _, _) -> True
         (_, _, TwinsOutvoted) -> True
+        -- A length that differs, and is not far off, is not enough by
+        -- itself. It was, and the owner's list of suspects was full of
+        -- files twelve and fifteen seconds from MusicBrainz's figure
+        -- with nothing else against them (2026-12-18): MusicBrainz
+        -- takes a recording's length from one of the releases it is
+        -- on, and pressings differ by more than ten seconds in their
+        -- fades and the gaps they leave. It needs a second witness:
+        -- AcoustID knowing the sound as something else, or the one
+        -- other file tagged as the recording being another
+        -- performance.
+        (LengthDiffers _ _, s, tw) -> s == SoundDiffers || tw == TwinsSplit
         -- AcoustID naming other recordings is not much by itself:
         -- MusicBrainz often has one performance under several ids that
         -- nobody has merged. With a length that agrees it is left at
@@ -152,6 +196,7 @@ judge e = case tagged e of
     lengthOf = case (fileMs e, recorded e) of
       (Just file, Recorded _ (Just theirs))
         | gap <= agrees theirs -> LengthAgrees
+        | gap > far theirs -> LengthFar file theirs
         | gap > differs theirs -> LengthDiffers file theirs
         | otherwise -> LengthNear gap
         where
@@ -159,6 +204,7 @@ judge e = case tagged e of
       _ -> LengthUnknown
     lengthSaid = case (lengthOf, recorded e) of
       (LengthDiffers file theirs, _) -> [ "it runs " <> clock file <> " and the recording it is tagged as runs " <> clock theirs ]
+      (LengthFar file theirs, _) -> [ "it runs " <> clock file <> " and the recording it is tagged as runs " <> clock theirs ]
       (LengthNear gap, _) -> [ "its length is " <> show ((gap + 500) `div` 1000) <> " s from the recording's, which is neither close nor far" ]
       (LengthUnknown, Recorded _ Nothing) -> [ "MusicBrainz gives no length for the recording" ]
       (LengthUnknown, NotAsked) -> [ "MusicBrainz has not been asked about the recording yet" ]
@@ -172,9 +218,21 @@ judge e = case tagged e of
         let heard = [ r | (r, s) <- ms, s >= strong, not (B.null r) ]
          in if any (`elem` names ident) heard
               then SoundAgrees
-              else if null heard then SoundUnknown else SoundDiffers
+              else
+                if null heard
+                  then SoundUnknown
+                  -- AcoustID names other ids, and one of them has this
+                  -- file's own title. MusicBrainz keeps one performance
+                  -- under several ids that nobody has merged, a
+                  -- compilation's copy beside the album's, and most of
+                  -- the owner's "not as the recording it is tagged as"
+                  -- were Benny Goodman's Undecided known as Benny
+                  -- Goodman and His Orchestra's Undecided. That is not
+                  -- the sound being against the tags.
+                  else if namesake e then SoundNamesake else SoundDiffers
     soundSaid ident = case soundOf ident of
       SoundDiffers -> [ "AcoustID knows this sound, and not as the recording it is tagged as" ]
+      SoundNamesake -> [ "AcoustID knows this sound under another id with the same title" ]
       SoundUnknown -> [ "AcoustID does not know this sound" ]
       SoundUnasked -> [ "AcoustID has not been asked about this sound" ]
       SoundAgrees -> []
@@ -189,6 +247,25 @@ judge e = case tagged e of
       TwinsOutvoted -> [ "it sounds unlike " <> show (unlike e) <> " of the " <> show (alike e + unlike e) <> " other sounds tagged as this recording" ]
       TwinsSplit -> [ "one other sound is tagged as this recording and the two are different performances, so one of them is mistagged" ]
       TwinsFine -> []
+
+-- | Whether a suspect's reasons include its SOUND being against its
+-- tags: AcoustID knows the sound as another recording, or it sounds
+-- unlike most of the other files tagged as its recording, or
+-- MusicBrainz has no recording with its id at all.
+--
+-- The other way to be suspect is by length alone: the file runs longer
+-- or shorter than MusicBrainz says the recording does. That is the
+-- weaker ground. The same recording is cut into tracks differently
+-- from one edition to the next, with a pause or applause on the end,
+-- and in classical music most of all: of the owner's classical tracks
+-- 252 in about 3,650 were suspect, three times the library's rate
+-- (2026-12-18). A page that plays whole albums leaves out the suspects
+-- this is true of and keeps the rest, marked (Api, /v1/doubts).
+--
+-- It reads the reasons as `judge` words them, which is why it lives
+-- beside `judge`: a reason reworded there is reworded here.
+bySound :: [String] -> Bool
+bySound = any (\r -> any (`isPrefixOf` r) [ "AcoustID knows this sound, and not as", "it sounds unlike ", "MusicBrainz knows no recording" ])
 
 -- | Milliseconds as minutes and seconds: 4:07.
 clock :: Int -> String

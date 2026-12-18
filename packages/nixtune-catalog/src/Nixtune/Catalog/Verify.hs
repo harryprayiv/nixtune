@@ -98,7 +98,7 @@ import Nixtune.Catalog.Psql qualified as Psql
 import Nixtune.Catalog.Schema (schema)
 import Nixtune.Catalog.Settings (Settings (..))
 import Nixtune.Catalog.Sound (Said (..), camelot, chordsSaid, chosenKey, edmaFirst, keysSaid, wheelOf)
-import Nixtune.Catalog.Verdict (Evidence (..), Recorded (..), Sounded (..), clock, judge, strong, word)
+import Nixtune.Catalog.Verdict (Evidence (..), Recorded (..), Sounded (..), Verdict (..), bySound, clock, judge, sameTitle, strong, word)
 import Numeric (showFFloat)
 import System.Directory (doesFileExist)
 import Text.Read (readMaybe)
@@ -715,7 +715,7 @@ judgeAll hands db = do
   exec db "create temporary table if not exists pair (a text, b text, primary key (a, b))"
   exec db "create temporary table if not exists paired (a text, b text, likeness real)"
   exec db "create temporary table if not exists page_at (path text)"
-  exec db "create temporary table if not exists judged (path text primary key, verdict text, reasons text)"
+  exec db "create temporary table if not exists judged (path text primary key, verdict text, reasons text, by_sound boolean)"
   compared <- twinsLoop 0
   when (compared > 0) (hSay hands ("verify: " <> show compared <> " pairs of sounds tagged as one recording compared"))
   exec db "truncate page_at"
@@ -767,7 +767,12 @@ judgeAll hands db = do
             <> twinCount (">= " <> threshold same)
             <> ", "
             <> twinCount ("<= " <> threshold different)
-            <> " from tracks t join files f on f.path = t.path and f.stage = 'probed'\
+            -- The titles AcoustID knows the sound by, strongly, for
+            -- Verdict.sameTitle to set beside the file's own. The
+            -- character between them is one no title holds.
+            <> ", t.title, (select string_agg(h.title, E'\\x01') from heard_as h where h.audio_id = t.audio_id and h.title is not null and h.score >= "
+            <> threshold strong
+            <> ") from tracks t join files f on f.path = t.path and f.stage = 'probed'\
                \ left join recordings r on r.mb_recording = t.mb_recording\
                \ left join asked a on a.audio_id = t.audio_id\
                \ where t.path > (select path from page_at) order by t.path limit 2000"
@@ -776,23 +781,26 @@ judgeAll hands db = do
         found -> do
           exec db "begin"
           exec db "truncate judged"
-          copyIn db "judged (path, verdict, reasons)" [ [ Just p, Just v, Just why ] | (p, v, why) <- found ]
+          copyIn db "judged (path, verdict, reasons, by_sound)" [ [ Just p, Just v, Just why, Just (if heard then "t" else "f") ] | (p, v, why, heard) <- found ]
           before <- rows db "select count(*) from judged j left join verdicts v on v.path = j.path where v.path is null or v.verdict <> j.verdict or v.reasons <> j.reasons"
           exec db
-            "insert into verdicts (path, verdict, reasons, judged_at) select path, verdict, reasons, now() from judged\
-            \ on conflict (path) do update set verdict = excluded.verdict, reasons = excluded.reasons, judged_at = excluded.judged_at\
-            \ where verdicts.verdict <> excluded.verdict or verdicts.reasons <> excluded.reasons"
+            "insert into verdicts (path, verdict, reasons, by_sound, judged_at) select path, verdict, reasons, by_sound, now() from judged\
+            \ on conflict (path) do update set verdict = excluded.verdict, reasons = excluded.reasons, by_sound = excluded.by_sound, judged_at = excluded.judged_at\
+            \ where verdicts.verdict <> excluded.verdict or verdicts.reasons <> excluded.reasons or verdicts.by_sound <> excluded.by_sound"
           exec db "truncate page_at"
-          copyIn db "page_at (path)" [ [ Just (maximum [ p | (p, _, _) <- found ]) ] ]
+          copyIn db "page_at (path)" [ [ Just (maximum [ p | (p, _, _, _) <- found ]) ] ]
           exec db "commit"
           let n = case before of
                 [ [ c ] ] -> fromMaybe 0 (whole c)
                 _ -> 0
           pages (total + n)
     weighed = \case
-      [ Just path, recordingId, duration, rState, rNow, rLength, aState, heard, alikeN, unlikeN ] ->
-        let (v, why) = judge (evidence recordingId duration rState rNow rLength aState heard (fromMaybe 0 (whole alikeN)) (fromMaybe 0 (whole unlikeN)))
-         in Just (path, word v, text (joined why))
+      [ Just path, recordingId, duration, rState, rNow, rLength, aState, heard, alikeN, unlikeN, title, heardTitles ] ->
+        let named' = case (title, heardTitles) of
+              (Just mine, Just theirs) -> any (sameTitle mine) (B.split '\x01' theirs)
+              _ -> False
+            (v, why) = judge (evidence recordingId duration rState rNow rLength aState heard (fromMaybe 0 (whole alikeN)) (fromMaybe 0 (whole unlikeN)) named')
+         in Just (path, word v, text (joined why), v == Suspect && bySound why)
       _ -> Nothing
 
 -- | The reasons as one line.
@@ -801,8 +809,8 @@ joined [] = ""
 joined (w : ws) = w <> concatMap ("; " <>) ws
 
 -- | A row of the judging query as evidence.
-evidence :: Maybe ByteString -> Maybe ByteString -> Maybe ByteString -> Maybe ByteString -> Maybe ByteString -> Maybe ByteString -> Maybe ByteString -> Int -> Int -> Evidence
-evidence recordingId duration rState rNow rLength aState heard alikeN unlikeN =
+evidence :: Maybe ByteString -> Maybe ByteString -> Maybe ByteString -> Maybe ByteString -> Maybe ByteString -> Maybe ByteString -> Maybe ByteString -> Int -> Int -> Bool -> Evidence
+evidence recordingId duration rState rNow rLength aState heard alikeN unlikeN named' =
   Evidence
     { tagged = lower <$> recordingId
     , fileMs = whole duration
@@ -815,6 +823,7 @@ evidence recordingId duration rState rNow rLength aState heard alikeN unlikeN =
         _ -> Unasked
     , alike = alikeN
     , unlike = unlikeN
+    , namesake = named'
     }
   where
     heardFrom v = [ (lower r, d) | part <- B.split ',' v, let (r, s) = B.break (== '=') part, Just d <- [ readDouble (B.drop 1 s) ] ]
@@ -871,11 +880,11 @@ check s file = do
                       pure (Recorded (nowId rec') (lengthMs rec'))
                 _ -> pure NotAsked
               heard <- case bKey b of
-                Nothing -> pure Unasked
+                Nothing -> pure (Unasked, False)
                 Just key -> do
                   r <- askSound (bCurl b) key (seconds p) (compact p)
                   case r of
-                    Left why -> putStrLn why >> pure Unasked
+                    Left why -> putStrLn why >> pure (Unasked, False)
                     Right ms -> do
                       when (null ms) (putStrLn "AcoustID: does not know this sound")
                       forM_ ms $ \m -> do
@@ -893,8 +902,11 @@ check s file = do
                                 <> "]"
                                 <> (if Just (recording n) == (lower <$> mbRecording f) then "  <- the id in its tags" else "")
                             )
-                      pure (Sounded (concat [ if null (named m) then [ ("", score m) ] else [ (recording n, score m) | n <- named m ] | m <- ms ]))
-              let (v, why) = judge (Evidence (lower <$> mbRecording f) (durationMs f) known heard 0 0)
+                      pure
+                        ( Sounded (concat [ if null (named m) then [ ("", score m) ] else [ (recording n, score m) | n <- named m ] | m <- ms ])
+                        , or [ sameTitle mine theirs | Just mine <- [ title f ], m <- ms, score m >= strong, n <- named m, Just theirs <- [ nTitle n ] ]
+                        )
+              let (v, why) = judge (Evidence (lower <$> mbRecording f) (durationMs f) known (fst heard) 0 0 (snd heard))
               putStrLn ("verdict: " <> B.unpack (word v))
               mapM_ (putStrLn . ("  " <>)) why
     _ -> hPutStrLn stderr "check needs --fpcalc" >> exitFailure
