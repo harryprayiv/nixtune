@@ -2,7 +2,7 @@ module ApiSpec (spec) where
 
 import Data.ByteString.Char8 qualified as B
 import Nixtune.Catalog.Api (Problem (..), Query (..), Request (..), keepFor, maxBody, maxPage, parseHead, queryKey, readQuery, respond, resultStatement, sortKeys, suspectStatement, windowStatement)
-import Nixtune.Catalog.Api (albumWait, alikeStatement, clearerBy, extrasStatement, pairsWhere, widerBy, sameLength, sameLoudness, unplacedStatement, waitingStatement, wantStatement)
+import Nixtune.Catalog.Api (albumWait, albumsWaitedFor, alikeStatement, clearerBy, extrasStatement, pairsWhere, widerBy, sameLength, sameLoudness, unplacedStatement, waitingStatement, wantStatement)
 import Nixtune.Catalog.Settings (Command (..), Settings (..), parse)
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 import Test.QuickCheck (property)
@@ -66,26 +66,28 @@ spec = describe "Api" $ do
     B.count '\'' extrasStatement `shouldBe` 4
   it "puts the albums of the paths asked about, the ones nobody has asked MusicBrainz about, at the head of the line" $ do
     wantStatement `shouldSatisfy` B.isPrefixOf "insert into albums_wanted (mb_release_group)"
-    wantStatement `shouldSatisfy` B.isInfixOf "f.rel in (select rel from asked)"
+    wantStatement `shouldSatisfy` B.isInfixOf "from asked k join files f on f.rel = k.rel"
     -- A group that failed is not asked for again for a day.
-    wantStatement `shouldSatisfy` B.isInfixOf "a.state <> 'failed' or a.asked_at > now() - interval '1 day'"
+    wantStatement `shouldSatisfy` B.isInfixOf "(a.state <> 'failed' or a.asked_at > now() - interval '1 day')"
     wantStatement `shouldSatisfy` B.isInfixOf "on conflict (mb_release_group) do nothing"
   it "waits for those albums only while something is asking, and for less time than a player's proxy allows" $ do
     waitingStatement `shouldSatisfy` B.isInfixOf "wanted_at < now() - interval '90 seconds') then 0"
     (albumWait > 0 && albumWait < 8) `shouldBe` True
+    -- And only where a few albums are unasked: a long list is answered at once.
+    albumsWaitedFor `shouldBe` 2
   it "names the paths it cannot place: no album or track in the tags, or an album MusicBrainz has not counted" $ do
     unplacedStatement `shouldSatisfy` B.isInfixOf "t.track is null or t.mb_release_group is null or t.mb_release_group = ''"
     unplacedStatement `shouldSatisfy` B.isInfixOf "a.state = 'known' and a.tracks > 0"
     unplacedStatement `shouldSatisfy` B.isInfixOf "f.rel in (select rel from asked)"
   it "calls two copies one master only by fingerprint, length and loudness together" $ do
     alikeStatement `shouldSatisfy` B.isInfixOf "w.likeness >= 0.45"
-    alikeStatement `shouldSatisfy` B.isInfixOf "tb.mb_recording = ta.mb_recording"
+    alikeStatement `shouldSatisfy` B.isInfixOf "join mine tb on tb.audio_id = w.b and tb.mb_recording = ta.mb_recording"
     alikeStatement `shouldSatisfy` B.isInfixOf "abs(ta.duration_ms - tb.duration_ms) > 1000 then 'differs'"
     alikeStatement `shouldSatisfy` B.isInfixOf "when sa.lufs is null or sb.lufs is null then 'unmeasured'"
     alikeStatement `shouldSatisfy` B.isInfixOf "abs(sa.lufs - sb.lufs) > 1.00 then 'differs' when la.noise is not null and lb.noise is not null and abs((la.rms - la.noise) - (lb.rms - lb.noise)) >= 6.00 then 'differs' else 'same' end"
-    alikeStatement `shouldSatisfy` B.isPrefixOf "select p.a, p.b, p.word, p.better from ("
+    alikeStatement `shouldSatisfy` B.isPrefixOf "select p.a, p.b, p.word, p.better from (with mine as materialized ("
   it "names the better of two masters by noise, then loudness range, then clipping, and never of one master" $ do
-    let q = pairsWhere "true"
+    let q = pairsWhere "select 1"
         at needle = B.length (fst (B.breakSubstring needle q))
     q `shouldSatisfy` B.isInfixOf "abs((la.rms - la.noise) - (lb.rms - lb.noise)) >= 6.00"
     q `shouldSatisfy` B.isInfixOf "abs(sa.lra - sb.lra) >= 1.50"
@@ -94,7 +96,9 @@ spec = describe "Api" $ do
     q `shouldSatisfy` B.isInfixOf "case when x.word = 'same' then null else x.better end as better"
     q `shouldSatisfy` B.isInfixOf "la.state = 'measured'"
     (clearerBy, widerBy) `shouldBe` (6.0, 1.5)
-    alikeStatement `shouldSatisfy` B.isInfixOf "fa.rel in (select rel from asked) and fb.rel in (select rel from asked)"
+    -- The files asked about are found first and only their pairs looked up.
+    alikeStatement `shouldSatisfy` B.isInfixOf "with mine as materialized (select f.path, f.rel, t.audio_id, t.mb_recording, t.duration_ms from asked a join files f on f.rel = a.rel"
+    alikeStatement `shouldSatisfy` B.isInfixOf "from mine ta join twins w on w.a = ta.audio_id"
     (sameLength, sameLoudness) `shouldBe` (1.0, 1.0)
   it "asks which of some paths are doubted with a statement that names none of them" $ do
     suspectStatement `shouldSatisfy` B.isInfixOf "v.verdict = 'suspect' and f.rel in (select rel from asked)"

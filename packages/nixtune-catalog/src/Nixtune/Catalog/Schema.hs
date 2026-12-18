@@ -83,6 +83,10 @@ schema =
   , "create index if not exists tracks_audio_id on tracks (audio_id)"
   , "create index if not exists tracks_mb_recording on tracks (mb_recording)"
   , "create index if not exists tracks_mb_release_group on tracks (mb_release_group)"
+  -- A track's place in its edition is reckoned from the other tracks
+  -- of the same release (Api.placeSql), for every row of a page that
+  -- asks for marks. Without this each such row read the whole table.
+  , "create index if not exists tracks_mb_release on tracks (mb_release)"
   , "create index if not exists tracks_album on tracks (album_artist, album, disc, track)"
   , "create index if not exists tracks_isrc on tracks (isrc)"
   , "create table if not exists tags (\

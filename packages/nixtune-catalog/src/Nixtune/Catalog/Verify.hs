@@ -1009,7 +1009,7 @@ copiesLike s word' = do
   found <-
     rows db $
       "select (select coalesce(t.artist, '?') || ' - ' || coalesce(t.title, '?') from tracks t join files f on f.path = t.path where f.rel = p.a limit 1), p.* from ("
-        <> pairsWhere "ta.title ilike '%' || (select word from copy_like limit 1) || '%'"
+        <> pairsWhere "select f.path, f.rel, t.audio_id, t.mb_recording, t.duration_ms from files f join tracks t on t.path = f.path where f.stage = 'probed' and t.title ilike '%' || (select word from copy_like limit 1) || '%'"
         <> ") p order by 1, p.a, p.b limit "
         <> int (listed s)
   when (null found) (putStrLn ("no track with \"" <> word' <> "\" in its title has a copy the catalog has compared it with"))

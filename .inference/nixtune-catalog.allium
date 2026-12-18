@@ -869,8 +869,9 @@ rule ApiExtrasAsksFirst {
         not (album.state != failed or album.asked_at > now - config.ask_retry)
     ensures:
         for g in unasked: AlbumWanted(g) exists
-        the reply is ApiExtras's, made when no AlbumWanted is left among the files' groups,
-            or after config.album_wait (6 s), whichever is first
+        the reply is ApiExtras's, made at once where more than config.albums_waited_for (2) groups are unasked,
+            and otherwise when no AlbumWanted is left among the files' groups
+            or after config.album_wait (3 s), whichever is first
         no wait at all where some AlbumWanted is older than 90 s
 
     @guidance
@@ -896,6 +897,45 @@ rule ApiExtrasAsksFirst {
         -- The session's lock is let go between looks, so other
         -- requests are answered during the wait.
 }
+
+-- KnownIssue queueing_took_minutes
+--   Added 2026-12-18. The owner queued "a ton of tracks" in Kissaten
+--   mode and it was still working out which belonged minutes later.
+--   MEASURED on a database of 78,000 tracks made to the library's
+--   size (6,500 albums, 38,988 pairs of copies), 3,000 files asked
+--   about, each question over HTTP against the real api:
+--     /v1/alike    8.77 s. PostgreSQL made and sorted every pair of
+--                  copies in the library and then checked each
+--                  against the list.
+--     /v1/extras   1.28 s. A track's place in a multi-disc edition
+--                  with no pressing row read the whole tracks table,
+--                  for want of an index on tracks.mb_release.
+--     /v1/extras   2.77 s more where albums were unasked: the
+--                  statement that puts them in MusicBrainz's line.
+--     and up to 6 s of waiting on MusicBrainz for every such request.
+--   8.77 s is longer than the eight a player's proxy gives the api.
+--   The page went on with no answer; the query ran on holding the
+--   api's one session, so the next request stood behind it.
+--   /v1/alike and the waiting were both added the same morning.
+--   CHANGED: the two statements find the files asked about first and
+--   keep them aside (`with mine as materialized`); index
+--   tracks_mb_release; a request waits on MusicBrainz only where one
+--   or two albums are unasked, and then 3 s at most (it was 6);
+--   a request that takes a second or more is said in the journal with
+--   its path and how many lines it asked.
+--   AFTER, same database and files: /v1/tracks 0.09 s, /v1/suspect
+--   0.02, /v1/extras 0.06, /v1/unplaced 0.03, /v1/alike 0.08: 0.3 s
+--   for all five. At 5,000 files, the most a request may ask: 0.07,
+--   0.03, 0.08, 0.04, 0.09. With 116 of the albums never asked about
+--   and nothing asking: /v1/extras 0.12 s, the 116 put in line, 2,748
+--   files named by /v1/unplaced. /v1/alike gave the same 1,476 pairs
+--   and words as the slow statement had. 198 tests pass, no warnings
+--   on a build from nothing (GHC 9.4.7).
+--   NOT MEASURED: blade. Its disks, its PostgreSQL settings and the
+--   work going on beside the api (analysis, levels) are not this
+--   machine's. The journal line says what a slow request was.
+--   Closes when: a long list queued on a player is queued in seconds
+--   and the journal shows no "api: ... took" line for it.
 
 rule ApiUnplaced {
     -- Added 2026-12-18.

@@ -274,12 +274,15 @@ module Nixtune.Catalog.Api
   , sameLength
   , sameLoudness
   , albumWait
+  , albumsWaitedFor
+  , askedFiles
   ) where
 
 import Control.Concurrent (forkFinally, threadDelay)
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
 import Control.Exception (SomeException, bracket, onException, try)
-import Control.Monad (forM_, forever, unless, void)
+import Control.Monad (forM_, forever, unless, void, when)
+import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as B
 import Data.Char (isSpace, toLower, toUpper)
@@ -429,7 +432,15 @@ one s held conn = do
     Just (raw, extra) -> case parseHead raw of
       Left Malformed -> pure (plain 400 "that was not an HTTP request\n")
       Left TooLarge -> pure (plain 413 "the body is too large\n")
-      Right r -> route s held r =<< readBody conn (bodyLength r) extra
+      Right r -> do
+        body <- readBody conn (bodyLength r) extra
+        began <- getPOSIXTime
+        out <- route s held r body
+        took <- subtract began <$> getPOSIXTime
+        -- A question that kept a page waiting is said in the journal,
+        -- with what it was and how much it was asked about.
+        when (took >= 1) (say ("api: " <> B.unpack (target r) <> " took " <> showFFloat (Just 1) (realToFrac took :: Double) "" <> " s for " <> show (B.count '\n' body + 1) <> " lines asked"))
+        pure out
   sendAll conn reply
 
 -- | Read up to the blank line. What came after it in the same read is
@@ -521,7 +532,11 @@ suspectStatement =
 -- the api after eight (nix/module/ui.nix), and the page reads no
 -- answer as no extras, so this has to end well inside that.
 albumWait :: Int
-albumWait = 6
+albumWait = 3
+
+-- | The most unasked albums a request waits for.
+albumsWaitedFor :: Int
+albumsWaitedFor = 2
 
 -- | Answer /v1/extras, first having MusicBrainz asked about any album
 -- among these files that it has not been asked about.
@@ -554,7 +569,16 @@ extrasOnceAsked s held paths = go (0 :: Int)
       exec db wantStatement
       exec db "commit"
       waiting <- rows db waitingStatement
-      if n < albumWait * 2 && waiting /= [ [ Just "0" ] ]
+      -- Waited for only where a few albums are unasked: one record
+      -- queued for the first time. A long list with hundreds of
+      -- unasked albums cannot be answered in the time there is, so it
+      -- is answered at once with what is known, the albums are left
+      -- at the head of MusicBrainz's line, and /v1/unplaced names the
+      -- files not judged.
+      let few = case waiting of
+            [ [ Just w ] ] -> maybe False (\(k, _) -> k > 0 && k <= albumsWaitedFor) (B.readInt w)
+            _ -> False
+      if n < albumWait * 2 && few
         then pure Nothing
         else Just . respond 200 "text/tab-separated-values; charset=utf-8" . B.unlines . map copyLine <$> rows db extrasStatement
 
@@ -564,11 +588,15 @@ extrasOnceAsked s held paths = go (0 :: Int)
 -- leaves it.
 wantStatement :: ByteString
 wantStatement =
+  -- The albums of the files asked about are found first and set aside,
+  -- as in `pairsWhere` and for the same reason: written as one join it
+  -- took 2.8 seconds for 3,000 files.
   "insert into albums_wanted (mb_release_group)\
-  \ select distinct t.mb_release_group from files f join tracks t on t.path = f.path\
-  \ where f.stage = 'probed' and f.rel in (select rel from asked)\
-  \ and t.mb_release_group is not null and t.mb_release_group <> ''\
-  \ and not exists (select 1 from albums a where a.mb_release_group = t.mb_release_group\
+  \ with mine as materialized (select distinct t.mb_release_group as g from asked k\
+  \ join files f on f.rel = k.rel join tracks t on t.path = f.path\
+  \ where f.stage = 'probed' and t.mb_release_group is not null and t.mb_release_group <> '')\
+  \ select m.g from mine m\
+  \ where not exists (select 1 from albums a where a.mb_release_group = m.g\
   \ and (a.state <> 'failed' or a.asked_at > now() - interval '1 day'))\
   \ on conflict (mb_release_group) do nothing"
 
@@ -665,17 +693,28 @@ widerBy = 1.5
 -- as one recording, or whose fingerprints have not been compared, have
 -- no line: nothing is known of them.
 --
--- `which` is the condition on the two files, `fa` and `fb`, that says
--- which pairs are wanted. The columns: the two paths, the word, the
--- better path, why, then for each of the two its loudness, range, true
--- peak and dB over its noise floor, and last the fingerprints'
--- likeness.
+-- `mine` is a query giving the files wanted, one row each of path,
+-- rel, audio_id, mb_recording and duration_ms. Both files of a pair
+-- are among them. The columns: the two paths, the word, the better
+-- path, why, then for each of the two its loudness, range, true peak
+-- and dB over its noise floor, and last the fingerprints' likeness.
+--
+-- WHY IT STARTS FROM THE FILES WANTED. It was first written as one
+-- join over every pair of copies in the library with the files asked
+-- about as a condition on the end, and PostgreSQL ran it that way
+-- round: every pair in the library made and sorted, then each checked
+-- against the list. For 3,000 files queued out of 78,000 that took
+-- 8.8 seconds, which is longer than a player's proxy waits, and the
+-- page went on to queue with no answer while the query ran on with
+-- the api's one session held. Now the files wanted are found first
+-- and set aside (`materialized`), and only their pairs are looked up:
+-- 0.1 seconds for the same question.
 pairsWhere :: ByteString -> ByteString
-pairsWhere which =
-  "select x.a, x.b, x.word, case when x.word = 'same' then null else x.better end as better,\
+pairsWhere mine =
+  "with mine as materialized (" <> mine <> ") select x.a, x.b, x.word, case when x.word = 'same' then null else x.better end as better,\
   \ case when x.word = 'same' then null else x.why end as why,\
   \ x.lufs_a, x.lra_a, x.peak_a, x.snr_a, x.lufs_b, x.lra_b, x.peak_b, x.snr_b, x.likeness from (\
-  \ select distinct on (fa.rel, fb.rel) fa.rel as a, fb.rel as b,\
+  \ select distinct on (ta.rel, tb.rel) ta.rel as a, tb.rel as b,\
   \ case when ta.duration_ms is null or tb.duration_ms is null or abs(ta.duration_ms - tb.duration_ms) > "
     <> B.pack (show (round (sameLength * 1000) :: Int))
     <> " then 'differs'\
@@ -688,12 +727,12 @@ pairsWhere which =
     <> " then 'differs' else 'same' end as word,\
        \ case when la.noise is not null and lb.noise is not null and abs((la.rms - la.noise) - (lb.rms - lb.noise)) >= "
     <> real clearerBy
-    <> " then (case when la.rms - la.noise > lb.rms - lb.noise then fa.rel else fb.rel end)\
+    <> " then (case when la.rms - la.noise > lb.rms - lb.noise then ta.rel else tb.rel end)\
        \ when sa.lra is not null and sb.lra is not null and abs(sa.lra - sb.lra) >= "
     <> real widerBy
-    <> " then (case when sa.lra > sb.lra then fa.rel else fb.rel end)\
+    <> " then (case when sa.lra > sb.lra then ta.rel else tb.rel end)\
        \ when sa.peak is not null and sb.peak is not null and (sa.peak > 0) <> (sb.peak > 0)\
-       \ then (case when sa.peak > 0 then fb.rel else fa.rel end) end as better,\
+       \ then (case when sa.peak > 0 then tb.rel else ta.rel end) end as better,\
        \ case when la.noise is not null and lb.noise is not null and abs((la.rms - la.noise) - (lb.rms - lb.noise)) >= "
     <> real clearerBy
     <> " then 'noise'\
@@ -703,26 +742,28 @@ pairsWhere which =
        \ when sa.peak is not null and sb.peak is not null and (sa.peak > 0) <> (sb.peak > 0) then 'clipping' end as why,\
        \ sa.lufs as lufs_a, sa.lra as lra_a, sa.peak as peak_a, la.rms - la.noise as snr_a,\
        \ sb.lufs as lufs_b, sb.lra as lra_b, sb.peak as peak_b, lb.rms - lb.noise as snr_b, w.likeness\
-       \ from files fa join tracks ta on ta.path = fa.path\
-       \ join twins w on w.a = ta.audio_id\
-       \ join tracks tb on tb.audio_id = w.b and tb.mb_recording = ta.mb_recording\
-       \ join files fb on fb.path = tb.path\
+       \ from mine ta join twins w on w.a = ta.audio_id\
+       \ join mine tb on tb.audio_id = w.b and tb.mb_recording = ta.mb_recording\
        \ left join sound sa on sa.audio_id = ta.audio_id and sa.state = 'analysed'\
        \ left join sound sb on sb.audio_id = tb.audio_id and sb.state = 'analysed'\
        \ left join levels la on la.audio_id = ta.audio_id and la.state = 'measured'\
        \ left join levels lb on lb.audio_id = tb.audio_id and lb.state = 'measured'\
-       \ where fa.stage = 'probed' and fb.stage = 'probed' and "
-    <> which
-    <> " and w.likeness >= "
+       \ where w.likeness >= "
     <> real Print.same
-    <> " order by fa.rel, fb.rel) x"
+    <> " order by ta.rel, tb.rel) x"
   where
     real d = B.pack (showFFloat (Just 2) d "")
 
 -- | What /v1/alike answers: for the paths asked about, the two paths,
 -- the word, and the better of the two where one is named.
 alikeStatement :: ByteString
-alikeStatement = "select p.a, p.b, p.word, p.better from (" <> pairsWhere "fa.rel in (select rel from asked) and fb.rel in (select rel from asked)" <> ") p order by p.a, p.b"
+alikeStatement = "select p.a, p.b, p.word, p.better from (" <> pairsWhere askedFiles <> ") p order by p.a, p.b"
+
+-- | The files asked about, as `pairsWhere` wants them.
+askedFiles :: ByteString
+askedFiles =
+  "select f.path, f.rel, t.audio_id, t.mb_recording, t.duration_ms from asked a\
+  \ join files f on f.rel = a.rel join tracks t on t.path = f.path where f.stage = 'probed'"
 
 -- | Which of these paths the catalog cannot say are on their album as
 -- first released or not: the file has no release group or no track
