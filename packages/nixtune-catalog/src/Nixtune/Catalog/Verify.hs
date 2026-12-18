@@ -58,6 +58,7 @@ module Nixtune.Catalog.Verify
   , counts
   , check
   , suspects
+  , albumsLike
   , albumOf
   , ordinal
   ) where
@@ -78,6 +79,7 @@ import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8', encodeUtf8)
 import Data.Time.Clock.POSIX (getPOSIXTime)
+import Nixtune.Catalog.Api (placeSql)
 import Nixtune.Catalog.Ask (Album (..), Curl (..), Match (..), Named (..), Pressing (..), Recording (..), again, agent, askAlbum, askRecording, askRecordingAgain, askRecordings, askSound, busyWaits, recordingUrl, shaped)
 import Nixtune.Catalog.Machine (Plan (..))
 import Nixtune.Catalog.Pace (crew)
@@ -316,10 +318,10 @@ askAll hands b db soundDb due = do
   missed <- newIORef Set.empty
   recordingLine <-
     if bMusicBrainz b
-      then (: []) <$> line "MusicBrainz" recordingEvery t0 (recordingQuestions db missed) (askAbout b db missed)
+      then (: []) <$> line "MusicBrainz" recordingEvery t0 (fmap Group <$> albumWanted db) (recordingQuestions db missed) (askAbout b db missed)
       else pure []
   soundLine <- case bKey b of
-    Just key -> (: []) <$> line "AcoustID" soundEvery t0 (soundsWaiting soundDb) (askOneSound b key soundDb)
+    Just key -> (: []) <$> line "AcoustID" soundEvery t0 (pure Nothing) (soundsWaiting soundDb) (askOneSound b key soundDb)
     Nothing -> pure []
   concurrently_ (asked recordingLine) (asked soundLine)
   where
@@ -349,8 +351,19 @@ askAll hands b db soundDb due = do
                         Nothing -> report ls
                         Just at -> do
                           t' <- now
-                          threadDelay (round (max 1 (min 60 (at - t')) * 1e6))
+                          idle (max 1 (min 60 (at - t')))
                           go ls
+    -- Nothing is waiting to be asked. Sleep, a second at a time, and
+    -- stop as soon as a page wants an album asked about: it is waiting
+    -- for the answer with a track list half queued (Api, /v1/extras).
+    idle :: Double -> IO ()
+    idle left
+      | left <= 0 = pure ()
+      | otherwise = do
+          wanted <- if bMusicBrainz b then albumWanted db else pure Nothing
+          case wanted of
+            Just _ -> pure ()
+            Nothing -> threadDelay 1000000 >> idle (left - 1)
     try' [] = pure False
     try' (l : rest) = do
       job <- lNext l
@@ -377,16 +390,18 @@ askAll hands b db soundDb due = do
 
 
 -- | A line over a queue that is filled from the database fifty at a
--- time.
-line :: String -> Double -> Double -> IO [q] -> (q -> IO (Either String ())) -> IO Line
-line name every t0 fill ask = do
+-- time. `first` is looked at before every question, and what it gives
+-- is asked ahead of the queue: somebody is waiting for it.
+line :: String -> Double -> Double -> IO (Maybe q) -> IO [q] -> (q -> IO (Either String ())) -> IO Line
+line name every t0 first fill ask = do
   queue <- newIORef []
-  let next = do
+  let fromQueue = do
         held <- readIORef queue
         waiting <- if null held then fill else pure held
         case waiting of
           [] -> pure Nothing
           (q : rest) -> writeIORef queue rest >> pure (Just (ask q))
+      next = first >>= maybe fromQueue (pure . Just . ask)
   Line name every next <$> newIORef t0 <*> newIORef 0 <*> newIORef 0
 
 recordingsWaiting :: Db -> IO [ByteString]
@@ -429,6 +444,18 @@ askAbout b db missed = \case
   One ident -> askOneRecording b db ident
   Many idents -> askManyRecordings b db missed idents
   Group ident -> askOneAlbum b db ident
+
+-- | The release group a page asked about longest ago that MusicBrainz
+-- has not been asked about (Api, /v1/extras). Somebody queued that
+-- album and is waiting to hear which of its tracks are the album, so
+-- it is asked before any recording id and before the groups nobody has
+-- asked for.
+albumWanted :: Db -> IO (Maybe ByteString)
+albumWanted db = do
+  rs <- rows db "select mb_release_group from albums_wanted order by wanted_at, mb_release_group limit 1"
+  pure (case rs of
+    ([ Just g ] : _) -> Just g
+    _ -> Nothing)
 
 -- | The release groups in the tags that MusicBrainz has not been asked
 -- about. They wait until no recording id does: whether a file is what
@@ -476,6 +503,9 @@ askOneAlbum b db ident = do
     \ select mb_release, mb_release_group, date, official, media from pressing_told\
     \ on conflict (mb_release) do update set mb_release_group = excluded.mb_release_group, date = excluded.date,\
     \ official = excluded.official, media = excluded.media"
+  -- Whatever the answer, it has been asked: a group that failed is not
+  -- asked for again by a page for a day (Api.wantStatement).
+  exec db "delete from albums_wanted where mb_release_group in (select mb_release_group from album_told)"
   exec db "commit"
   pure (either Left (const (Right ())) answer)
 
@@ -816,6 +846,47 @@ albumOf s file = do
   where
     joined' [] = "no"
     joined' (w : ws) = w <> concatMap (", " <>) ws
+
+-- | What the catalog holds about the albums whose name has `word` in
+-- it: the year MusicBrainz says each first came out and with how many
+-- tracks, how many files of it are here, and how many of those the
+-- catalog calls extras. It asks nobody and writes nothing. This is the
+-- question to put when Kissaten mode queued more than the album: it
+-- says whether MusicBrainz was asked, what it said, and what follows.
+albumsLike :: Settings -> String -> IO ()
+albumsLike s word' = do
+  db <- Psql.open (psqlPath s) (database s)
+  mapM_ (exec db) schema
+  exec db "create temporary table album_like (word text)"
+  copyIn db "album_like (word)" [ [ Just (text word') ] ]
+  found <-
+    rows db $
+      "select coalesce(min(t.album), '?'), coalesce(t.mb_release_group, ''), coalesce(a.state, ''), a.first_year, a.tracks, a.error,\
+      \ count(*), count(*) filter (where a.state = 'known' and a.tracks > 0 and t.track is not null and "
+        <> placeSql
+        <> " > a.tracks),\
+           \ count(*) filter (where t.track is null),\
+           \ (select count(*) from albums_wanted w where w.mb_release_group = t.mb_release_group)\
+           \ from files f join tracks t on t.path = f.path\
+           \ left join albums a on a.mb_release_group = t.mb_release_group\
+           \ left join pressings p on p.mb_release = lower(t.mb_release)\
+           \ where f.stage = 'probed' and t.album ilike '%' || (select word from album_like limit 1) || '%'\
+           \ group by t.mb_release_group, a.state, a.first_year, a.tracks, a.error order by 1, 2 limit "
+        <> int (listed s)
+  when (null found) (putStrLn ("no album here has \"" <> word' <> "\" in its name"))
+  forM_ found $ \case
+    [ Just name, Just g, Just state, year, count, why, Just files, Just beyond, Just bare, Just wanted ] -> do
+      putStrLn (untext name)
+      putStrLn ("  release group: " <> (if B.null g then "none in the tags, so there is nothing to ask MusicBrainz" else untext g))
+      putStrLn ("  files here: " <> untext files <> (if bare == "0" then "" else ", " <> untext bare <> " of them with no track number"))
+      unless (B.null g) $ putStrLn $ "  MusicBrainz: " <> case (state, year, count) of
+        ("known", Just y, Just n) -> "first released " <> untext y <> " with " <> untext n <> " tracks"
+        ("known", _, _) -> "knows it, and lists no dated release with tracks to count"
+        ("unknown", _, _) -> "does not know that release group"
+        ("failed", _, _) -> "did not answer when asked (" <> maybe "no reason kept" untext why <> "); asked again after a day"
+        _ -> "not asked yet" <> (if wanted == "0" then "" else ", and a page is waiting for it")
+      when (state == "known" && count /= Nothing) (putStrLn ("  extras, left out by Kissaten mode: " <> untext beyond <> " of " <> untext files))
+    _ -> pure ()
 
 -- | The verdicts counted, how far the stage has got, and the suspect
 -- files with why each is one and what AcoustID would call it instead.

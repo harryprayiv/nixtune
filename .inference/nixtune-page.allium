@@ -4741,6 +4741,39 @@ deferred Nixtune.system             -- see: nixtune.allium
 --   before titles, arrows before key chips, no lamp on a badge, the key
 --   under the list, rows the heights they were (52 and 48).
 --   Not seen: against the real catalog, or on a player.
+--
+-- P93  Kissaten mode says when it could not check for extras
+--      (2026-12-18). AMENDS P91e. Built. The core's cases pass; not
+--      yet used on a player.
+--   WHY. P91e read a catalog that named no extras as an album with
+--   none. The owner queued Sgt. Pepper and got the whole 2017 box, 56
+--   rows, with a note that said nothing was wrong
+--   (nixtune-catalog.allium KnownIssue kissaten_queued_a_whole_box).
+--   a. After P91's question the catalog is asked a fourth: which of
+--      these files it cannot place (POST <catalogPath>/v1/unplaced).
+--      After, because the third now makes the catalog ask MusicBrainz
+--      about an album it has not asked about and waits up to six
+--      seconds for the answer.
+--   b. The tracks are sent as before. When any track sent is one the
+--      catalog cannot place, the note ends: "NOT CHECKED FOR EXTRAS:
+--      the catalog does not know how the album of these tracks first
+--      came out, so bonus tracks and takes were not left out. It has
+--      been asked to find out; add them again in a minute." With some
+--      and not all: "of 5 of these tracks".
+--   c. The queue is not held back and nothing is refused. An album the
+--      catalog cannot place is queued whole, as before P91, and said
+--      to be.
+--   d. A catalog from before this answers 404 to the fourth question,
+--      read as "none unplaced": the note is then as it was.
+--   KNOWN WEAKNESS. Files with no release group in their tags can
+--   never be placed, and the note tells the owner to add them again in
+--   a minute all the same.
+--   Tried 2026-12-18: the page compiles with no warnings; 169 cases of
+--   the core pass, one new (three tracks all unplaced are all sent
+--   with the note; one unplaced of three says "1 of these tracks";
+--   none unplaced says nothing of it), and that case failed when its
+--   expectation was made wrong. Not seen: in a browser, against the
+--   real catalog, or on a player.
 
 
 --

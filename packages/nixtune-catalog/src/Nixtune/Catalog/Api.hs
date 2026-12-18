@@ -52,6 +52,18 @@
 --                     whose album MusicBrainz has not been asked about,
 --                     or with no track number, has no line. A page asks
 --                     this before it puts tracks in album order.
+--                     An album MusicBrainz has not been asked about is
+--                     asked about now, ahead of everything else, and
+--                     the reply waits up to `albumWait` seconds for it
+--                     (extrasOnceAsked).
+--
+--   POST /v1/unplaced The body is file paths. The reply is one line for
+--                     each of them the catalog cannot say is on its
+--                     album as first released or not: no release group
+--                     or track number in its tags, or an album
+--                     MusicBrainz has not answered about. /v1/extras
+--                     says nothing of these, so a page asks this after
+--                     it to tell "no extras" from "not known".
 --
 --   POST /v1/query    The track list a player's page shows: the files
 --                     that pass a filter, one row for each sound, in
@@ -194,7 +206,10 @@
 -- its own (`scratch`), read once and not held: holding it would push a
 -- library's result out for a question nobody asks twice.
 --
--- IT DOES NOT WRITE THE CATALOG. Every statement it sends is a constant
+-- IT WRITES ONE THING IN THE CATALOG: which albums a page is waiting
+-- to hear about (`albums_wanted`, by `wantStatement`, for /v1/extras).
+-- The rows are release group ids read out of the catalog's own tables,
+-- never text a client sent. Every statement it sends is a constant
 -- in this file, and the paths a request names travel through COPY into
 -- a temporary table, like every row the catalog writes, so nothing a
 -- client sends is ever part of a statement. What it writes is its own
@@ -205,7 +220,7 @@
 -- setting is a default and not a wall: a session can still open a
 -- transaction as read write by saying so, and this one runs as the
 -- catalog's own role, which owns the tables. What keeps the api from
--- writing is that it has no statement that does. A role with SELECT
+-- writing anything else is that it has no other statement that does. A role with SELECT
 -- alone would make the server keep it, and is not built.
 --
 -- IT DOES NOT SPEAK TLS AND ASKS NO PASSWORD. It is for a LAN, behind a
@@ -238,9 +253,14 @@ module Nixtune.Catalog.Api
   , windowStatement
   , suspectStatement
   , extrasStatement
+  , placeSql
+  , wantStatement
+  , waitingStatement
+  , unplacedStatement
+  , albumWait
   ) where
 
-import Control.Concurrent (forkFinally)
+import Control.Concurrent (forkFinally, threadDelay)
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
 import Control.Exception (SomeException, bracket, onException, try)
 import Control.Monad (forM_, forever, unless, void)
@@ -249,6 +269,7 @@ import Data.ByteString.Char8 qualified as B
 import Data.Char (isSpace, toLower, toUpper)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.List (partition)
+import Data.Maybe (fromMaybe)
 import GHC.Clock (getMonotonicTime)
 import Network.Socket
   ( AddrInfo (..)
@@ -270,6 +291,7 @@ import Network.Socket
 import Network.Socket.ByteString (recv, sendAll)
 import Nixtune.Catalog.Psql (Db, copyIn, copyLine, exec, rows, uncopyLine)
 import Nixtune.Catalog.Psql qualified as Psql
+import Nixtune.Catalog.Schema (albumsWantedTable)
 import Nixtune.Catalog.Settings (Settings (..))
 import System.IO (hPutStrLn, stderr)
 import System.Timeout (timeout)
@@ -428,10 +450,16 @@ route s held r body = case (target r, method r) of
   ("/v1/suspect", _) -> pure (plain 405 "POST only\n")
   ("/v1/extras", "POST")
     | length paths > maxPaths -> pure (plain 413 "too many paths\n")
-    | otherwise -> asking s held (extras paths . sDb) (respond 200 "text/tab-separated-values; charset=utf-8" . B.unlines . map copyLine)
+    | otherwise -> extrasOnceAsked s held paths
     where
       paths = filter (not . B.null) (map (B.dropWhileEnd (== '\r')) (B.lines body))
   ("/v1/extras", _) -> pure (plain 405 "POST only\n")
+  ("/v1/unplaced", "POST")
+    | length paths > maxPaths -> pure (plain 413 "too many paths\n")
+    | otherwise -> asking s held (unplaced paths . sDb) (respond 200 "text/tab-separated-values; charset=utf-8" . B.unlines . map copyLine)
+    where
+      paths = filter (not . B.null) (map (B.dropWhileEnd (== '\r')) (B.lines body))
+  ("/v1/unplaced", _) -> pure (plain 405 "POST only\n")
   ("/v1/query", "POST") -> asking s held (queried (readQuery body)) (respond 200 "text/tab-separated-values; charset=utf-8" . B.unlines . map copyLine)
   ("/v1/query", _) -> pure (plain 405 "POST only\n")
   _ -> pure (plain 404 "no such thing here\n")
@@ -464,12 +492,94 @@ suspectStatement =
   \ where f.stage = 'probed' and v.verdict = 'suspect' and f.rel in (select rel from asked)\
   \ order by f.rel"
 
--- | Which of these paths are not on their album as it first came out.
-extras :: [ByteString] -> Db -> IO [[Maybe ByteString]]
-extras paths db = do
+-- | Seconds /v1/extras waits for MusicBrainz to be asked about albums
+-- it is asked about for the first time. A player's proxy gives up on
+-- the api after eight (nix/module/ui.nix), and the page reads no
+-- answer as no extras, so this has to end well inside that.
+albumWait :: Int
+albumWait = 6
+
+-- | Answer /v1/extras, first having MusicBrainz asked about any album
+-- among these files that it has not been asked about.
+--
+-- WHY IT WAITS. The albums of a library are asked about in the
+-- background, a few thousand of them at one every couple of seconds,
+-- after every recording id. Until an album's turn came this answered
+-- "no extras" for it, which is the same answer as "an album with no
+-- extras", and a box set queued in Kissaten mode played whole with
+-- nothing said. So the albums asked about here are put at the head of
+-- that line (`albums_wanted`, Verify.albumWanted), and this waits up
+-- to `albumWait` seconds for the answers. One album is one or two
+-- seconds. What is still not known when the wait ends is named by
+-- /v1/unplaced, so the page can say so.
+--
+-- The session's lock is let go between looks, so other requests are
+-- answered while this one waits.
+extrasOnceAsked :: Settings -> MVar (Maybe Session) -> [ByteString] -> IO ByteString
+extrasOnceAsked s held paths = go (0 :: Int)
+  where
+    go n = do
+      reply <- asking s held (look n . sDb) (fromMaybe B.empty)
+      if B.null reply then threadDelay 500000 >> go (n + 1) else pure reply
+    -- `asking` answers 503 itself when the database fails, so what
+    -- comes back is a whole reply, or nothing, which is to look again.
+    look n db = do
+      exec db "delete from asked"
+      copyIn db "asked (rel)" [ [ Just p ] | p <- paths ]
+      exec db "begin read write"
+      exec db wantStatement
+      exec db "commit"
+      waiting <- rows db waitingStatement
+      if n < albumWait * 2 && waiting /= [ [ Just "0" ] ]
+        then pure Nothing
+        else Just . respond 200 "text/tab-separated-values; charset=utf-8" . B.unlines . map copyLine <$> rows db extrasStatement
+
+-- | Put the release groups of the files asked about, those MusicBrainz
+-- has not been asked about, among the ones it is asked about first. A
+-- group it failed on is left for a day, as the background asking
+-- leaves it.
+wantStatement :: ByteString
+wantStatement =
+  "insert into albums_wanted (mb_release_group)\
+  \ select distinct t.mb_release_group from files f join tracks t on t.path = f.path\
+  \ where f.stage = 'probed' and f.rel in (select rel from asked)\
+  \ and t.mb_release_group is not null and t.mb_release_group <> ''\
+  \ and not exists (select 1 from albums a where a.mb_release_group = t.mb_release_group\
+  \ and (a.state <> 'failed' or a.asked_at > now() - interval '1 day'))\
+  \ on conflict (mb_release_group) do nothing"
+
+-- | How many of the groups asked about are still to be asked of
+-- MusicBrainz, as far as waiting for them is any use: none when some
+-- group has been wanted for over a minute and a half, because then
+-- nothing is asking (verification is off, or outside its hours, or
+-- MusicBrainz is not answering) and waiting would only make every
+-- answer slow.
+waitingStatement :: ByteString
+waitingStatement =
+  "select case when exists (select 1 from albums_wanted where wanted_at < now() - interval '90 seconds') then 0\
+  \ else (select count(*) from albums_wanted w where w.mb_release_group in\
+  \ (select t.mb_release_group from files f join tracks t on t.path = f.path where f.rel in (select rel from asked))) end"
+
+-- | Which of these paths the catalog cannot say are on their album as
+-- first released or not: the file has no release group or no track
+-- number in its tags, or MusicBrainz has not been asked about the
+-- album, or did not know it, or lists no dated release with tracks to
+-- count. /v1/extras is silent about exactly these, and a page that
+-- leaves extras out has to be able to say which files it could not
+-- judge.
+unplaced :: [ByteString] -> Db -> IO [[Maybe ByteString]]
+unplaced paths db = do
   exec db "delete from asked"
   copyIn db "asked (rel)" [ [ Just p ] | p <- paths ]
-  rows db extrasStatement
+  rows db unplacedStatement
+
+unplacedStatement :: ByteString
+unplacedStatement =
+  "select distinct f.rel from files f join tracks t on t.path = f.path\
+  \ where f.stage = 'probed' and f.rel in (select rel from asked)\
+  \ and (t.track is null or t.mb_release_group is null or t.mb_release_group = ''\
+  \ or not exists (select 1 from albums a where a.mb_release_group = t.mb_release_group and a.state = 'known' and a.tracks > 0))\
+  \ order by f.rel"
 
 -- | A track's place in its edition is its number plus the tracks on
 -- the discs before its own. Those are MusicBrainz's count for the
@@ -913,6 +1023,10 @@ session s = do
   exec db "create temporary table wanted_of (kind text, value text)"
   exec db "create temporary table result (qid integer not null, ord integer not null, path text not null, copies integer not null, near double precision, primary key (qid, ord))"
   exec db "create temporary table scratch (qid integer not null, ord integer not null, path text not null, copies integer not null, near double precision, primary key (qid, ord))"
+  -- The one table of the catalog's own that the api writes
+  -- (wantStatement). Made here too, since on a new machine or after an
+  -- update the api can be asked before the service has made it.
+  exec db albumsWantedTable
   exec db "set default_transaction_read_only to on"
   exec db ("set statement_timeout to " <> B.pack (show ((patience - 5) * 1000)))
   exec db "set work_mem to '64MB'"

@@ -41,6 +41,7 @@
 module Nixtune.Catalog.Schema
   ( schema
   , version
+  , albumsWantedTable
   ) where
 
 import Data.ByteString (ByteString)
@@ -178,6 +179,10 @@ schema =
     \ date text, official boolean not null,\
     \ media integer[] not null)"
   , "create index if not exists pressings_group on pressings (mb_release_group)"
+  -- The release groups a page has asked about that MusicBrainz has not
+  -- been asked about yet (Api, /v1/extras). They are asked before
+  -- anything else and taken out when they have been (Verify).
+  , albumsWantedTable
   , "create table if not exists twins (\
     \ a text not null,\
     \ b text not null,\
@@ -191,3 +196,11 @@ schema =
     \ judged_at timestamptz not null default now())"
   , "create index if not exists verdicts_verdict on verdicts (verdict)"
   ]
+-- | The table of albums a page is waiting to hear about. By itself as
+-- well as in `schema`, because the api writes to it and may be started
+-- before the service that makes the rest has run.
+albumsWantedTable :: ByteString
+albumsWantedTable =
+  "create table if not exists albums_wanted (\
+  \ mb_release_group text primary key,\
+  \ wanted_at timestamptz not null default now())"

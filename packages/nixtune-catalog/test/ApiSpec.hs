@@ -2,7 +2,7 @@ module ApiSpec (spec) where
 
 import Data.ByteString.Char8 qualified as B
 import Nixtune.Catalog.Api (Problem (..), Query (..), Request (..), keepFor, maxBody, maxPage, parseHead, queryKey, readQuery, respond, resultStatement, sortKeys, suspectStatement, windowStatement)
-import Nixtune.Catalog.Api (extrasStatement)
+import Nixtune.Catalog.Api (albumWait, extrasStatement, unplacedStatement, waitingStatement, wantStatement)
 import Nixtune.Catalog.Settings (Command (..), Settings (..), parse)
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 import Test.QuickCheck (property)
@@ -64,6 +64,19 @@ spec = describe "Api" $ do
     extrasStatement `shouldSatisfy` B.isInfixOf "max(o.track)"
     extrasStatement `shouldSatisfy` B.isInfixOf "end) > a.tracks"
     B.count '\'' extrasStatement `shouldBe` 4
+  it "puts the albums of the paths asked about, the ones nobody has asked MusicBrainz about, at the head of the line" $ do
+    wantStatement `shouldSatisfy` B.isPrefixOf "insert into albums_wanted (mb_release_group)"
+    wantStatement `shouldSatisfy` B.isInfixOf "f.rel in (select rel from asked)"
+    -- A group that failed is not asked for again for a day.
+    wantStatement `shouldSatisfy` B.isInfixOf "a.state <> 'failed' or a.asked_at > now() - interval '1 day'"
+    wantStatement `shouldSatisfy` B.isInfixOf "on conflict (mb_release_group) do nothing"
+  it "waits for those albums only while something is asking, and for less time than a player's proxy allows" $ do
+    waitingStatement `shouldSatisfy` B.isInfixOf "wanted_at < now() - interval '90 seconds') then 0"
+    (albumWait > 0 && albumWait < 8) `shouldBe` True
+  it "names the paths it cannot place: no album or track in the tags, or an album MusicBrainz has not counted" $ do
+    unplacedStatement `shouldSatisfy` B.isInfixOf "t.track is null or t.mb_release_group is null or t.mb_release_group = ''"
+    unplacedStatement `shouldSatisfy` B.isInfixOf "a.state = 'known' and a.tracks > 0"
+    unplacedStatement `shouldSatisfy` B.isInfixOf "f.rel in (select rel from asked)"
   it "asks which of some paths are doubted with a statement that names none of them" $ do
     suspectStatement `shouldSatisfy` B.isInfixOf "v.verdict = 'suspect' and f.rel in (select rel from asked)"
     B.count '\'' suspectStatement `shouldBe` 4

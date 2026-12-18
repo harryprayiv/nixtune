@@ -91,7 +91,11 @@ data Answer
   -- Then the files of those asked about that it doubts are the
   -- recordings their tags say (`doubted`), sorted. Then the files that
   -- are not on their album as it first came out (`extras`), sorted.
-  | Known (Array Filed) (Array String) (Array String)
+  -- Then the files the catalog cannot say that of either way
+  -- (`unplaced`), sorted: `extras` is silent about a file whose album
+  -- it knows nothing of, and silence there once read as "all of these
+  -- are on the album".
+  | Known (Array Filed) (Array String) (Array String) (Array String)
 
 -- | How long the page waits for the catalog, in milliseconds. The
 -- | host's nginx gives up on the catalog sooner than this
@@ -118,16 +122,18 @@ post url body = do
 
 -- | Ask about these files. Never fails: no answer is `Silent`.
 -- |
--- | Three questions: which release each file is from, which of the
--- | files the catalog doubts, and which are not on their album as it
--- | first came out. The second and third are asked only when the first
--- | was answered.
+-- | Four questions: which release each file is from, which of the
+-- | files the catalog doubts, which are not on their album as it first
+-- | came out, and which it cannot say that of. The others are asked
+-- | only when the first was answered, and in that order: the third
+-- | makes the catalog ask MusicBrainz about an album it has not asked
+-- | about and waits a few seconds for it, so the fourth is asked after.
 ask :: Maybe String -> Array String -> Aff Answer
 ask Nothing _ = pure NoCatalog
 ask (Just path) files = do
   r <- post (path <> "/v1/tracks") (joinWith "\n" files)
   case r of
-    Just body -> Known (parse body) <$> doubted path files <*> extras path files
+    Just body -> Known (parse body) <$> doubted path files <*> extras path files <*> unplaced path files
     Nothing -> pure Silent
 
 -- | Which of these files are not on their album as it first came out:
@@ -141,6 +147,14 @@ ask (Just path) files = do
 -- | is: a path a line.
 extras :: String -> Array String -> Aff (Array String)
 extras path files = map (maybe [] parseDoubted) (post (path <> "/v1/extras") (joinWith "\n" files))
+
+-- | Which of these files the catalog cannot place: it does not know
+-- | how their album first came out, or their tags do not say which
+-- | album or which track they are (nixtune-catalog, Api,
+-- | /v1/unplaced). Sorted. None when the catalog does not answer or is
+-- | from before it had the question.
+unplaced :: String -> Array String -> Aff (Array String)
+unplaced path files = map (maybe [] parseDoubted) (post (path <> "/v1/unplaced") (joinWith "\n" files))
 
 -- | Which of these files the catalog doubts are the recordings their
 -- | tags say: a concert tagged as the studio take, a file cut short

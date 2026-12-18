@@ -770,6 +770,13 @@ entity Album {
     asked_at: Timestamp
 }
 
+entity AlbumWanted {
+    -- Added 2026-12-18. A release group a page asked about
+    -- (/v1/extras) that MusicBrainz had not been asked about.
+    mb_release_group: String
+    wanted_at: Timestamp
+}
+
 entity Pressing {
     -- One release of a group.
     mb_release: String
@@ -777,6 +784,24 @@ entity Pressing {
     date: String?
     official: Boolean
     media: List<Integer>        -- tracks on each disc, in order
+}
+
+rule AskWantedAlbum {
+    -- Added 2026-12-18.
+    when: AskTurn()
+    requires: config.verify_contact != null
+    requires: exists AlbumWanted
+    ensures:
+        the AlbumWanted with the earliest wanted_at is asked about as in
+        AskAlbums, BEFORE any recording id and any other group, and is
+        removed whatever the answer was
+
+    @guidance
+        -- Looked for before every question on MusicBrainz's line, and
+        -- once a second while the line has nothing else to ask. An
+        -- idle line used to sleep up to a minute between looks.
+        -- Not served while the stage is outside its hours or
+        -- MusicBrainz has been given up on for the round.
 }
 
 rule AskAlbums {
@@ -833,6 +858,72 @@ rule ApiExtras {
         -- the name cuts the album short. Neither can be seen from the
         -- counts. The owner's word on a file would settle both and is
         -- not kept yet (a_right_file_cut_differently_is_suspect).
+}
+
+rule ApiExtrasAsksFirst {
+    -- Added 2026-12-18. AMENDS ApiExtras: what happens before it
+    -- answers.
+    when: HttpRequest(POST, "/v1/extras", body)
+    requires: config.api_enable
+    let unasked = distinct mb_release_group of the files named where mb_release_group != "" and
+        not (album.state != failed or album.asked_at > now - config.ask_retry)
+    ensures:
+        for g in unasked: AlbumWanted(g) exists
+        the reply is ApiExtras's, made when no AlbumWanted is left among the files' groups,
+            or after config.album_wait (6 s), whichever is first
+        no wait at all where some AlbumWanted is older than 90 s
+
+    @guidance
+        -- WHY. 2026-12-18 the owner queued Sgt. Pepper in Kissaten
+        -- mode and got 56 rows: the record, then every take, mono mix
+        -- and video track of the 2017 box. /v1/extras had named none
+        -- of them. It names a file only when MusicBrainz has been
+        -- asked about the file's album, the albums of a library were
+        -- asked about in the background in the order of their ids
+        -- after every recording id, and "not asked yet" was the same
+        -- empty answer as "no extras". The page then said nothing.
+        -- Which of the possible causes it was on blade was not
+        -- established: this session cannot see blade (see KnownIssue
+        -- kissaten_queued_a_whole_box).
+        -- The 90 s rule: a group wanted that long means nothing is
+        -- asking (verification off, outside its hours, MusicBrainz
+        -- down), and waiting would make every answer six seconds late.
+        -- album_wait is under the eight seconds a player's proxy gives
+        -- the api (nix/module/ui.nix).
+        -- THE API NOW WRITES ONE TABLE. It was read-only. It inserts
+        -- release group ids, read from the catalog's own tables, into
+        -- albums_wanted, and makes that table if the service has not.
+        -- The session's lock is let go between looks, so other
+        -- requests are answered during the wait.
+}
+
+rule ApiUnplaced {
+    -- Added 2026-12-18.
+    when: HttpRequest(POST, "/v1/unplaced", body)
+    requires: config.api_enable
+    requires: Bytes(body) <= config.api_max_body and Count(Lines(body)) <= config.api_max_paths
+    ensures:
+        Replied(200, for rel in NonEmptyLines(body) where exists File f with f.rel = rel and f.stage = probed and
+            (track.track = null or track.mb_release_group = null or track.mb_release_group = "" or
+             not (Album(track.mb_release_group).state = known and Album(track.mb_release_group).tracks > 0)): CopyLine(rel))
+
+    @guidance
+        -- The files /v1/extras is silent about because it cannot
+        -- judge them. A page asks this after /v1/extras, so the wait
+        -- there has already happened.
+}
+
+rule AlbumsCommand {
+    -- Added 2026-12-18. `nixtune-catalog albums WORD [--limit N]`.
+    when: Command(albums, word)
+    ensures:
+        for each release group with a probed file whose album tag has word in it (any case), printed:
+            the album's name, the group id or that the tags have none,
+            how many files of it are here and how many have no track number,
+            what MusicBrainz said (first year and track count; knows it but nothing to count;
+                does not know it; did not answer, with the error; not asked yet, and whether a page is waiting),
+            and where the count is known, how many of the files are extras
+        nothing is asked of anybody and nothing is written
 }
 
 rule ApiSuspect {
@@ -1227,6 +1318,51 @@ invariant TheApiOnlyReads {
 --   Blue, which is what the owner asked for.
 --   Closes when: `nixtune-catalog album` on a file of each of those two
 --   records, run on blade, prints those counts.
+--
+-- KnownIssue kissaten_queued_a_whole_box
+--   Added 2026-12-18. The owner queued Sgt. Pepper's Lonely Hearts
+--   Club Band in Kissaten mode and got 56 rows: thirteen album tracks,
+--   then the 2017 box's takes, mono mixes and video tracks. He had
+--   been told the day before that extras are left out.
+--   WHAT IS KNOWN. The page was the current one (the glyph key was
+--   under the queue). Album order ran (the mono album's thirteen
+--   repeats were dropped as copies). No extra was dropped, so
+--   /v1/extras named none of these files, or did not answer.
+--   WHAT IS NOT KNOWN. Why. The candidates: blade's catalog had not
+--   reached that release group (asked in id order, after all
+--   recordings, one every couple of seconds); blade was built with
+--   `boot` and not restarted, so /v1/extras was a 404; MusicBrainz's
+--   real answer is not read as the stand-in's was
+--   (albums_not_yet_asked_of_the_real_musicbrainz), so every album is
+--   `failed`. MusicBrainz cannot be reached from where this was
+--   written, so the last was not tried.
+--   WHAT WAS CHANGED, whichever it was: rules AskWantedAlbum,
+--   ApiExtrasAsksFirst, ApiUnplaced, AlbumsCommand, and the page's
+--   note (nixtune-page.allium P93). The first two remove the first
+--   cause. The page's note makes the second and third visible each
+--   time. `nixtune-catalog albums Pepper` says which it is.
+--   Tried 2026-12-18 with the real service and api against PostgreSQL
+--   16, the nine-file album rig and a stand-in MusicBrainz:
+--     api alone, album never asked about: /v1/extras waited 6.1 s and
+--       named nothing, /v1/unplaced named all nine, one row wanted;
+--     that row made two minutes old: /v1/extras answered in 0.01 s;
+--     service started: the album was known (1969, 3 tracks) within
+--       five seconds, nothing wanted, /v1/extras named the four
+--       extras, /v1/unplaced none;
+--     album forgotten with the service idle: /v1/extras named the four
+--       in 0.52 s, having had MusicBrainz asked in that time;
+--     `albums Abbey` printed "first released 1969 with 3 tracks" and
+--       "extras, left out by Kissaten mode: 4 of 9", and before the
+--       answer "not asked yet, and a page is waiting for it";
+--     an api started on a database without the table made it.
+--   183 tests pass, no warnings on a build from nothing (GHC 9.4.7).
+--   One of them gives FirstPressed nine 1967 pressings of 13, a 1967
+--   tape of 14, a CD, a two-disc and a six-disc 2017 edition: 1967 and
+--   13, and track 1 of the box's second disc is the 14th.
+--   Not seen: any of it on blade.
+--   Closes when: `nixtune-catalog albums Pepper` on blade prints
+--   "first released 1967 with 13 tracks" and the album queued in
+--   Kissaten mode is 13 rows.
 --
 -- KnownIssue a_right_file_cut_differently_is_suspect
 --   Added 2026-12-17 from the first real `check`. A file of the right

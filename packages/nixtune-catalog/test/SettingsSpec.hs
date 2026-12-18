@@ -11,6 +11,7 @@ given args = case parse args of
   Right (Check s _) -> Just s
   Right (AlbumOf s _) -> Just s
   Right (Suspects s) -> Just s
+  Right (Albums s _) -> Just s
   _ -> Nothing
 
 spec :: Spec
@@ -35,3 +36,7 @@ spec = describe "the command line, for checking files against their tags" $ do
   it "lists 200 suspects unless told how many" $ do
     fmap listed (given [ "suspects" ]) `shouldBe` Just 200
     fmap listed (given [ "suspects", "--limit", "25" ]) `shouldBe` Just 25
+  it "takes part of a name first for albums" $ do
+    fmap listed (given [ "albums", "Pepper", "--limit", "5" ]) `shouldBe` Just 5
+    parse [ "albums" ] `shouldSatisfy` isLeft
+    parse [ "albums", "--limit", "5" ] `shouldSatisfy` isLeft

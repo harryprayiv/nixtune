@@ -92,6 +92,19 @@ spec = describe "asking the services" $ do
       firstPressed [ boot ] `shouldBe` Just (1968, 9)
       firstPressed [ Pressing "a" "" True [ 9 ], Pressing "b" "1970" True [] ] `shouldBe` Nothing
       firstPressed [] `shouldBe` Nothing
+    it "calls a six-disc anniversary box's album its first thirteen tracks, and the rest of the box extras" $ do
+      -- The shape of Sgt. Pepper: many pressings of 1967 with thirteen
+      -- tracks, a two-disc and a six-disc edition fifty years on.
+      let first = [ Pressing (B.pack ("lp" <> show n)) "1967-05-26" True [ 13 ] | n <- [ 1 :: Int .. 9 ] ]
+          tape = Pressing "tape" "1967" True [ 14 ]
+          cd = Pressing "cd" "1987-06-01" True [ 13 ]
+          two = Pressing "two" "2017-05-26" True [ 13, 18 ]
+          six = Pressing "six" "2017-05-26" True [ 13, 18, 15, 19, 39, 39 ]
+      firstPressed (six : two : cd : tape : first) `shouldBe` Just (1967, 13)
+      ordinal (pMedia six) 1 13 `shouldBe` Just 13
+      ordinal (pMedia six) 2 1 `shouldBe` Just 14
+      ordinal (pMedia six) 4 1 `shouldBe` Just 47
+      ordinal (pMedia six) 6 2 `shouldBe` Just 106
     it "places a track in its edition by the discs before it" $ do
       ordinal [ 17, 12, 11 ] 1 3 `shouldBe` Just 3
       ordinal [ 17, 12, 11 ] 2 1 `shouldBe` Just 18

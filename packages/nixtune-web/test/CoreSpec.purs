@@ -895,9 +895,9 @@ cases =
   , let
       three = Mpd.parseSongs (song 1 "so-what.flac" <> song 2 "so-what-live.flac" <> song 3 "blue-in-green.flac")
       from = (withCatalog twoHeld { albumMode = true }) { albumBusy = true }
-      some = did [ ReleasesSaid { dest: ToQueue, play: false } three (Canon.Known [] [ "so-what-live.flac" ] []) ] from
-      every = did [ ReleasesSaid { dest: ToQueue, play: false } three (Canon.Known [] [ "blue-in-green.flac", "so-what-live.flac", "so-what.flac" ] []) ] from
-      none = did [ ReleasesSaid { dest: ToQueue, play: false } three (Canon.Known [] [] []) ] from
+      some = did [ ReleasesSaid { dest: ToQueue, play: false } three (Canon.Known [] [ "so-what-live.flac" ] [] []) ] from
+      every = did [ ReleasesSaid { dest: ToQueue, play: false } three (Canon.Known [] [ "blue-in-green.flac", "so-what-live.flac", "so-what.flac" ] [] []) ] from
+      none = did [ ReleasesSaid { dest: ToQueue, play: false } three (Canon.Known [] [] [] []) ] from
       adds r = Array.sort (Array.concat r.lists)
     in
       check "Kissaten mode leaves out the files the catalog doubts are the recordings their tags say, and says how many"
@@ -913,8 +913,8 @@ cases =
       songs = Mpd.parseSongs (song 1 "cd/1.flac" <> song 2 "cd/2.flac" <> song 3 "box/take-5.flac" <> song 4 "box/demo.flac")
       rows = Array.sortWith _.file [ filed "cd/1.flac" 1 1, filed "cd/2.flac" 1 2, filed "box/take-5.flac" 2 1, filed "box/demo.flac" 2 2 ]
       from = (withCatalog twoHeld { albumMode = true }) { albumBusy = true }
-      album = did [ ReleasesSaid { dest: ToQueue, play: false } songs (Canon.Known rows [] [ "box/demo.flac", "box/take-5.flac" ]) ] from
-      takes = did [ ReleasesSaid { dest: ToQueue, play: false } (Mpd.parseSongs (song 3 "box/take-5.flac" <> song 4 "box/demo.flac")) (Canon.Known rows [] [ "box/demo.flac", "box/take-5.flac" ]) ] from
+      album = did [ ReleasesSaid { dest: ToQueue, play: false } songs (Canon.Known rows [] [ "box/demo.flac", "box/take-5.flac" ] []) ] from
+      takes = did [ ReleasesSaid { dest: ToQueue, play: false } (Mpd.parseSongs (song 3 "box/take-5.flac" <> song 4 "box/demo.flac")) (Canon.Known rows [] [ "box/demo.flac", "box/take-5.flac" ] []) ] from
       adds r = Array.sort (Array.concat r.lists)
     in
       check "Kissaten mode plays an album as it first came out, and keeps a box's takes only when nothing else of the album was asked for"
@@ -1396,6 +1396,22 @@ cases =
       sorted = step (SortedBy "artist") passed.state
     in
       check "an edge let go keeps the widths, and the click after the release does not sort" (isNothing let'.state.propDrag && handed let' == [ "save table" ] && waits let' == [ 80 ] && isNothing ignored.state.trackSort && map _.key sorted.state.trackSort == Just "artist")
+  , let
+      from = (withCatalog twoHeld { albumMode = true }) { albumBusy = true }
+      songs = Mpd.parseSongs (song 1 "cd/one.flac" <> song 2 "cd/two.flac" <> song 3 "box/take-5.flac")
+      told answer = did [ ReleasesSaid { dest: ToQueue, play: false } songs answer ] from
+      lost = told (Canon.Known [] [] [] [ "box/take-5.flac", "cd/one.flac", "cd/two.flac" ])
+      some = told (Canon.Known [] [] [] [ "box/take-5.flac" ])
+      placed = told (Canon.Known [] [] [] [])
+      notes needle r = map (contains (Pattern needle)) r.state.libNote == Just true
+      adds r = Array.concat r.lists
+    in
+      check "tracks the catalog cannot place are all sent, and the note says they were not checked for extras"
+        ( notes "NOT CHECKED FOR EXTRAS" lost && notes "the album of these tracks first came out" lost
+            && notes "the album of 1 of these tracks first came out" some
+            && not (notes "NOT CHECKED" placed)
+            && Array.length (adds lost) == 3
+        )
   , let
       row more = joinWith "\t" ([ "a/one.flac", "x", "One", "Artist", "Artist", "Album", "1969", "1969", "Jazz", "1", "1", "60000", "flac", "44100", "16", "x", "900", "1000", "1700000000", "1", "\\N", "1", "1" ] <> more)
       factsOf more = (Canon.parseQuery (row more <> "\n")).facts

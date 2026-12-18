@@ -60,6 +60,7 @@ data Command
   | Check !Settings !FilePath
   | AlbumOf !Settings !FilePath
   | Suspects !Settings
+  | Albums !Settings !String
   deriving stock (Eq, Show)
 
 defaults :: Settings
@@ -93,11 +94,12 @@ usage =
     [ "nixtune-catalog run --root DIR [--root DIR ...] [options]   index the library, for ever"
     , "nixtune-catalog plan --root DIR [--root DIR ...]            say what this machine is and how it would be used"
     , "nixtune-catalog status [--database URI]                     count the files at each stage"
-    , "nixtune-catalog api [--listen HOST:PORT] [--database URI]   answer a player's page over HTTP, reading only"
+    , "nixtune-catalog api [--listen HOST:PORT] [--database URI]   answer a player's page over HTTP"
     , "nixtune-catalog sound FILE --extractor PATH [--ffmpeg PATH]  analyse one file and say what was found; writes nothing"
     , "nixtune-catalog check FILE --fpcalc PATH [--contact C] [--acoustid-key-file PATH]  say whether one file is believably what its tags say; writes nothing"
     , "nixtune-catalog album FILE --contact C                       ask MusicBrainz how many tracks one file's album had when first released, and say whether the file is one of them; writes nothing"
     , "nixtune-catalog suspects [--limit N] [--database URI]       list the files a witness disagrees with, and why"
+    , "nixtune-catalog albums WORD [--limit N] [--database URI]    say what is known of the albums with WORD in their name: first release, its track count, the extras here"
     , "nixtune-catalog want --title T [--artist A] [--album B] [--isrc I] [--recording MBID] [--source S] [--ref R] [--note N]"
     , ""
     , "options:"
@@ -154,6 +156,8 @@ parse = \case
       Just _ -> Right (AlbumOf s file)
   ("album" : _) -> Left "album takes a file first: nixtune-catalog album FILE --contact C"
   ("suspects" : rest) -> Suspects <$> settings defaults rest
+  ("albums" : word : rest) | take 2 word /= "--" -> (\s -> Albums s word) <$> settings defaults rest
+  ("albums" : _) -> Left "albums takes part of an album's name first: nixtune-catalog albums Pepper"
   ("want" : rest) -> do
     (s, w) <- wish defaults (Wish Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing) rest
     case (wTitle w, wRecording w, wIsrc w) of
