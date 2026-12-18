@@ -11,6 +11,7 @@
 -- none.
 module Nixtune.Catalog.Child
   ( capture
+  , captureBoth
   ) where
 
 import Control.Concurrent (forkIO)
@@ -30,7 +31,12 @@ import System.Timeout (timeout)
 -- there, or takes too long is a reason in words, ending with the last
 -- line it complained with.
 capture :: Int -> FilePath -> [String] -> ByteString -> IO (Either String ByteString)
-capture seconds program args input = do
+capture seconds program args input = fmap fst <$> captureBoth seconds program args input
+
+-- | The same, and what it printed as complaint too. ffmpeg prints what
+-- its filters measured there and nothing on its output (Levels).
+captureBoth :: Int -> FilePath -> [String] -> ByteString -> IO (Either String (ByteString, ByteString))
+captureBoth seconds program args input = do
   r <- try $
     timeout (seconds * 1000000) $
       withCreateProcess (proc program args) { std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe } $ \i o e ph -> do
@@ -58,7 +64,7 @@ capture seconds program args input = do
   pure $ case r of
     Left (e :: IOException) -> Left (program <> ": " <> show e)
     Right Nothing -> Left (program <> " was ended after " <> show seconds <> " s")
-    Right (Just (ExitSuccess, out, _)) -> Right out
+    Right (Just (ExitSuccess, out, err)) -> Right (out, err)
     Right (Just (ExitFailure n, _, err)) -> Left (program <> " ended with " <> show n <> reason (B.take 300 (lastLine err)))
   where
     reason line = if B.null line then "" else ": " <> B.unpack line

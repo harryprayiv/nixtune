@@ -267,7 +267,7 @@ releasesSaid w songs answer = do
     -- album: it carries the album's name and is a concert, or a file
     -- cut short.
     sure = case answer of
-      Canon.Known _ doubts _ _ -> Array.filter (\s -> not (Canon.isDoubted doubts s.file)) songs
+      Canon.Known _ doubts _ _ _ -> Array.filter (\s -> not (Canon.isDoubted doubts s.file)) songs
       _ -> songs
     left = Array.length songs - Array.length sure
     -- A file a later edition added to an album is not on the record:
@@ -276,7 +276,7 @@ releasesSaid w songs answer = do
     -- out. The one case they are kept is when nothing else of their
     -- album was asked for, since that is somebody choosing the takes.
     kept = case answer of
-      Canon.Known rows _ added _ ->
+      Canon.Known rows _ added _ _ ->
         let
           ids = Canon.idsOf rows
           groupOf s = ids s.file >>= _.group
@@ -287,14 +287,14 @@ releasesSaid w songs answer = do
       _ -> sure
     beyond = Array.length sure - Array.length kept
     a = case answer of
-      Canon.Known rows _ _ _ -> Album.assembleWith (Canon.idsOf rows) kept
+      Canon.Known rows _ _ _ pairs -> Album.assembleWith (Canon.idsOf rows) (Canon.likenessOf pairs) (Canon.betterOf pairs) kept
       _ -> Album.assemble kept
     total = Array.length kept
     -- The tracks kept that the catalog could not judge: it does not
     -- know how their album first came out. Their extras, if they have
     -- any, are in what was sent, and the note has to say so.
     unjudged = case answer of
-      Canon.Known _ _ _ lost -> Array.length (Array.filter (\s -> Canon.isDoubted lost s.file) kept)
+      Canon.Known _ _ _ lost _ -> Array.length (Array.filter (\s -> Canon.isDoubted lost s.file) kept)
       _ -> 0
   deliver w.dest w.play (map _.file a.songs)
   if Array.null kept && left > 0 then
@@ -308,13 +308,33 @@ releasesSaid w songs answer = do
         <> case answer of
           Canon.NoCatalog -> ""
           Canon.Silent -> " The catalog did not answer, so this went by tags alone."
-          Canon.Known _ _ _ _
+          Canon.Known _ _ _ _ _
             | total == 0 -> ""
             | a.matched == total -> " Every track was placed by its release."
             | a.matched == 0 -> " The catalog has no release for any of these, so this went by tags alone."
             | otherwise -> " " <> show a.matched <> " of " <> show total <> " were placed by their release, the rest by tags."
         <> ( if beyond == 0 then ""
              else " " <> show beyond <> (if beyond == 1 then " track was" else " tracks were") <> " left out as not on the album when it first came out."
+           )
+        <> ( if a.byMaster == 0 then ""
+             else " " <> (if a.byMaster == 1 && a.albums == 1 then "It is" else show a.byMaster <> (if a.byMaster == 1 then " album is" else " albums are")) <> " played from the better master of two: the cleaner or the more dynamic by the catalog's measure."
+           )
+        <> ( if a.upgraded == 0 then ""
+             else " " <> show a.upgraded <> (if a.upgraded == 1 then " track is" else " tracks are") <> " from a lossless copy of the same master in place of the lossy one."
+           )
+        <> ( let
+               p = a.passedOver
+               n = p.otherMaster + p.unmeasured + p.uncompared
+               part k words = if k == 0 then [] else [ show k <> " " <> words ]
+             in
+               if n == 0 then ""
+               else " " <> show n <> (if n == 1 then " lossless copy was" else " lossless copies were") <> " not used: "
+                 <> Array.intercalate ", "
+                   ( part p.otherMaster "of another master (length or loudness differs)"
+                       <> part p.unmeasured "not measured for loudness yet"
+                       <> part p.uncompared "the catalog has not compared with the copy played"
+                   )
+                 <> "."
            )
         <> ( if unjudged == 0 then ""
              else " NOT CHECKED FOR EXTRAS: the catalog does not know how the album of " <> (if unjudged == total then (if total == 1 then "this track" else "these tracks") else show unjudged <> " of these tracks") <> " first came out, so bonus tracks and takes were not left out. It has been asked to find out; add them again in a minute."

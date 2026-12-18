@@ -214,6 +214,10 @@ serve s = do
         forM_ verifying (\_ -> Verify.judgeAll hands db)
         passDone board db
       printing due = forM_ verifying $ \b -> forM_ (bFpcalc b) (\fpcalc -> Verify.printAll hands plan db fpcalc due)
+      -- The copies of one recording, measured for level and noise so
+      -- the better of two can be told (Levels). After the judging,
+      -- which is what finds out which sounds are copies.
+      levelling due = forM_ verifying $ \_ -> Verify.levelAll hands plan db (ffmpegPath s) due
       asking due = forM_ verifying $ \b -> forM_ askDb (\(one, other) -> Verify.askAll hands b one other due)
       -- The services are asked for as long as the catalog runs, walk or
       -- no walk, in rounds as long as the time between two walks. A
@@ -238,6 +242,7 @@ serve s = do
         say ("pass done; the next walk is in " <> show (rescanMinutes s) <> " minutes" <> maybe "" (const ", and files are checked against their tags until then") verifying <> maybe "" (const ", and recordings are analysed until then") rig)
         due <- (+ fromIntegral (rescanMinutes s * 60)) <$> now
         printing (Just due)
+        levelling (Just due)
         forM_ rig (\r -> analyseAll plan pacer board db r (Just due))
         waitUntil due
         forever'
@@ -247,6 +252,7 @@ serve s = do
       printing Nothing
       asking Nothing
       forM_ verifying (\_ -> Verify.judgeAll hands db >> recount board db)
+      levelling Nothing
       forM_ rig (\r -> analyseAll plan pacer board db r Nothing)
       forM_ askDb (\(one, other) -> Psql.close one >> Psql.close other)
       Psql.close db

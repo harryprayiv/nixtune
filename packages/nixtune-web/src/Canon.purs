@@ -33,6 +33,13 @@ module Canon
   , ask
   , doubted
   , extras
+  , unplaced
+  , Likeness(..)
+  , Alike
+  , alike
+  , parseAlike
+  , likenessOf
+  , betterOf
   , parseDoubted
   , isDoubted
   , idsOf
@@ -95,7 +102,10 @@ data Answer
   -- (`unplaced`), sorted: `extras` is silent about a file whose album
   -- it knows nothing of, and silence there once read as "all of these
   -- are on the album".
-  | Known (Array Filed) (Array String) (Array String) (Array String)
+  -- Then what the catalog makes of each two of the files that are
+  -- copies of one recording (`alike`): whether one can stand in for
+  -- the other in the middle of an album.
+  | Known (Array Filed) (Array String) (Array String) (Array String) (Array Alike)
 
 -- | How long the page waits for the catalog, in milliseconds. The
 -- | host's nginx gives up on the catalog sooner than this
@@ -122,9 +132,10 @@ post url body = do
 
 -- | Ask about these files. Never fails: no answer is `Silent`.
 -- |
--- | Four questions: which release each file is from, which of the
+-- | Five questions: which release each file is from, which of the
 -- | files the catalog doubts, which are not on their album as it first
--- | came out, and which it cannot say that of. The others are asked
+-- | came out, which it cannot say that of, and which are copies of one
+-- | another. The others are asked
 -- | only when the first was answered, and in that order: the third
 -- | makes the catalog ask MusicBrainz about an album it has not asked
 -- | about and waits a few seconds for it, so the fourth is asked after.
@@ -133,7 +144,7 @@ ask Nothing _ = pure NoCatalog
 ask (Just path) files = do
   r <- post (path <> "/v1/tracks") (joinWith "\n" files)
   case r of
-    Just body -> Known (parse body) <$> doubted path files <*> extras path files <*> unplaced path files
+    Just body -> Known (parse body) <$> doubted path files <*> extras path files <*> unplaced path files <*> alike path files
     Nothing -> pure Silent
 
 -- | Which of these files are not on their album as it first came out:
@@ -147,6 +158,58 @@ ask (Just path) files = do
 -- | is: a path a line.
 extras :: String -> Array String -> Aff (Array String)
 extras path files = map (maybe [] parseDoubted) (post (path <> "/v1/extras") (joinWith "\n" files))
+
+-- | What the catalog makes of two files that are one recording.
+-- |
+-- |   SameMaster   their fingerprints are of one performance, they run
+-- |                the same length to within a second and are as loud
+-- |                as each other to within one LU: one may be played
+-- |                where the other would have been and nobody hears
+-- |                the change
+-- |   OtherMaster  one performance, and the length or the loudness
+-- |                differs: a remaster beside the first pressing
+-- |   Unmeasured   one performance of one length, and the loudness of
+-- |                one of them has not been measured yet
+data Likeness = SameMaster | OtherMaster | Unmeasured
+
+derive instance eqLikeness :: Eq Likeness
+
+-- | `better` is the one of the two the catalog calls the better copy,
+-- | where they are two masters and their figures separate them: the
+-- | one that stands further over its noise, or whose loudness ranges
+-- | further, or that does not clip (nixtune-catalog, Api.pairsWhere).
+type Alike = { a :: String, b :: String, how :: Likeness, better :: Maybe String }
+
+-- | Which of these files are copies of one another, and how alike
+-- | (nixtune-catalog, Api, /v1/alike). None when the catalog does not
+-- | answer or is from before it had the question, and then no file
+-- | stands in for another.
+alike :: String -> Array String -> Aff (Array Alike)
+alike path files = map (maybe [] parseAlike) (post (path <> "/v1/alike") (joinWith "\n" files))
+
+-- | The reply: a line a pair, two paths, a word, and the better of the
+-- | two or nothing. A better that is neither of the two is nothing.
+parseAlike :: String -> Array Alike
+parseAlike body = Array.mapMaybe row (split (Pattern "\n") body)
+  where
+  row line = case map uncopy (split (Pattern "\t") line) of
+    [ Just a, Just b, Just word ] -> map { a, b, how: _, better: Nothing } (how word)
+    [ Just a, Just b, Just word, better ] -> map { a, b, how: _, better: better >>= \f -> if f == a || f == b then Just f else Nothing } (how word)
+    _ -> Nothing
+  how = case _ of
+    "same" -> Just SameMaster
+    "differs" -> Just OtherMaster
+    "unmeasured" -> Just Unmeasured
+    _ -> Nothing
+
+-- | What the catalog said of two files, in either order.
+likenessOf :: Array Alike -> String -> String -> Maybe Likeness
+likenessOf pairs x y = map _.how (Array.find (\p -> (p.a == x && p.b == y) || (p.a == y && p.b == x)) pairs)
+
+-- | Which of two files the catalog calls the better copy, in either
+-- | order. Nothing where it has not said, or calls neither.
+betterOf :: Array Alike -> String -> String -> Maybe String
+betterOf pairs x y = Array.find (\p -> (p.a == x && p.b == y) || (p.a == y && p.b == x)) pairs >>= _.better
 
 -- | Which of these files the catalog cannot place: it does not know
 -- | how their album first came out, or their tags do not say which

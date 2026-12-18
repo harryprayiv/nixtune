@@ -4774,6 +4774,96 @@ deferred Nixtune.system             -- see: nixtune.allium
 --   none unplaced says nothing of it), and that case failed when its
 --   expectation was made wrong. Not seen: in a browser, against the
 --   real catalog, or on a player.
+--
+-- P94  In album order a lossless copy stands in for a lossy one where
+--      the catalog calls the two one master (2026-12-18). AMENDS P39.
+--      Built. The core's cases pass; not yet used on a player.
+--   WHY. The owner has ...And Justice for All whole as MP3 and four
+--   tracks of it as FLAC. P39 chose the MP3 edition, which holds the
+--   most track numbers, and played all nine from it. He asked for the
+--   highest quality wherever possible, without a jump in the sound
+--   where the album goes from one rip to another.
+--   A FIRST VERSION THE SAME MORNING played any lossless copy before a
+--   lossy one. It was never applied: nothing said the FLAC was the
+--   same master as the MP3, and a remaster in the middle of an album
+--   changes level. This replaces it.
+--   a. After P93's question the catalog is asked a fifth: which of
+--      these files are copies of one another, and how alike (POST
+--      <catalogPath>/v1/alike; nixtune-catalog.allium rule ApiAlike).
+--   b. The edition is chosen as in P39. For each track number its copy
+--      is played, EXCEPT where that copy is lossy, another edition has
+--      the track lossless, and the catalog's word on the two is
+--      `same`: one performance by fingerprint, the same length to a
+--      second, as loud to one LU. Then the best such lossless copy is.
+--   c. Between two lossless copies, or two lossy ones, the chosen
+--      edition's still wins.
+--   d. A lossless copy that was not used is counted and the note says
+--      why: "2 lossless copies were not used: 1 of another master
+--      (length or loudness differs), 1 not measured for loudness yet",
+--      or "the catalog has not compared with the copy played". The
+--      note also says how many tracks did come from a lossless copy.
+--   e. With no catalog, a silent one, or one from before /v1/alike,
+--      nothing stands in for anything and P39 holds unchanged.
+--   ACCEPTED BY THE OWNER. Whether one track runs into the next
+--   without silence is not looked at, so on an album that does, the
+--   place one rip gives way to another can be heard. The catalog does
+--   hold how long each analysed file is silent at its start and end
+--   (sound.lead, sound.tail), so this could be checked without another
+--   pass over the files. It is not built.
+--   NOT COVERED. Two editions are matched by disc and track number. A
+--   FLAC edition numbered differently (a double LP against one CD)
+--   does not line up with the MP3 one, and both copies are queued.
+--   Tried 2026-12-18: the page compiles with no warnings; 172 cases of
+--   the core pass, three new. Nine MP3 and four FLAC, with the catalog
+--   calling tracks 1 and 2 the same master, 3 another and 4
+--   unmeasured: FLAC 1 and 2, MP3 3 to 9, in either listing order, 2
+--   upgraded, 1 and 1 passed over. The same with no catalog: all nine
+--   MP3, 4 uncompared. Nine MP3 and nine FLAC: the FLAC, nothing
+--   counted. Nine CD FLAC and two 24/96: the CD's nine. The reply is
+--   read in either order of the pair and an unknown word is left out.
+--   The note's two sentences are as in d. Not seen: on a player, or
+--   against the real catalog.
+--
+-- P95  Of two editions as whole and as lossless, the better master is
+--      played (2026-12-18). AMENDS P39's order of choice. Built. The
+--      core's cases pass; not yet used on a player.
+--   WHY. The owner: "I'd be more interested in volume levels
+--   throughout the tracks and whether one has a higher signal to noise
+--   ratio than another recording of the same exact track." He was told
+--   the figures were stored and unused, and said he had asked for
+--   exactly that.
+--   a. The catalog's reply to P94's question carries, for two copies
+--      that are two masters, which is the better: the one that stands
+--      further over its noise, else whose loudness ranges further,
+--      else that does not clip (nixtune-catalog.allium rule ApiAlike).
+--   b. An album's edition is now chosen by, in order: (1) most track
+--      numbers held; (2) more of its files lossless; (3) THE BETTER
+--      MASTER: the edition more of whose tracks the catalog calls the
+--      better copy of the other edition's same track; (4) highest
+--      average grade, which is depth then rate; (5) earliest date.
+--      Before this it was (1), then grade with lossless inside it,
+--      then date.
+--   c. (3) BEFORE (4), ON PURPOSE, AND IT CHANGES WHAT PLAYS. A 16/44.1
+--      CD the catalog calls the better master is now played before a
+--      24/96 remaster of the same album that it calls the worse. With
+--      nothing said by the catalog the 24/96 still wins, as before.
+--   d. (3) AFTER (2). The figures are of the master and say nothing of
+--      what a lossy encoding threw away, so a lossy edition is not
+--      played before a lossless one for being called the better.
+--   e. The note says when it happened: "It is played from the better
+--      master of two: the cleaner or the more dynamic by the catalog's
+--      measure." With several albums, how many.
+--   f. P94's `same` now also needs the two copies' noise to agree to
+--      6 dB where both are measured (the catalog's rule; nothing in
+--      the page changed for it).
+--   Tried 2026-12-18: the page compiles with no warnings; 173 cases of
+--   the core pass, one new for this (a CD and a 24/96 remaster of
+--   three tracks, the catalog calling the CD the better of two and the
+--   remaster of one: the CD is played, in either listing order, and
+--   counted; with nothing said, the remaster; an MP3 edition called
+--   the better does not beat the CD). The four cases added today were
+--   each made wrong on purpose and each failed. Not seen: on a player,
+--   or against the real catalog.
 
 
 --

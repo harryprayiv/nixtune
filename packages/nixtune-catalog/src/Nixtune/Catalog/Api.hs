@@ -65,6 +65,16 @@
 --                     says nothing of these, so a page asks this after
 --                     it to tell "no extras" from "not known".
 --
+--   POST /v1/alike    The body is file paths. The reply is one line for
+--                     each two of them that are copies of one recording
+--                     by their tags and their fingerprints: the two
+--                     paths, then `same`, `differs` or `unmeasured`,
+--                     then the path of the better copy of the two where
+--                     they are two masters and one is cleaner or more
+--                     dynamic (pairsWhere). A page asks this to learn
+--                     whether a lossless copy may be played in place of
+--                     a lossy one in the middle of an album.
+--
 --   POST /v1/query    The track list a player's page shows: the files
 --                     that pass a filter, one row for each sound, in
 --                     an order, a window at a time. The body is lines
@@ -257,6 +267,12 @@ module Nixtune.Catalog.Api
   , wantStatement
   , waitingStatement
   , unplacedStatement
+  , alikeStatement
+  , pairsWhere
+  , clearerBy
+  , widerBy
+  , sameLength
+  , sameLoudness
   , albumWait
   ) where
 
@@ -271,6 +287,7 @@ import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.List (partition)
 import Data.Maybe (fromMaybe)
 import GHC.Clock (getMonotonicTime)
+import Numeric (showFFloat)
 import Network.Socket
   ( AddrInfo (..)
   , AddrInfoFlag (..)
@@ -289,6 +306,7 @@ import Network.Socket
   , withSocketsDo
   )
 import Network.Socket.ByteString (recv, sendAll)
+import Nixtune.Catalog.Print qualified as Print
 import Nixtune.Catalog.Psql (Db, copyIn, copyLine, exec, rows, uncopyLine)
 import Nixtune.Catalog.Psql qualified as Psql
 import Nixtune.Catalog.Schema (albumsWantedTable)
@@ -460,6 +478,12 @@ route s held r body = case (target r, method r) of
     where
       paths = filter (not . B.null) (map (B.dropWhileEnd (== '\r')) (B.lines body))
   ("/v1/unplaced", _) -> pure (plain 405 "POST only\n")
+  ("/v1/alike", "POST")
+    | length paths > maxPaths -> pure (plain 413 "too many paths\n")
+    | otherwise -> asking s held (alikeOf paths . sDb) (respond 200 "text/tab-separated-values; charset=utf-8" . B.unlines . map copyLine)
+    where
+      paths = filter (not . B.null) (map (B.dropWhileEnd (== '\r')) (B.lines body))
+  ("/v1/alike", _) -> pure (plain 405 "POST only\n")
   ("/v1/query", "POST") -> asking s held (queried (readQuery body)) (respond 200 "text/tab-separated-values; charset=utf-8" . B.unlines . map copyLine)
   ("/v1/query", _) -> pure (plain 405 "POST only\n")
   _ -> pure (plain 404 "no such thing here\n")
@@ -559,6 +583,146 @@ waitingStatement =
   "select case when exists (select 1 from albums_wanted where wanted_at < now() - interval '90 seconds') then 0\
   \ else (select count(*) from albums_wanted w where w.mb_release_group in\
   \ (select t.mb_release_group from files f join tracks t on t.path = f.path where f.rel in (select rel from asked))) end"
+
+-- | Which of these paths are copies of one another, and whether one
+-- can be played where the other would have been.
+alikeOf :: [ByteString] -> Db -> IO [[Maybe ByteString]]
+alikeOf paths db = do
+  exec db "delete from asked"
+  copyIn db "asked (rel)" [ [ Just p ] | p <- paths ]
+  rows db alikeStatement
+
+-- | Seconds two copies of one master may differ in length. An MP3
+-- carries a few hundredths of a second of padding its FLAC does not; a
+-- different edit or a longer fade is whole seconds.
+sameLength :: Double
+sameLength = 1.0
+
+-- | LU two copies of one master may differ in loudness. Encoding a
+-- file moves its measured loudness by about a tenth; a remaster moves
+-- it by several.
+sameLoudness :: Double
+sameLoudness = 1.0
+
+-- | dB one copy has to stand further over its noise floor than the
+-- other to be called the better for it (Levels.snr). Six is a factor
+-- of two in amplitude: a transfer from vinyl or tape against a digital
+-- master is tens, two encodings of one master are a fraction of one.
+clearerBy :: Double
+clearerBy = 6.0
+
+-- | LU one copy's loudness has to range further than the other's to be
+-- called the better for it (Sound.lra). A master pressed flat to be
+-- loud loses several.
+widerBy :: Double
+widerBy = 1.5
+
+-- | Each two of the paths asked about that are tagged as one recording
+-- and whose fingerprints are of one performance (`twins`, at or over
+-- Print.same), with a word and, where they are two masters, the better
+-- of them.
+--
+-- THE WORD: whether one can be played where the other would have been.
+--
+--   same        they run the same length to within `sameLength`, are
+--               as loud as each other to within `sameLoudness`, and
+--               neither stands `clearerBy` dB further over its noise
+--               than the other: one master. A page may play one where
+--               it would have played the other, in the middle of an
+--               album, without a jump.
+--   differs     one of the three is further apart than that: a
+--               remaster, another edit, a noisier transfer
+--   unmeasured  the lengths agree and the loudness of one of them has
+--               not been measured (the analysis has not reached it, or
+--               reached it before it measured loudness)
+--
+-- Noise is part of `same` because a first trial said it had to be: a
+-- copy with 9.6 dB more noise, as long and as loud as the clean one,
+-- was called the same master and nothing was said against it. Where
+-- the noise of one has not been measured yet, length and loudness
+-- decide alone.
+--
+-- THE BETTER COPY, for two that are not `same`. The owner asked that
+-- copies of one track be told apart by how the level moves through
+-- them and by how far each stands over its noise. In this order, the
+-- first that separates them deciding:
+--
+--   noise      one stands at least `clearerBy` dB further over its
+--              noise floor (Levels): the cleaner transfer
+--   range      one's loudness ranges at least `widerBy` LU further
+--              (sound.lra): the master with its dynamics left in
+--   clipping   one's true peak is over full scale and the other's is
+--              not (sound.peak)
+--
+-- Noise first, because a noisy transfer is heard all the way through
+-- and a narrow range only as a matter of taste. Where none separates
+-- them, or the figures are not there, neither is named. A page uses
+-- this to choose which edition of an album to play (Album, P95).
+--
+-- The length is the probe's, which every file has. The loudness, range
+-- and peak are the analysis's. The noise figure is measured for sounds
+-- that have a copy (Verify.levelAll). Two copies that are not tagged
+-- as one recording, or whose fingerprints have not been compared, have
+-- no line: nothing is known of them.
+--
+-- `which` is the condition on the two files, `fa` and `fb`, that says
+-- which pairs are wanted. The columns: the two paths, the word, the
+-- better path, why, then for each of the two its loudness, range, true
+-- peak and dB over its noise floor, and last the fingerprints'
+-- likeness.
+pairsWhere :: ByteString -> ByteString
+pairsWhere which =
+  "select x.a, x.b, x.word, case when x.word = 'same' then null else x.better end as better,\
+  \ case when x.word = 'same' then null else x.why end as why,\
+  \ x.lufs_a, x.lra_a, x.peak_a, x.snr_a, x.lufs_b, x.lra_b, x.peak_b, x.snr_b, x.likeness from (\
+  \ select distinct on (fa.rel, fb.rel) fa.rel as a, fb.rel as b,\
+  \ case when ta.duration_ms is null or tb.duration_ms is null or abs(ta.duration_ms - tb.duration_ms) > "
+    <> B.pack (show (round (sameLength * 1000) :: Int))
+    <> " then 'differs'\
+       \ when sa.lufs is null or sb.lufs is null then 'unmeasured'\
+       \ when abs(sa.lufs - sb.lufs) > "
+    <> real sameLoudness
+    <> " then 'differs'\
+       \ when la.noise is not null and lb.noise is not null and abs((la.rms - la.noise) - (lb.rms - lb.noise)) >= "
+    <> real clearerBy
+    <> " then 'differs' else 'same' end as word,\
+       \ case when la.noise is not null and lb.noise is not null and abs((la.rms - la.noise) - (lb.rms - lb.noise)) >= "
+    <> real clearerBy
+    <> " then (case when la.rms - la.noise > lb.rms - lb.noise then fa.rel else fb.rel end)\
+       \ when sa.lra is not null and sb.lra is not null and abs(sa.lra - sb.lra) >= "
+    <> real widerBy
+    <> " then (case when sa.lra > sb.lra then fa.rel else fb.rel end)\
+       \ when sa.peak is not null and sb.peak is not null and (sa.peak > 0) <> (sb.peak > 0)\
+       \ then (case when sa.peak > 0 then fb.rel else fa.rel end) end as better,\
+       \ case when la.noise is not null and lb.noise is not null and abs((la.rms - la.noise) - (lb.rms - lb.noise)) >= "
+    <> real clearerBy
+    <> " then 'noise'\
+       \ when sa.lra is not null and sb.lra is not null and abs(sa.lra - sb.lra) >= "
+    <> real widerBy
+    <> " then 'range'\
+       \ when sa.peak is not null and sb.peak is not null and (sa.peak > 0) <> (sb.peak > 0) then 'clipping' end as why,\
+       \ sa.lufs as lufs_a, sa.lra as lra_a, sa.peak as peak_a, la.rms - la.noise as snr_a,\
+       \ sb.lufs as lufs_b, sb.lra as lra_b, sb.peak as peak_b, lb.rms - lb.noise as snr_b, w.likeness\
+       \ from files fa join tracks ta on ta.path = fa.path\
+       \ join twins w on w.a = ta.audio_id\
+       \ join tracks tb on tb.audio_id = w.b and tb.mb_recording = ta.mb_recording\
+       \ join files fb on fb.path = tb.path\
+       \ left join sound sa on sa.audio_id = ta.audio_id and sa.state = 'analysed'\
+       \ left join sound sb on sb.audio_id = tb.audio_id and sb.state = 'analysed'\
+       \ left join levels la on la.audio_id = ta.audio_id and la.state = 'measured'\
+       \ left join levels lb on lb.audio_id = tb.audio_id and lb.state = 'measured'\
+       \ where fa.stage = 'probed' and fb.stage = 'probed' and "
+    <> which
+    <> " and w.likeness >= "
+    <> real Print.same
+    <> " order by fa.rel, fb.rel) x"
+  where
+    real d = B.pack (showFFloat (Just 2) d "")
+
+-- | What /v1/alike answers: for the paths asked about, the two paths,
+-- the word, and the better of the two where one is named.
+alikeStatement :: ByteString
+alikeStatement = "select p.a, p.b, p.word, p.better from (" <> pairsWhere "fa.rel in (select rel from asked) and fb.rel in (select rel from asked)" <> ") p order by p.a, p.b"
 
 -- | Which of these paths the catalog cannot say are on their album as
 -- first released or not: the file has no release group or no track

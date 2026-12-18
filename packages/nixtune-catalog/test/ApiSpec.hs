@@ -2,7 +2,7 @@ module ApiSpec (spec) where
 
 import Data.ByteString.Char8 qualified as B
 import Nixtune.Catalog.Api (Problem (..), Query (..), Request (..), keepFor, maxBody, maxPage, parseHead, queryKey, readQuery, respond, resultStatement, sortKeys, suspectStatement, windowStatement)
-import Nixtune.Catalog.Api (albumWait, extrasStatement, unplacedStatement, waitingStatement, wantStatement)
+import Nixtune.Catalog.Api (albumWait, alikeStatement, clearerBy, extrasStatement, pairsWhere, widerBy, sameLength, sameLoudness, unplacedStatement, waitingStatement, wantStatement)
 import Nixtune.Catalog.Settings (Command (..), Settings (..), parse)
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 import Test.QuickCheck (property)
@@ -77,6 +77,25 @@ spec = describe "Api" $ do
     unplacedStatement `shouldSatisfy` B.isInfixOf "t.track is null or t.mb_release_group is null or t.mb_release_group = ''"
     unplacedStatement `shouldSatisfy` B.isInfixOf "a.state = 'known' and a.tracks > 0"
     unplacedStatement `shouldSatisfy` B.isInfixOf "f.rel in (select rel from asked)"
+  it "calls two copies one master only by fingerprint, length and loudness together" $ do
+    alikeStatement `shouldSatisfy` B.isInfixOf "w.likeness >= 0.45"
+    alikeStatement `shouldSatisfy` B.isInfixOf "tb.mb_recording = ta.mb_recording"
+    alikeStatement `shouldSatisfy` B.isInfixOf "abs(ta.duration_ms - tb.duration_ms) > 1000 then 'differs'"
+    alikeStatement `shouldSatisfy` B.isInfixOf "when sa.lufs is null or sb.lufs is null then 'unmeasured'"
+    alikeStatement `shouldSatisfy` B.isInfixOf "abs(sa.lufs - sb.lufs) > 1.00 then 'differs' when la.noise is not null and lb.noise is not null and abs((la.rms - la.noise) - (lb.rms - lb.noise)) >= 6.00 then 'differs' else 'same' end"
+    alikeStatement `shouldSatisfy` B.isPrefixOf "select p.a, p.b, p.word, p.better from ("
+  it "names the better of two masters by noise, then loudness range, then clipping, and never of one master" $ do
+    let q = pairsWhere "true"
+        at needle = B.length (fst (B.breakSubstring needle q))
+    q `shouldSatisfy` B.isInfixOf "abs((la.rms - la.noise) - (lb.rms - lb.noise)) >= 6.00"
+    q `shouldSatisfy` B.isInfixOf "abs(sa.lra - sb.lra) >= 1.50"
+    q `shouldSatisfy` B.isInfixOf "(sa.peak > 0) <> (sb.peak > 0)"
+    (at "(la.rms - la.noise) - (lb.rms - lb.noise)) >=" < at "abs(sa.lra - sb.lra) >=" && at "abs(sa.lra - sb.lra) >=" < at "(sa.peak > 0) <>") `shouldBe` True
+    q `shouldSatisfy` B.isInfixOf "case when x.word = 'same' then null else x.better end as better"
+    q `shouldSatisfy` B.isInfixOf "la.state = 'measured'"
+    (clearerBy, widerBy) `shouldBe` (6.0, 1.5)
+    alikeStatement `shouldSatisfy` B.isInfixOf "fa.rel in (select rel from asked) and fb.rel in (select rel from asked)"
+    (sameLength, sameLoudness) `shouldBe` (1.0, 1.0)
   it "asks which of some paths are doubted with a statement that names none of them" $ do
     suspectStatement `shouldSatisfy` B.isInfixOf "v.verdict = 'suspect' and f.rel in (select rel from asked)"
     B.count '\'' suspectStatement `shouldBe` 4

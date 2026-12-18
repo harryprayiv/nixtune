@@ -913,6 +913,153 @@ rule ApiUnplaced {
         -- there has already happened.
 }
 
+entity Levels {
+    -- Added 2026-12-18. What ffmpeg's astats filter says of one sound
+    -- as a whole. For EVERY sound.
+    audio_id: String
+    state: measured | failed
+    rms: Decimal?         -- dB below full scale, the whole file
+    noise: Decimal?       -- dB below full scale, its quietest short stretch; null where the file has digital silence
+    peak: Decimal?
+    rms_peak: Decimal?    -- the loudest stretch
+    rms_trough: Decimal?  -- the quietest stretch
+    flat: Decimal?        -- how long the signal sits at its peak: clipping, hard limiting
+    peak_count: Decimal?
+    entropy: Decimal?
+    dc_offset: Decimal?
+    bits: String?         -- the bits that carry signal, as ffmpeg prints them
+    error: String?
+    measured_at: Timestamp
+}
+
+rule MeasureLevels {
+    -- Added 2026-12-18. The owner asked that copies of one track be
+    -- told apart by how the level moves through them and by their
+    -- signal over noise, and was told the second "is not measured".
+    -- He had asked for it. This measures it.
+    -- CHANGED THE SAME DAY: a first version read only the sounds that
+    -- have a copy, "so it is not a pass over the whole library". The
+    -- owner: "it needs to be a pass over the whole library. We need
+    -- this info and the more info we have, the better."
+    when: PassDone() or OnceRun()
+    requires: config.verify_enable
+    let waiting = sounds with a probed file that have no Levels that is measured or was tried in the last 30 days
+    ensures:
+        for s in waiting, those in a Twin with likeness >= config.same first, then by id,
+                at the stage's pace, until the next walk is due:
+            Levels(s) = measured with every whole-file figure ffmpeg's astats prints for one file of s,
+                        failed with the reason otherwise
+
+    @guidance
+        -- EVERY SOUND IS READ, each decoded whole once. The copies go
+        -- first because something is being chosen between them today.
+        -- How long the pass takes on blade is not known: it is a
+        -- decode of about eighty thousand files at the pace the
+        -- machine's limits allow, and the journal counts every 500.
+        -- It runs after the judging, which is what makes the Twins.
+        -- Snr(s) = rms - noise. It is for setting two copies of ONE
+        -- recording side by side. Across different music it says how
+        -- quiet the quiet parts are.
+        -- A file with digital silence in it has no noise figure: such
+        -- copies are told apart by loudness range alone.
+        -- Of the figures only rms, noise and (through the analysis)
+        -- peak decide anything yet (rule ApiAlike). The rest are kept
+        -- and printed by `copies`.
+        -- Needs nothing new on the machine: ffmpeg is already there
+        -- for the audio ids (config.ffmpeg).
+        -- Tried 2026-12-18 with the real service on sixteen generated
+        -- files, three of which have no copy of any kind: all sixteen
+        -- were measured (16 of 16), the three in the second batch
+        -- after copies had filled the first; a second run measured
+        -- nothing again. Kept for clean.flac: level -30.78, noise
+        -- -52.36, loudest stretch -27.67, quietest -59.58, bits
+        -- "12/16/16/16"; for its MP3, bits "28/32/32/32", which is
+        -- the decoder's output and not the file's. 192 tests pass, no
+        -- warnings on a build from nothing (GHC 9.4.7). Not seen: on
+        -- blade.
+}
+
+rule ApiAlike {
+    -- Added 2026-12-18, and amended the same day (noise, better).
+    when: HttpRequest(POST, "/v1/alike", body)
+    requires: config.api_enable
+    requires: Bytes(body) <= config.api_max_body and Count(Lines(body)) <= config.api_max_paths
+    ensures:
+        Replied(200, for each two files x, y named, both probed, tagged with one recording id,
+                whose sounds have a Twin with likeness >= config.same (0.45):
+            CopyLine(x.rel, y.rel, Word(x, y), Better(x, y)))
+
+    @guidance
+        -- Word(x, y), the first that holds:
+        --   "differs"     a length is unknown or |x.duration - y.duration| > config.same_length (1 s)
+        --   "unmeasured"  x or y has no analysed loudness
+        --   "differs"     |x.lufs - y.lufs| > config.same_loudness (1 LU)
+        --   "differs"     both have a noise figure and |Snr(x) - Snr(y)| >= config.clearer_by (6 dB)
+        --   "same"        otherwise: one master
+        -- Better(x, y), null when Word is "same", else the first that
+        -- separates them:
+        --   noise     both have a noise figure and the Snr differ by >= config.clearer_by: the higher
+        --   range     both have a loudness range and they differ by >= config.wider_by (1.5 LU): the wider
+        --   clipping  one's true peak is over 0 dBTP and the other's is not: the other
+        --   else null
+        -- WHAT IT IS FOR. A page asks whether a lossless copy may be
+        -- played in place of the lossy one of the edition it chose
+        -- (Word; nixtune-page.allium P94), and which of two editions
+        -- of an album is the better master (Better; P95).
+        -- NOISE BEFORE RANGE: a noisy transfer is heard all the way
+        -- through. NOISE IS PART OF "same" because the first trial
+        -- showed it had to be (below).
+        -- Length is the probe's, which every file has. Loudness, range
+        -- and peak are the analysis's. Two copies not tagged as one
+        -- recording, or not compared yet, have no line.
+        -- NOT MEASURED against anyone's ears: 1 s, 1 LU, 6 dB and
+        -- 1.5 LU are a first reckoning, like the likeness lines.
+        -- THE LIMIT OF THE NOISE FIGURE. It is the level of the file's
+        -- quietest short stretch. On music with no quiet stretch that
+        -- is the quietest music, not the noise, and a master pressed
+        -- flat then reads as noisier than it is. The range rule would
+        -- call it the worse copy anyway.
+        -- Tried 2026-12-18. FIRST, by hand-written rows (before noise
+        -- and Better): likeness 0.93, same length, -14.0 against -14.4
+        -- LUFS gave "same"; -14.0 against -9.5 "differs"; one file
+        -- unanalysed "unmeasured"; 6 s against 9 s "differs"; a pair
+        -- at 0.12 no line.
+        -- THEN WITH REAL AUDIO: four files of one twenty-second track
+        -- made with ffmpeg and read by the real service (walk, probe,
+        -- judging, MeasureLevels): clean.flac, clean.mp3 (192 kbit/s
+        -- of it), noisy.flac (pink noise added), squashed.flac
+        -- (compressed 20:1 and made up 8 dB). The Twins came from the
+        -- stand-in fpcalc and the loudness, range and peak rows were
+        -- written in by hand from ffmpeg's ebur128, there being no
+        -- Essentia here. MeasureLevels measured: clean.flac 21.6 dB
+        -- over its noise, clean.mp3 21.4, noisy.flac 12.0,
+        -- squashed.flac 17.8; a second run measured nothing again.
+        -- The first answer called noisy.flac and clean.flac "same",
+        -- since they are as long and as loud: wrong, and why noise is
+        -- now part of the word. After that: clean.flac and clean.mp3
+        -- "same" with no better; noisy against either clean "differs",
+        -- better the clean one (noise); squashed against either clean
+        -- "differs", better the clean one (range, 4.4 LU against 2.4,
+        -- the noise figures being 3.8 apart); squashed against noisy
+        -- "differs", better noisy (range).
+        -- 191 tests pass, no warnings on a build from nothing (GHC
+        -- 9.4.7). Not seen: on blade; real Essentia rows; a real
+        -- vinyl or tape transfer against a digital master.
+}
+
+rule CopiesCommand {
+    -- Added 2026-12-18. `nixtune-catalog copies WORD [--limit N]`.
+    when: Command(copies, word)
+    ensures:
+        printed: how many of the library's sounds have Levels, and how many could not be measured;
+        then for each two copies (as ApiAlike's) of a track whose title has word in it (any case):
+            each file with its loudness, range, true peak and Snr, or "not measured",
+            and its level, loudest and quietest stretch, noise floor, flat factor, bits carrying signal and DC offset,
+            the likeness, the Word in a sentence, and where Word is not "same"
+            the better with its reason, or that neither is called the better
+        nothing is asked of anybody and nothing is written
+}
+
 rule AlbumsCommand {
     -- Added 2026-12-18. `nixtune-catalog albums WORD [--limit N]`.
     when: Command(albums, word)

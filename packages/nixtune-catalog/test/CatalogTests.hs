@@ -6,6 +6,7 @@ import AskSpec qualified
 import JsonSpec qualified
 import MachineSpec qualified
 import PaceSpec qualified
+import LevelsSpec qualified
 import PrintSpec qualified
 import ProbeSpec qualified
 import PsqlSpec qualified
@@ -29,6 +30,7 @@ main = hspec $ do
   AnalyseSpec.spec
   ApiSpec.spec
   SettingsSpec.spec
+  LevelsSpec.spec
   PrintSpec.spec
   AskSpec.spec
   VerdictSpec.spec

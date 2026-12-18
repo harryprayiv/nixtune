@@ -40,6 +40,7 @@ library
     Nixtune.Catalog.Json
     Nixtune.Catalog.Machine
     Nixtune.Catalog.Pace
+    Nixtune.Catalog.Levels
     Nixtune.Catalog.Print
     Nixtune.Catalog.Probe
     Nixtune.Catalog.Psql
@@ -85,6 +86,7 @@ test-suite catalog-tests
     JsonSpec
     MachineSpec
     PaceSpec
+    LevelsSpec
     PrintSpec
     ProbeSpec
     PsqlSpec

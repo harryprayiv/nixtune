@@ -183,6 +183,24 @@ schema =
   -- been asked about yet (Api, /v1/extras). They are asked before
   -- anything else and taken out when they have been (Verify).
   , albumsWantedTable
+  -- How far a sound stands over its own noise floor (Levels), for
+  -- every sound: `rms`, `noise` and
+  -- `peak` in dB below full scale. `noise` is null where the file has
+  -- digital silence in it and so no floor to measure.
+  , "create table if not exists levels (\
+    \ audio_id text primary key,\
+    \ state text not null check (state in ('measured', 'failed')),\
+    \ error text,\
+    \ rms real, noise real, peak real,\
+    \ measured_at timestamptz not null default now())"
+  -- The rest of what ffmpeg says of the file as a whole (Levels).
+  , "alter table levels add column if not exists rms_peak real"
+  , "alter table levels add column if not exists rms_trough real"
+  , "alter table levels add column if not exists flat real"
+  , "alter table levels add column if not exists peak_count real"
+  , "alter table levels add column if not exists entropy real"
+  , "alter table levels add column if not exists dc_offset real"
+  , "alter table levels add column if not exists bits text"
   , "create table if not exists twins (\
     \ a text not null,\
     \ b text not null,\

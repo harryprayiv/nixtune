@@ -17,6 +17,7 @@ import Mpd (PlayState(..))
 import Mpd as Mpd
 import Fader as Fader
 import Browse (Axis(..), TagValue, columnOf)
+import Album as Album
 import Canon as Canon
 import Data.Array as Array
 import Rule as Rule
@@ -895,9 +896,9 @@ cases =
   , let
       three = Mpd.parseSongs (song 1 "so-what.flac" <> song 2 "so-what-live.flac" <> song 3 "blue-in-green.flac")
       from = (withCatalog twoHeld { albumMode = true }) { albumBusy = true }
-      some = did [ ReleasesSaid { dest: ToQueue, play: false } three (Canon.Known [] [ "so-what-live.flac" ] [] []) ] from
-      every = did [ ReleasesSaid { dest: ToQueue, play: false } three (Canon.Known [] [ "blue-in-green.flac", "so-what-live.flac", "so-what.flac" ] [] []) ] from
-      none = did [ ReleasesSaid { dest: ToQueue, play: false } three (Canon.Known [] [] [] []) ] from
+      some = did [ ReleasesSaid { dest: ToQueue, play: false } three (Canon.Known [] [ "so-what-live.flac" ] [] [] []) ] from
+      every = did [ ReleasesSaid { dest: ToQueue, play: false } three (Canon.Known [] [ "blue-in-green.flac", "so-what-live.flac", "so-what.flac" ] [] [] []) ] from
+      none = did [ ReleasesSaid { dest: ToQueue, play: false } three (Canon.Known [] [] [] [] []) ] from
       adds r = Array.sort (Array.concat r.lists)
     in
       check "Kissaten mode leaves out the files the catalog doubts are the recordings their tags say, and says how many"
@@ -913,8 +914,8 @@ cases =
       songs = Mpd.parseSongs (song 1 "cd/1.flac" <> song 2 "cd/2.flac" <> song 3 "box/take-5.flac" <> song 4 "box/demo.flac")
       rows = Array.sortWith _.file [ filed "cd/1.flac" 1 1, filed "cd/2.flac" 1 2, filed "box/take-5.flac" 2 1, filed "box/demo.flac" 2 2 ]
       from = (withCatalog twoHeld { albumMode = true }) { albumBusy = true }
-      album = did [ ReleasesSaid { dest: ToQueue, play: false } songs (Canon.Known rows [] [ "box/demo.flac", "box/take-5.flac" ] []) ] from
-      takes = did [ ReleasesSaid { dest: ToQueue, play: false } (Mpd.parseSongs (song 3 "box/take-5.flac" <> song 4 "box/demo.flac")) (Canon.Known rows [] [ "box/demo.flac", "box/take-5.flac" ] []) ] from
+      album = did [ ReleasesSaid { dest: ToQueue, play: false } songs (Canon.Known rows [] [ "box/demo.flac", "box/take-5.flac" ] [] []) ] from
+      takes = did [ ReleasesSaid { dest: ToQueue, play: false } (Mpd.parseSongs (song 3 "box/take-5.flac" <> song 4 "box/demo.flac")) (Canon.Known rows [] [ "box/demo.flac", "box/take-5.flac" ] [] []) ] from
       adds r = Array.sort (Array.concat r.lists)
     in
       check "Kissaten mode plays an album as it first came out, and keeps a box's takes only when nothing else of the album was asked for"
@@ -1400,9 +1401,9 @@ cases =
       from = (withCatalog twoHeld { albumMode = true }) { albumBusy = true }
       songs = Mpd.parseSongs (song 1 "cd/one.flac" <> song 2 "cd/two.flac" <> song 3 "box/take-5.flac")
       told answer = did [ ReleasesSaid { dest: ToQueue, play: false } songs answer ] from
-      lost = told (Canon.Known [] [] [] [ "box/take-5.flac", "cd/one.flac", "cd/two.flac" ])
-      some = told (Canon.Known [] [] [] [ "box/take-5.flac" ])
-      placed = told (Canon.Known [] [] [] [])
+      lost = told (Canon.Known [] [] [] [ "box/take-5.flac", "cd/one.flac", "cd/two.flac" ] [])
+      some = told (Canon.Known [] [] [] [ "box/take-5.flac" ] [])
+      placed = told (Canon.Known [] [] [] [] [])
       notes needle r = map (contains (Pattern needle)) r.state.libNote == Just true
       adds r = Array.concat r.lists
     in
@@ -1411,6 +1412,77 @@ cases =
             && notes "the album of 1 of these tracks first came out" some
             && not (notes "NOT CHECKED" placed)
             && Array.length (adds lost) == 3
+        )
+  , let
+      tagged folder ext format n = [ "file: " <> folder <> "/" <> show n <> "." <> ext, "Title: Track " <> show n, "Album: Justice", "AlbumArtist: Metallica", "Track: " <> show n ] <> format
+      rip folder ext format ns = Mpd.parseSongs (join (map (tagged folder ext format) ns))
+      mp3 = rip "mp3" "mp3" [] (Array.range 1 9)
+      fourFlac = rip "flac" "flac" [ "Format: 44100:16:2" ] (Array.range 1 4)
+      cd = rip "cd" "flac" [ "Format: 44100:16:2" ] (Array.range 1 9)
+      twoHiRes = rip "hi" "flac" [ "Format: 96000:24:2" ] (Array.range 1 2)
+      pair n how = { a: "flac/" <> show n <> ".flac", b: "mp3/" <> show n <> ".mp3", how, better: Nothing }
+      -- Track 1 and 2 are the same master, 3 is another, 4 has no
+      -- loudness yet, and nothing is said of any other two.
+      said = Canon.likenessOf [ pair 1 Canon.SameMaster, pair 2 Canon.SameMaster, pair 3 Canon.OtherMaster, pair 4 Canon.Unmeasured ]
+      with songs = Album.assembleWith (const Nothing) said (\_ _ -> Nothing) songs
+      played r = map _.file r.songs
+      vouched = with (mp3 <> fourFlac)
+      blind = Album.assemble (mp3 <> fourFlac)
+      allCd = map (\n -> "cd/" <> show n <> ".flac") (Array.range 1 9)
+    in
+      check "a lossless copy stands in for a lossy one only where the catalog calls the two one master, and the rest are counted by reason"
+        ( played vouched == [ "flac/1.flac", "flac/2.flac", "mp3/3.mp3", "mp3/4.mp3", "mp3/5.mp3", "mp3/6.mp3", "mp3/7.mp3", "mp3/8.mp3", "mp3/9.mp3" ]
+            && played (with (fourFlac <> mp3)) == played vouched
+            && vouched.upgraded == 2 && vouched.passedOver == { otherMaster: 1, unmeasured: 1, uncompared: 0 } && vouched.dropped == 4
+            -- With no catalog nothing stands in, and all four are uncompared.
+            && played blind == map (\n -> "mp3/" <> show n <> ".mp3") (Array.range 1 9)
+            && blind.upgraded == 0 && blind.passedOver == { otherMaster: 0, unmeasured: 0, uncompared: 4 }
+            -- A whole lossless edition is the edition, and nothing is counted.
+            && played (with (mp3 <> cd)) == allCd && (with (mp3 <> cd)).upgraded == 0 && (with (mp3 <> cd)).passedOver.uncompared == 0
+            -- Two lossless editions are not interleaved.
+            && played (with (cd <> twoHiRes)) == allCd
+        )
+  , check "the catalog's word on two copies is read in either order, and a line it cannot read is left out"
+      ( Canon.parseAlike "a.flac\tb.mp3\tsame\nc.flac\td.mp3\tdiffers\ne.flac\tf.mp3\tunmeasured\ng.flac\th.mp3\tmaybe\nonly\n"
+          == [ { a: "a.flac", b: "b.mp3", how: Canon.SameMaster, better: Nothing }, { a: "c.flac", b: "d.mp3", how: Canon.OtherMaster, better: Nothing }, { a: "e.flac", b: "f.mp3", how: Canon.Unmeasured, better: Nothing } ]
+          && map _.better (Canon.parseAlike "a.flac\tb.flac\tdiffers\tb.flac\nc.flac\td.flac\tdiffers\t\\N\ne.flac\tf.flac\tdiffers\tz.flac\n") == [ Just "b.flac", Nothing, Nothing ]
+          && Canon.betterOf (Canon.parseAlike "a.flac\tb.flac\tdiffers\tb.flac\n") "b.flac" "a.flac" == Just "b.flac"
+          && Canon.likenessOf (Canon.parseAlike "a.flac\tb.mp3\tsame\n") "b.mp3" "a.flac" == Just Canon.SameMaster
+          && Canon.likenessOf [] "a" "b" == Nothing
+      )
+  , let
+      from = (withCatalog twoHeld { albumMode = true }) { albumBusy = true }
+      tagged folder ext n = [ "file: " <> folder <> "/" <> show n <> "." <> ext, "Title: Track " <> show n, "Album: Justice", "AlbumArtist: Metallica", "Track: " <> show n ]
+      songs = Mpd.parseSongs (join (map (tagged "mp3" "mp3") (Array.range 1 4)) <> join (map (tagged "flac" "flac") (Array.range 1 3)))
+      pairs = [ { a: "flac/1.flac", b: "mp3/1.mp3", how: Canon.SameMaster, better: Nothing }, { a: "flac/2.flac", b: "mp3/2.mp3", how: Canon.OtherMaster, better: Nothing } ]
+      r = did [ ReleasesSaid { dest: ToQueue, play: false } songs (Canon.Known [] [] [] [] pairs) ] from
+      notes needle = map (contains (Pattern needle)) r.state.libNote == Just true
+    in
+      check "the note says how many tracks came from a lossless copy, and why the other lossless copies were not used"
+        ( notes "1 track is from a lossless copy of the same master in place of the lossy one."
+            && notes "2 lossless copies were not used: 1 of another master (length or loudness differs), 1 the catalog has not compared with the copy played."
+            && Array.sort (Array.concat r.lists) == [ "add \"flac/1.flac\"", "add \"mp3/2.mp3\"", "add \"mp3/3.mp3\"", "add \"mp3/4.mp3\"" ]
+        )
+  , let
+      tagged folder ext format date n = [ "file: " <> folder <> "/" <> show n <> "." <> ext, "Title: Track " <> show n, "Album: Justice", "AlbumArtist: Metallica", "Track: " <> show n, "Date: " <> date ] <> format
+      rip folder ext format date = Mpd.parseSongs (join (map (tagged folder ext format date) (Array.range 1 3)))
+      cd = rip "cd" "flac" [ "Format: 44100:16:2" ] "1988"
+      remaster = rip "re" "flac" [ "Format: 96000:24:2" ] "2018"
+      mp3 = rip "mp3" "mp3" [] "1988"
+      -- The catalog calls the CD the better copy of tracks 1 and 2 and
+      -- the remaster the better of 3.
+      word x y = Array.find (\p -> (p.a == x && p.b == y) || (p.a == y && p.b == x)) [ { a: "cd/1.flac", b: "re/1.flac", w: "cd/1.flac" }, { a: "cd/2.flac", b: "re/2.flac", w: "cd/2.flac" }, { a: "cd/3.flac", b: "re/3.flac", w: "re/3.flac" }, { a: "mp3/1.mp3", b: "cd/1.flac", w: "mp3/1.mp3" }, { a: "mp3/2.mp3", b: "cd/2.flac", w: "mp3/2.mp3" } ] <#> _.w
+      with songs = Album.assembleWith (const Nothing) (\_ _ -> Nothing) word songs
+      played r = map _.file r.songs
+      fromCd = [ "cd/1.flac", "cd/2.flac", "cd/3.flac" ]
+    in
+      check "of two editions as whole and as lossless the better master is played, before the higher resolution; a lossy edition is not, whatever its master"
+        ( played (with (cd <> remaster)) == fromCd && played (with (remaster <> cd)) == fromCd
+            && (with (cd <> remaster)).byMaster == 1
+            -- With nothing said, the higher resolution wins as before.
+            && played (Album.assemble (cd <> remaster)) == [ "re/1.flac", "re/2.flac", "re/3.flac" ] && (Album.assemble (cd <> remaster)).byMaster == 0
+            -- A lossy edition called the better master does not beat a lossless one.
+            && played (with (mp3 <> cd)) == fromCd && (with (mp3 <> cd)).byMaster == 0
         )
   , let
       row more = joinWith "\t" ([ "a/one.flac", "x", "One", "Artist", "Artist", "Album", "1969", "1969", "Jazz", "1", "1", "60000", "flac", "44100", "16", "x", "900", "1000", "1700000000", "1", "\\N", "1", "1" ] <> more)

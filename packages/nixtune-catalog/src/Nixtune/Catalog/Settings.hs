@@ -61,6 +61,7 @@ data Command
   | AlbumOf !Settings !FilePath
   | Suspects !Settings
   | Albums !Settings !String
+  | Copies !Settings !String
   deriving stock (Eq, Show)
 
 defaults :: Settings
@@ -99,6 +100,7 @@ usage =
     , "nixtune-catalog check FILE --fpcalc PATH [--contact C] [--acoustid-key-file PATH]  say whether one file is believably what its tags say; writes nothing"
     , "nixtune-catalog album FILE --contact C                       ask MusicBrainz how many tracks one file's album had when first released, and say whether the file is one of them; writes nothing"
     , "nixtune-catalog suspects [--limit N] [--database URI]       list the files a witness disagrees with, and why"
+    , "nixtune-catalog copies WORD [--limit N] [--database URI]    set the copies of the tracks with WORD in their title side by side: loudness, range, peak, noise, and which is the better"
     , "nixtune-catalog albums WORD [--limit N] [--database URI]    say what is known of the albums with WORD in their name: first release, its track count, the extras here"
     , "nixtune-catalog want --title T [--artist A] [--album B] [--isrc I] [--recording MBID] [--source S] [--ref R] [--note N]"
     , ""
@@ -158,6 +160,8 @@ parse = \case
   ("suspects" : rest) -> Suspects <$> settings defaults rest
   ("albums" : word : rest) | take 2 word /= "--" -> (\s -> Albums s word) <$> settings defaults rest
   ("albums" : _) -> Left "albums takes part of an album's name first: nixtune-catalog albums Pepper"
+  ("copies" : word : rest) | take 2 word /= "--" -> (\s -> Copies s word) <$> settings defaults rest
+  ("copies" : _) -> Left "copies takes part of a track's title first: nixtune-catalog copies Blackened"
   ("want" : rest) -> do
     (s, w) <- wish defaults (Wish Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing) rest
     case (wTitle w, wRecording w, wIsrc w) of

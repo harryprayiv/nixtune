@@ -53,6 +53,8 @@ module Nixtune.Catalog.Verify
   , bench
   , keyOk
   , printAll
+  , levelAll
+  , copiesLike
   , askAll
   , judgeAll
   , counts
@@ -79,8 +81,10 @@ import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8', encodeUtf8)
 import Data.Time.Clock.POSIX (getPOSIXTime)
-import Nixtune.Catalog.Api (placeSql)
+import Nixtune.Catalog.Api (pairsWhere, placeSql)
 import Nixtune.Catalog.Ask (Album (..), Curl (..), Match (..), Named (..), Pressing (..), Recording (..), again, agent, askAlbum, askRecording, askRecordingAgain, askRecordings, askSound, busyWaits, recordingUrl, shaped)
+import Nixtune.Catalog.Levels (Levels)
+import Nixtune.Catalog.Levels qualified as Levels
 import Nixtune.Catalog.Machine (Plan (..))
 import Nixtune.Catalog.Pace (crew)
 import Nixtune.Catalog.Print (Print (..), different, likeness, same, signed, unsigned)
@@ -94,6 +98,7 @@ import Nixtune.Catalog.Settings (Settings (..))
 import Nixtune.Catalog.Verdict (Evidence (..), Recorded (..), Sounded (..), clock, judge, strong, word)
 import Numeric (showFFloat)
 import System.Directory (doesFileExist)
+import Text.Read (readMaybe)
 import System.Exit (exitFailure)
 import System.IO (hPutStrLn, stderr)
 
@@ -244,6 +249,100 @@ storePrints db taken = unless (null taken) $ do
     \ select audio_id, state, error, seconds, compact, frames, now() from printed\
     \ on conflict (audio_id) do update set state = excluded.state, error = excluded.error, seconds = excluded.seconds,\
     \ compact = excluded.compact, frames = excluded.frames, printed_at = excluded.printed_at"
+  exec db "commit"
+
+-- ---------------------------------------------------------------------
+-- Levels
+
+-- | Measure the level over the noise floor (Levels) of every sound
+-- that has not been measured, until none is waiting or until `due`.
+--
+-- EVERY SOUND, the whole library. A first version read only the
+-- sounds that have a copy, to spare the library a pass, and the owner
+-- said plainly that he wants the pass: the figures are wanted for
+-- every file, and more of them (2026-12-18).
+-- The sounds that have a copy go first (`twins`, at or over
+-- Print.same), because those are the ones something is being chosen
+-- between today. Then the rest, in the order of their ids.
+-- It is a whole decode of each file, so it takes the stage's pace like
+-- fingerprinting does, and the journal says how far it has got.
+levelAll :: Hands -> Plan -> Db -> FilePath -> Maybe Double -> IO ()
+levelAll hands plan db ffmpeg due = do
+  exec db "create temporary table if not exists levelled (audio_id text primary key, state text, error text, rms real, noise real, peak real, rms_peak real, rms_trough real, flat real, peak_count real, entropy real, dc_offset real, bits text)"
+  let finish total why = when (total > 0) (hSay hands ("verify: " <> why <> ", " <> show total <> " sounds measured for level and noise since the last walk"))
+      loop total = do
+        t <- now
+        if maybe False (t >=) due
+          then finish total "the next walk is due"
+          else do
+            percent <- hAllowed hands
+            let workers = crew percent (pCores plan) (pReaders plan)
+            batch <-
+              rows db $
+                "select x.audio_id, x.path, x.size from (\
+                \ select distinct on (t.audio_id) t.audio_id, t.path, f.size,\
+                \ exists (select 1 from twins w where w.likeness >= "
+                  <> B.pack (showFFloat (Just 2) same "")
+                  <> " and (w.a = t.audio_id or w.b = t.audio_id)) as copied\
+                     \ from tracks t join files f on f.path = t.path\
+                     \ where f.stage = 'probed'\
+                     \ and not exists (select 1 from levels l where l.audio_id = t.audio_id\
+                     \ and (l.state = 'measured' or l.measured_at > now() - interval '30 days'))\
+                     \ order by t.audio_id, t.path) x order by x.copied desc, x.audio_id limit "
+                  <> int (workers * 8)
+            let todo = [ (a, p, maybe 0 (fromMaybe 0 . fmap fst . B.readInteger) size) | [ Just a, Just p, size ] <- batch ]
+            if null todo
+              then finish total "every sound is measured"
+              else do
+                queue <- newMVar todo
+                done <- newMVar []
+                forConcurrently_ [ 1 .. workers ] (\_ -> leveller hands ffmpeg queue done)
+                outcomes <- readMVar done
+                storeLevels db outcomes
+                let n = total + length outcomes
+                when (n `div` 500 /= total `div` 500) (hSay hands ("verify: " <> show n <> " sounds measured for level and noise since the last walk"))
+                if null outcomes
+                  then hSay hands "verify: the files waiting to be measured are not there to read, so it rests until after the next walk"
+                  else loop n
+  loop (0 :: Int)
+
+leveller :: Hands -> FilePath -> MVar [(ByteString, ByteString, Integer)] -> MVar [(ByteString, Either String Levels)] -> IO ()
+leveller hands ffmpeg queue done = do
+  next <- modifyMVar queue $ \case
+    [] -> pure ([], Nothing)
+    (x : rest) -> pure (rest, Just x)
+  forM_ next $ \(audio, path, size) -> do
+    _ <- hAllowed hands
+    there <- doesFileExist (untext path)
+    when there $ do
+      began <- now
+      result <- Levels.take' ffmpeg (untext path)
+      took <- subtract began <$> now
+      modifyMVar_ done (pure . ((audio, result) :))
+      -- The whole file is read, once.
+      hRested hands took size
+    leveller hands ffmpeg queue done
+
+storeLevels :: Db -> [(ByteString, Either String Levels)] -> IO ()
+storeLevels db taken = unless (null taken) $ do
+  let real d = B.pack (showFFloat (Just 2) d "")
+      wide d = B.pack (showFFloat (Just 6) d "")
+      row (audio, Left why) = [ Just audio, Just "failed", Just (text why) ] <> replicate 10 Nothing
+      row (audio, Right l) =
+        [ Just audio, Just "measured", Nothing, Just (real (Levels.rms l)), real <$> Levels.noise l, Just (real (Levels.top l))
+        , real <$> Levels.rmsPeak l, real <$> Levels.rmsTrough l, wide <$> Levels.flat l, real <$> Levels.peakCount l
+        , wide <$> Levels.entropy l, wide <$> Levels.dcOffset l, Levels.bits l
+        ]
+  exec db "begin"
+  exec db "truncate levelled"
+  copyIn db "levelled (audio_id, state, error, rms, noise, peak, rms_peak, rms_trough, flat, peak_count, entropy, dc_offset, bits)" (map row taken)
+  exec db
+    "insert into levels (audio_id, state, error, rms, noise, peak, rms_peak, rms_trough, flat, peak_count, entropy, dc_offset, bits, measured_at)\
+    \ select audio_id, state, error, rms, noise, peak, rms_peak, rms_trough, flat, peak_count, entropy, dc_offset, bits, now() from levelled\
+    \ on conflict (audio_id) do update set state = excluded.state, error = excluded.error, rms = excluded.rms,\
+    \ noise = excluded.noise, peak = excluded.peak, rms_peak = excluded.rms_peak, rms_trough = excluded.rms_trough,\
+    \ flat = excluded.flat, peak_count = excluded.peak_count, entropy = excluded.entropy, dc_offset = excluded.dc_offset,\
+    \ bits = excluded.bits, measured_at = excluded.measured_at"
   exec db "commit"
 
 -- | Frames as PostgreSQL writes an array of integers.
@@ -886,6 +985,66 @@ albumsLike s word' = do
         ("failed", _, _) -> "did not answer when asked (" <> maybe "no reason kept" untext why <> "); asked again after a day"
         _ -> "not asked yet" <> (if wanted == "0" then "" else ", and a page is waiting for it")
       when (state == "known" && count /= Nothing) (putStrLn ("  extras, left out by Kissaten mode: " <> untext beyond <> " of " <> untext files))
+    _ -> pure ()
+
+-- | The copies of the tracks whose title has `word` in it, two by two:
+-- each one's loudness, loudness range, true peak and how far it stands
+-- over its noise floor, whether the catalog takes the two for one
+-- master, and which it calls the better where they are two. What
+-- /v1/alike tells a page, with the figures it was decided on. It asks
+-- nobody and writes nothing.
+copiesLike :: Settings -> String -> IO ()
+copiesLike s word' = do
+  db <- Psql.open (psqlPath s) (database s)
+  mapM_ (exec db) schema
+  exec db "create temporary table copy_like (word text)"
+  copyIn db "copy_like (word)" [ [ Just (text word') ] ]
+  measured <- rows db "select (select count(*) from levels where state = 'measured'), (select count(*) from levels where state = 'failed'), (select count(distinct t.audio_id) from tracks t join files f on f.path = t.path where f.stage = 'probed')"
+  forM_ measured $ \case
+    [ Just done, Just failed, Just all' ] -> putStrLn ("sounds measured for level and noise: " <> untext done <> " of " <> untext all' <> (if failed == "0" then "" else ", " <> untext failed <> " could not be"))
+    _ -> pure ()
+  found <-
+    rows db $
+      "select (select coalesce(t.artist, '?') || ' - ' || coalesce(t.title, '?') from tracks t join files f on f.path = t.path where f.rel = p.a limit 1), p.* from ("
+        <> pairsWhere "ta.title ilike '%' || (select word from copy_like limit 1) || '%'"
+        <> ") p order by 1, p.a, p.b limit "
+        <> int (listed s)
+  when (null found) (putStrLn ("no track with \"" <> word' <> "\" in its title has a copy the catalog has compared it with"))
+  -- The rest of what was measured of each file, by its path.
+  exec db "create temporary table copy_rel (rel text)"
+  copyIn db "copy_rel (rel)" [ [ Just r ] | r <- Set.toList (Set.fromList (concat [ [ a, b' ] | (_ : Just a : Just b' : _) <- found ])) ]
+  more <-
+    rows db
+      "select distinct on (f.rel) f.rel, l.rms, l.rms_peak, l.rms_trough, l.noise, l.flat, l.bits, l.dc_offset\
+      \ from files f join tracks t on t.path = f.path join levels l on l.audio_id = t.audio_id and l.state = 'measured'\
+      \ where f.rel in (select rel from copy_rel) order by f.rel"
+  let rest = Map.fromList [ (r, fields) | (Just r : fields) <- more ]
+  forM_ found $ \case
+    [ name, Just a, Just b', Just verdict, better, why, lufsA, lraA, peakA, snrA, lufsB, lraB, peakB, snrB, likeness' ] -> do
+      let figure unit = maybe "not measured" (\v -> shown v <> unit)
+          shown v = maybe (untext v) (\d -> showFFloat (Just 1) (d :: Double) "") (readMaybe (untext v))
+          one tag rel lufs lra peak' snr' = do
+            putStrLn ("  " <> tag <> "  " <> untext rel)
+            putStrLn ("     loudness " <> figure " LUFS" lufs <> ", range " <> figure " LU" lra <> ", true peak " <> figure " dBTP" peak' <> ", over its noise floor " <> figure " dB" snr')
+            case Map.lookup rel rest of
+              Just [ level, loudest, quietest, floor', flat', depth, dc ] ->
+                putStrLn ("     level " <> figure " dB" level <> ", loudest stretch " <> figure " dB" loudest <> ", quietest " <> figure " dB" quietest <> ", noise floor " <> figure " dB" floor' <> ", flat factor " <> figure "" flat' <> ", bits carrying signal " <> maybe "not measured" untext depth <> ", DC offset " <> maybe "not measured" untext dc)
+              _ -> putStrLn "     not yet measured for level and noise"
+      putStrLn (maybe "?" untext name)
+      one "A" a lufsA lraA peakA snrA
+      one "B" b' lufsB lraB peakB snrB
+      putStrLn ("  fingerprints alike: " <> maybe "?" shown likeness')
+      putStrLn $ "  " <> case verdict of
+        "same" -> "one master: either can be played where the other would have been"
+        "unmeasured" -> "the loudness of one is not measured yet, so they are not taken for one master"
+        _ -> "two masters: the length, the loudness or the noise differs"
+      when (verdict /= "same") $ putStrLn $ "  " <> case (better, why) of
+        (Just which, Just reason) ->
+          "the better: " <> (if which == a then "A" else "B") <> ", " <> case reason of
+            "noise" -> "which stands further over its noise"
+            "range" -> "whose loudness ranges further"
+            _ -> "which does not clip"
+        _ -> "neither is called the better: the figures do not separate them, or are not there"
     _ -> pure ()
 
 -- | The verdicts counted, how far the stage has got, and the suspect
