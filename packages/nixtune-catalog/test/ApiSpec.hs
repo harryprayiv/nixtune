@@ -26,7 +26,7 @@ spec = describe "Api" $ do
     (lossless q, sortBy q, descending q, offset q, limit q) `shouldBe` (True, "year", True, 400, 200)
 
   it "reads an empty query as the whole library in its own order" $
-    readQuery "" `shouldBe` Query [] False False False False False (Nothing, Nothing) (Nothing, Nothing) [] False "path" False 0 200
+    readQuery "" `shouldBe` Query [] False False False False False (Nothing, Nothing) (Nothing, Nothing) [] False False "path" False 0 200
 
   it "reads what a smart playlist asks: who, identified, once, and the years" $ do
     let q = readQuery "who\tMetallica\nidentified\t1\nonce\t1\nfrom\t1983\nto\t1991\nsort\tdate\n"
@@ -44,11 +44,25 @@ spec = describe "Api" $ do
     -- Before copies are chosen between, so a doubted copy is never the
     -- one that stands for a sound or a recording.
     fst (B.breakSubstring "best as" (resultStatement "result" 1 asked)) `shouldSatisfy` B.isInfixOf doubt
+  it "ends each row with the catalog's marks only when asked, after the tempo and key" $ do
+    let asked = windowStatement "result" 3 9 True True 0 5
+        plainly = windowStatement "result" 3 9 True False 0 5
+        alone = windowStatement "result" 3 9 False True 0 5
+    asked `shouldSatisfy` B.isInfixOf "s.camelot, v.verdict, case when a.tracks is null or t.track is null then null when"
+    asked `shouldSatisfy` B.isInfixOf "> a.tracks then 'extra' else 'album' end, a.first_year from result r"
+    asked `shouldSatisfy` B.isInfixOf "left join verdicts v on v.path = t.path"
+    plainly `shouldSatisfy` (not . B.isInfixOf "verdict")
+    alone `shouldSatisfy` B.isInfixOf "r.copies, 9, v.verdict,"
+    (withMarks (readQuery "marks\t1\n"), withMarks (readQuery "marks\tyes\n"), withMarks (readQuery "")) `shouldBe` (True, False, False)
+    -- The marks are of the rows shown, and do not change which rows
+    -- or in what order: two requests that differ only in them share a
+    -- result.
+    (queryKey (readQuery "artist\tMiles Davis\nmarks\t1\n") == queryKey (readQuery "artist\tMiles Davis\n")) `shouldBe` True
   it "asks which of some paths are past their album's first release, by MusicBrainz's discs or else the library's" $ do
     extrasStatement `shouldSatisfy` B.isInfixOf "f.rel in (select rel from asked)"
     extrasStatement `shouldSatisfy` B.isInfixOf "unnest(p.media[1:t.disc - 1])"
     extrasStatement `shouldSatisfy` B.isInfixOf "max(o.track)"
-    extrasStatement `shouldSatisfy` B.isInfixOf "end > a.tracks"
+    extrasStatement `shouldSatisfy` B.isInfixOf "end) > a.tracks"
     B.count '\'' extrasStatement `shouldBe` 4
   it "asks which of some paths are doubted with a statement that names none of them" $ do
     suspectStatement `shouldSatisfy` B.isInfixOf "v.verdict = 'suspect' and f.rel in (select rel from asked)"
@@ -110,11 +124,11 @@ spec = describe "Api" $ do
        in not (B.pack needle `B.isInfixOf` resultStatement "result" 1 (readQuery body))
 
   it "reads a window of a held result by its rows, with the tempo and key when asked" $ do
-    let w = windowStatement "result" 3 120000 False 400 200
+    let w = windowStatement "result" 3 120000 False False 400 200
     w `shouldSatisfy` B.isInfixOf "r.copies, 120000 from result r"
     w `shouldSatisfy` B.isSuffixOf "where r.qid = 3 and r.ord >= 400 and r.ord < 600 order by r.ord"
     w `shouldSatisfy` (not . B.isInfixOf "sound")
-    windowStatement "result" 3 9 True 0 5 `shouldSatisfy` B.isInfixOf "r.copies, 9, round(s.bpm::numeric, 1), s.camelot from result r"
+    windowStatement "result" 3 9 True False 0 5 `shouldSatisfy` B.isInfixOf "r.copies, 9, round(s.bpm::numeric, 1), s.camelot from result r"
 
   it "reads the files a page asks about, each one a row of its own" $ do
     let q = readQuery "file\tMusic/A/b.flac\nfile\tMusic/A/c.flac\nevery\t1\nsound\t1\n"
@@ -123,7 +137,7 @@ spec = describe "Api" $ do
     resultStatement "scratch" 0 q `shouldSatisfy` B.isPrefixOf "insert into scratch (qid, ord, path, copies, near) with seed as"
     resultStatement "scratch" 0 q `shouldSatisfy` B.isInfixOf "f.rel in (select value from wanted_of where kind = 'file')"
     resultStatement "scratch" 0 q `shouldSatisfy` B.isInfixOf "t.path as one"
-    windowStatement "scratch" 0 2 True 0 200 `shouldSatisfy` B.isInfixOf "from scratch r join tracks t"
+    windowStatement "scratch" 0 2 True False 0 200 `shouldSatisfy` B.isInfixOf "from scratch r join tracks t"
 
   it "keeps a result that asks the analysis for less long than one that does not" $ do
     keepFor (readQuery "artist\tMiles Davis\n") `shouldBe` 600

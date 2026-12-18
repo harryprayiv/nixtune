@@ -1396,6 +1396,21 @@ cases =
       sorted = step (SortedBy "artist") passed.state
     in
       check "an edge let go keeps the widths, and the click after the release does not sort" (isNothing let'.state.propDrag && handed let' == [ "save table" ] && waits let' == [ 80 ] && isNothing ignored.state.trackSort && map _.key sorted.state.trackSort == Just "artist")
+  , let
+      row more = joinWith "\t" ([ "a/one.flac", "x", "One", "Artist", "Artist", "Album", "1969", "1969", "Jazz", "1", "1", "60000", "flac", "44100", "16", "x", "900", "1000", "1700000000", "1", "\\N", "1", "1" ] <> more)
+      factsOf more = (Canon.parseQuery (row more <> "\n")).facts
+      marksOf more = map (\f -> { doubted: f.doubted, extra: f.extra, firstYear: f.firstYear, bpm: f.bpm }) (factsOf more)
+      none = { doubted: false, extra: Nothing, firstYear: Nothing, bpm: Nothing }
+    in
+      check "a row's marks are read after its sound or without it, and a row of another length is left out"
+        ( marksOf [] == [ none ]
+            && marksOf [ "120", "8A" ] == [ none { bpm = Just 120.0 } ]
+            && marksOf [ "suspect", "extra", "1969" ] == [ { doubted: true, extra: Just true, firstYear: Just 1969, bpm: Nothing } ]
+            && marksOf [ "120", "8A", "verified", "album", "1969" ] == [ { doubted: false, extra: Just false, firstYear: Just 1969, bpm: Just 120.0 } ]
+            && marksOf [ "\\N", "\\N", "\\N", "\\N", "\\N" ] == [ none ]
+            && marksOf [ "120" ] == []
+            && marksOf [ "120", "8A", "verified", "album" ] == []
+        )
   ]
 
 main :: Effect Unit

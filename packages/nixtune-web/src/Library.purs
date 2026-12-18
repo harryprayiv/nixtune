@@ -55,7 +55,7 @@ import Mpd (Entry(..), Song)
 import Mpd as Mpd
 import Props as Props
 import Types (Action(..), BrowseMode(..), Dest(..), Divider(..), Role(..), State, browserRef, colRef, columnsRef, headRef, tracksRef)
-import Ui (classes, cls, gradeBadge, iconSized)
+import Ui (classes, cls, gradeBadge, iconSized, placeMarks)
 import Web.Event.Event (EventType(..))
 
 -- | Everything above the browser is one strip, `libtop`: the search,
@@ -480,7 +480,7 @@ trackRow st t row s =
       else
         [ HH.span [ cls "num" ] [ HH.text (maybe "" show s.track) ]
         , body ""
-            [ HH.span [ cls "c-title" ] ([ HH.text (Mpd.songTitle s) ] <> unidentified)
+            [ HH.span [ cls "c-title" ] (placeMarks fact <> [ HH.text (Mpd.songTitle s) ] <> unidentified)
             , HH.span [ cls "c-line" ] [ HH.text (Mpd.songLine s) ]
             ]
         , HH.span [ cls "c-fmt" ] [ gradeBadge s ]
@@ -508,7 +508,7 @@ trackRow st t row s =
       ]
       [ iconSized "sm" "plus" ]
   cell p = HH.span [ cls (cellClass p), HP.style (cellStyle p) ] case p.key of
-    "title" -> [ HH.text (Mpd.songTitle s) ] <> unidentified
+    "title" -> placeMarks fact <> [ HH.text (Mpd.songTitle s) ] <> unidentified
     "format" -> [ gradeBadge s ]
     _ -> [ HH.text (Props.cell p s fact) ]
   -- What the catalog knows of this row, while the list is the

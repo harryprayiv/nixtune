@@ -80,6 +80,15 @@
 --                       lossless  1 for files of a lossless format only
 --                       identified  1 for files that carry a MusicBrainz
 --                                 recording id only
+--                       marks     1 for three more fields at the end of
+--                                 each row, after the tempo and key if
+--                                 those were asked for: the file's
+--                                 verdict (Verdict) or \N; `album` when
+--                                 it is on its album as first released,
+--                                 `extra` when a later edition added it
+--                                 (/v1/extras), \N when that is not
+--                                 known; and the year the album first
+--                                 came out
 --                       sure      1 to leave out every file the catalog
 --                                 doubts is the recording its tags say
 --                                 (the verdict `suspect`), before copies
@@ -473,15 +482,21 @@ extrasStatement =
   "select distinct f.rel from files f join tracks t on t.path = f.path\
   \ join albums a on a.mb_release_group = t.mb_release_group and a.state = 'known' and a.tracks > 0\
   \ left join pressings p on p.mb_release = lower(t.mb_release)\
-  \ where f.stage = 'probed' and f.rel in (select rel from asked) and t.track is not null\
-  \ and t.track + case\
+  \ where f.stage = 'probed' and f.rel in (select rel from asked) and t.track is not null and "
+    <> placeSql
+    <> " > a.tracks order by f.rel"
+
+-- | Where a track falls in its own edition, as SQL over a track `t` and
+-- its edition's pressing `p`, which may be missing.
+placeSql :: ByteString
+placeSql =
+  "(t.track + case\
   \ when coalesce(t.disc, 1) <= 1 then 0\
   \ when p.media is not null and coalesce(array_length(p.media, 1), 0) >= t.disc - 1\
   \ then (select coalesce(sum(m), 0) from unnest(p.media[1:t.disc - 1]) m)\
   \ else coalesce((select sum(x.top) from (select max(o.track) as top from tracks o\
   \ where o.mb_release = t.mb_release and coalesce(o.disc, 1) < t.disc group by coalesce(o.disc, 1)) x), 0)\
-  \ end > a.tracks\
-  \ order by f.rel"
+  \ end)"
 
 -- | A query, as read from a request's body.
 data Query = Query
@@ -505,6 +520,9 @@ data Query = Query
   -- ^ in what the result must be like the `like` file: names from
   -- `likenesses`. Empty when the request named no such file.
   , withSound :: !Bool
+  , withMarks :: !Bool
+  -- ^ each row ends with the catalog's marks on the file: its verdict,
+  -- whether it is on its album as first released, and that year
   -- ^ each row ends with the tempo and the place on the wheel
   , sortBy :: !ByteString
   , descending :: !Bool
@@ -536,6 +554,7 @@ readQuery body =
     , tempo = (beats "bpm_from", beats "bpm_to")
     , likeBy = if any ((== "like") . fst) pairs then [ v | v <- likenesses, ("by", v) `elem` pairs ] else []
     , withSound = lookup "sound" pairs == Just "1"
+    , withMarks = lookup "marks" pairs == Just "1"
     , sortBy = case lookup "sort" pairs of
         Just k | k `elem` map fst sortKeys -> k
         _ -> "path"
@@ -731,8 +750,8 @@ resultStatement table qid q =
 -- tempo and the key, and the window. What is shown of each file is
 -- read now, from the catalog's own tables, by the path the result
 -- holds; only which files, and in what order, is the result's.
-windowStatement :: ByteString -> Int -> Int -> Bool -> Int -> Int -> ByteString
-windowStatement table qid total sound from count =
+windowStatement :: ByteString -> Int -> Int -> Bool -> Bool -> Int -> Int -> ByteString
+windowStatement table qid total sound marks from count =
   "select f.rel, t.audio_id, t.title, t.artist, t.album_artist, t.album, t.date, t.original_date, t.genre, t.disc, t.track, t.duration_ms,\
   \ t.codec, t.sample_rate, t.bits, t.channels, t.bit_rate, f.size, extract(epoch from f.first_seen)::bigint,\
   \ case when t.mb_recording is null then 0 else 1 end,\
@@ -740,10 +759,21 @@ windowStatement table qid total sound from count =
   \ r.copies, "
     <> B.pack (show total)
     <> (if sound then ", round(s.bpm::numeric, 1), s.camelot" else "")
+    <> ( if marks
+           then ", v.verdict, case when a.tracks is null or t.track is null then null when " <> placeSql <> " > a.tracks then 'extra' else 'album' end, a.first_year"
+           else ""
+       )
     <> " from "
     <> table
     <> " r join tracks t on t.path = r.path join files f on f.path = r.path"
     <> (if sound then " left join sound s on s.audio_id = t.audio_id and s.state = 'analysed'" else "")
+    <> ( if marks
+           then
+             " left join verdicts v on v.path = t.path\
+             \ left join albums a on a.mb_release_group = t.mb_release_group and a.state = 'known' and a.tracks > 0\
+             \ left join pressings p on p.mb_release = lower(t.mb_release)"
+           else ""
+       )
     <> " where r.qid = "
     <> B.pack (show qid)
     <> " and r.ord >= "
@@ -785,10 +815,10 @@ queried q se
       named db q
       exec db (resultStatement "scratch" 0 q)
       total <- counted db "scratch" 0
-      rows db (windowStatement "scratch" 0 total (withSound q) (offset q) (limit q))
+      rows db (windowStatement "scratch" 0 total (withSound q) (withMarks q) (offset q) (limit q))
   | otherwise = do
       h <- resultOf q se
-      rows (sDb se) (windowStatement "result" (hId h) (hTotal h) (withSound q) (offset q) (limit q))
+      rows (sDb se) (windowStatement "result" (hId h) (hTotal h) (withSound q) (withMarks q) (offset q) (limit q))
 
 -- | Put the names and values a request sent where a statement reads
 -- them.

@@ -262,6 +262,15 @@ type Fact =
   -- Camelot wheel (8A, 11B).
   , bpm :: Maybe Number
   , key :: Maybe String
+  -- The catalog's marks on the file (`marks`), where it has any.
+  -- `doubted`: a witness disagrees that the file is the recording its
+  -- tags say (the verdict `suspect`). `extra`: true when a later
+  -- edition added the track to its album, false when it is on the
+  -- album as first released, nothing when the catalog cannot say.
+  -- `firstYear`: the year the album first came out.
+  , doubted :: Boolean
+  , extra :: Maybe Boolean
+  , firstYear :: Maybe Int
   }
 
 -- | An order: one of the names the catalog sorts by (a Prop's `sort`), and
@@ -302,6 +311,9 @@ queryBody w =
         -- catalog older than the analysis does not know the line and
         -- leaves them off, which `parseQuery` reads as not analysed.
         <> [ "sound\t1" ]
+        -- And for the catalog's marks on each file, after those. A
+        -- catalog older than the marks leaves them off too.
+        <> [ "marks\t1" ]
         <> [ "offset\t" <> show w.from, "limit\t" <> show w.want ]
     )
   where
@@ -323,7 +335,7 @@ queryRaw path body = map (map parseQuery) (post (path <> "/v1/query") body)
 about :: String -> Array String -> Aff (Maybe (Array { file :: String, fact :: Fact }))
 about path files =
   map (map \page -> Array.zipWith (\s f -> { file: s.file, fact: f }) page.songs page.facts)
-    (queryRaw path (joinWith "\n" (map (\f -> "file\t" <> copied f) files <> [ "every\t1", "sound\t1", "offset\t0", "limit\t" <> show (Array.length files) ])))
+    (queryRaw path (joinWith "\n" (map (\f -> "file\t" <> copied f) files <> [ "every\t1", "sound\t1", "marks\t1", "offset\t0", "limit\t" <> show (Array.length files) ])))
 
 -- | A value as COPY's text format has it, which is what the catalog
 -- | reads a line of a request as.
@@ -337,7 +349,10 @@ copied =
 -- | The reply: a line a row, twenty three fields between tabs, in the
 -- | catalog's order, which is kept. The twenty third field of every row
 -- | is the size of the whole result. A request that asked for them
--- | (`sound`) has two more after it, the tempo and the key. A line of
+-- | (`sound`) has two more after it, the tempo and the key, and one
+-- | that asked for the catalog's marks (`marks`) three more after
+-- | those: the verdict, `album` or `extra`, and the year the album
+-- | first came out. So a row has 23 fields, or 25, 26 or 28. A line of
 -- | another shape is left out.
 parseQuery :: String -> Page
 parseQuery body =
@@ -354,7 +369,13 @@ parseQuery body =
     in
       shaped (Array.take 23 fields) (Array.drop 23 fields)
   shaped fields more = case fields of
-    [ Just file, _, title, artist, albumArtist, album, date, originalDate, genre, disc, track, ms, codec, rate, bits, _, bitrate, size, added, identified, composer, copies, total ] | Array.length more == 0 || Array.length more == 2 ->
+    [ Just file, _, title, artist, albumArtist, album, date, originalDate, genre, disc, track, ms, codec, rate, bits, _, bitrate, size, added, identified, composer, copies, total ] | Array.elem (Array.length more) [ 0, 2, 3, 5 ] ->
+      let
+        -- Two fields of sound when there are two or five, and three
+        -- of marks when there are three or five.
+        heard = if Array.length more == 2 || Array.length more == 5 then Array.take 2 more else []
+        marked = if Array.length more == 3 || Array.length more == 5 then Array.drop (Array.length more - 3) more else []
+      in
       Just
         { total: int total
         , song:
@@ -388,8 +409,14 @@ parseQuery body =
             , added: int added
             , identified: identified == Just "1"
             , copies: fromMaybe 1 (int copies)
-            , bpm: join (Array.index more 0) >>= Number.fromString
-            , key: join (Array.index more 1)
+            , bpm: join (Array.index heard 0) >>= Number.fromString
+            , key: join (Array.index heard 1)
+            , doubted: join (Array.index marked 0) == Just "suspect"
+            , extra: case join (Array.index marked 1) of
+                Just "extra" -> Just true
+                Just "album" -> Just false
+                _ -> Nothing
+            , firstYear: int (join (Array.index marked 2))
             }
         }
     _ -> Nothing

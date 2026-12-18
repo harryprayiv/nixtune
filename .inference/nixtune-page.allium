@@ -4693,6 +4693,54 @@ deferred Nixtune.system             -- see: nixtune.allium
 --   and two of a box's second disc send the two CD tracks and say "2
 --   tracks were left out"; the two box tracks alone are both sent and
 --   nothing is said of it).
+--
+-- P92  A row says what the catalog knows of it, and no row carries a
+--      light without a key (2026-12-17). Built. Seen in a browser
+--      against a pretend catalog; not yet used on a player.
+--   WHY. The owner asked for a clear way to tell tracks from the
+--   original release from the ones a later edition added, "maybe an
+--   icon", and said of the rows: "there is a led light on some items in
+--   playlists. I have no idea what it means."
+--   a. THE MARKS. Every question the page puts to /v1/query carries
+--      `marks 1` (nixtune-catalog.allium rule ApiQueryMarks), so a
+--      row's facts (Facts) hold whether the file is doubted, whether it
+--      is on its album as first released or added later, and the year
+--      of that first release.
+--   b. Before a track's title, in the queue, an open playlist and the
+--      Library's table and list (Ui.placeMarks):
+--        a disc with a plus, amber   added by a later edition
+--        a question mark, red        the catalog doubts the file
+--      Before the title, so a title cut short does not take them.
+--      Resting a pointer on one says it in words, with the year.
+--   c. A TRACK ON THE ALBUM AS FIRST RELEASED HAS NO MARK. It was drawn
+--      with a small disc at first. At a row's size that was a grey dot
+--      on nearly every row, which is the complaint this answers.
+--      Absence of a mark does not prove the track is on the original
+--      album: a file the catalog has no album for (no release group, no
+--      track number, MusicBrainz not asked yet) has none either.
+--   d. THE TWO LIGHTS THAT WERE ON ROWS, BOTH REMOVED.
+--      The lamp on a format badge of a lossless file beyond CD
+--      resolution (.fmt.hires::before, plate.css). The badge now shows
+--      its figures on every lossless file (FLAC 16/44.1, FLAC 24/96)
+--      and the figures are amber beyond CD resolution.
+--      The round light before a key chip, lit when the track's key
+--      mixes with the track above. It is now an arrow
+--      pointing up at that track, full for the same key, its relative
+--      or one step, fainter for a diagonal or a lift, and nothing where
+--      the keys do not mix. The hollow ring for "does not mix" is gone;
+--      its tooltip is still on the empty place.
+--   e. THE KEY. Under the queue and under an open playlist is a line
+--      that shows each of the four and says what it is (Ui.glyphKey),
+--      because a finger cannot rest on a glyph to be told. The Library
+--      has no such line yet.
+--   Tried 2026-12-17: the page compiles with no warnings; the core's
+--   cases pass, one new (a row's marks read with and without its sound,
+--   five nulls as nothing said, a row of 24 or 27 fields left out), and
+--   that case failed when its expectation was made wrong. Looked at in
+--   Chrome at 390 and 1280 wide against a pretend catalog: both marks
+--   before titles, arrows before key chips, no lamp on a badge, the key
+--   under the list, rows the heights they were (52 and 48).
+--   Not seen: against the real catalog, or on a player.
 
 
 --

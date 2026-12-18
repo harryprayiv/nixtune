@@ -230,8 +230,9 @@ button:disabled { opacity: .45; cursor: default; }
 /* The depth and rate after the container's name. Where the row is
    narrow they are kept only for a file beyond CD resolution, which is
    the case where they say something the name does not. */
-.fmt .figs { display: none; margin-left: .35em; font-weight: 400; }
-.fmt.hires .figs { display: inline; }
+/* The figures, depth over rate, on every lossless badge: FLAC 16/44.1
+   beside FLAC 24/96 says which is which without a key to read it by. */
+.fmt .figs { display: inline; margin-left: .35em; font-weight: 400; }
 .fmt.hires { background: color-mix(in srgb, var(--hires) 24%, transparent); color: var(--hires); border: 1px solid color-mix(in srgb, var(--hires) 55%, transparent); }
 .fmt.lossless { background: color-mix(in srgb, var(--ok) 22%, transparent); color: var(--ok); border: 1px solid color-mix(in srgb, var(--ok) 45%, transparent); }
 .fmt.lossy { color: var(--muted); border: 1px solid var(--line); }

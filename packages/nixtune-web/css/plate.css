@@ -33,20 +33,25 @@ body { background: var(--tui-desk); font-feature-settings: "tnum"; }
 .panehead .i { display: none; }
 .panesub, .note, .empty { color: var(--tui-ink-2); }
 
+/* A file's format carries no lamp. It had one when the file was beyond
+   CD resolution, and a light on some rows of a playlist with nothing
+   to say what it was for read as a state of the row. A lamp on this
+   plate is a state: on, saved, armed, wrong. What a file is, is said
+   in its badge, by its figures and its colour. */
 /* LAMPS. A small round cap. Unlit it is still there, as a dark cap.
    Lit it is the only thing on the plate that glows. */
-.dot, .lamp, .panetitle::before, .sw::after, .pb-level .mute::after, .mode.on::after, .mode.clear.armed::after, .tab::before, .savedchip::before, .tag.focus::before, .fmt.hires::before, .error::before, .reset.live::after {
+.dot, .lamp, .panetitle::before, .sw::after, .pb-level .mute::after, .mode.on::after, .mode.clear.armed::after, .tab::before, .savedchip::before, .tag.focus::before, .error::before, .reset.live::after {
   content: ""; display: inline-block; flex: none; width: .42rem; height: .42rem; border-radius: 50%;
   background: color-mix(in oklab, var(--tui-well) 70%, var(--tui-ink-3));
   box-shadow: inset 0 1px 1px rgb(var(--tui-sh) / .6), 0 1px 0 var(--tui-hl);
 }
 .dot { animation: none; }
 .dot.on, .panetitle::before, .sw.on::after, .mode.on::after, .tag.focus::before { background: var(--tui-green); box-shadow: 0 0 6px color-mix(in oklab, var(--tui-green) 75%, transparent), inset 0 1px 1px rgb(255 255 255 / .45); }
-.dot.wait, .pane-saved .panetitle::before, .tab.current::before, .savedchip::before, .fmt.hires::before, .reset.live::after { background: var(--tui-amber); box-shadow: 0 0 6px color-mix(in oklab, var(--tui-amber) 75%, transparent), inset 0 1px 1px rgb(255 255 255 / .45); }
+.dot.wait, .pane-saved .panetitle::before, .tab.current::before, .savedchip::before, .reset.live::after { background: var(--tui-amber); box-shadow: 0 0 6px color-mix(in oklab, var(--tui-amber) 75%, transparent), inset 0 1px 1px rgb(255 255 255 / .45); }
 .dot.off, .pb-level .mute.on::after, .mode.clear.armed::after, .error::before { background: var(--tui-red); box-shadow: 0 0 6px color-mix(in oklab, var(--tui-red) 75%, transparent), inset 0 1px 1px rgb(255 255 255 / .45); }
 @keyframes blink { 50% { opacity: .25; } }
 .dot.wait, .mode.clear.armed::after { animation: blink 1s steps(2, jump-none) infinite; }
-.panetitle::before, .savedchip::before, .tag.focus::before, .fmt.hires::before, .error::before { margin-right: .5em; vertical-align: .08em; }
+.panetitle::before, .savedchip::before, .tag.focus::before, .error::before { margin-right: .5em; vertical-align: .08em; }
 .mode.on::after, .mode.clear.armed::after, .reset.live::after { margin-left: .55em; vertical-align: .1em; }
 
 /* KEYS. A cap on a skirt, lit on its top edge. Pressed or latched it
@@ -174,7 +179,9 @@ input::placeholder { color: var(--tui-ink-3); }
 /* What a file is: printing. A file beyond CD resolution has an amber
    lamp beside it; a lossy one is printed fainter. */
 .fmt, .fmt.lossless, .fmt.hires, .fmt.rate, .playerbar .fmt { background: transparent; border: 0; border-radius: 0; padding: 0; font-family: var(--mono); letter-spacing: .04em; color: var(--tui-ink-2); text-shadow: none; }
-.fmt.lossless, .fmt.hires { color: var(--tui-ink); }
+.fmt.lossless { color: var(--tui-ink); }
+/* Beyond CD resolution: the figures in the plate's amber. */
+.fmt.hires { color: var(--tui-amber); }
 .fmt.lossy { color: var(--tui-ink-3); border: 0; }
 .pb-now .fmts { gap: .6rem; }
 .jacket .label.blank { background: var(--tui-ink-3); }

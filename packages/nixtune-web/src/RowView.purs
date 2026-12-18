@@ -34,7 +34,8 @@ import Halogen.HTML.Events as HE
 import Halogen.HTML.Properties as HP
 import Marks as Marks
 import Types (Action(..), State)
-import Ui (classes, cls, icon, iconSized)
+import Canon (Fact)
+import Ui (classes, cls, icon, iconSized, placeMarks)
 import Wheel as Wheel
 import WheelView as WheelView
 
@@ -66,9 +67,14 @@ body i = HH.div [ cls "grow words", HP.style "cursor:default;min-width:0", HE.on
 -- | the screen, breaking a long title in the middle of a word.
 -- |
 -- | `extra` is anything more to say on the second line: who added it.
-words :: forall w i. Song -> String -> Array (HH.HTML w i)
-words s extra =
-  [ HH.div [ cls "title", HP.title title ] [ HH.text title ]
+-- |
+-- | Before the title are the catalog's marks on the file, where it has
+-- | any (Ui.placeMarks): on the album as first released, added by a
+-- | later edition, doubted. Before, so a long title cut short does not
+-- | take them with it.
+words :: forall w i. Maybe Fact -> Song -> String -> Array (HH.HTML w i)
+words fact s extra =
+  [ HH.div [ cls "title", HP.title title ] (placeMarks fact <> [ HH.text title ])
   , HH.div [ cls "line" ] [ HH.text (joinWith " · " (Array.filter (_ /= "") [ Mpd.songLine s, extra ])) ]
   , HH.div [ cls "c-artist", HP.title artist ] [ HH.text artist ]
   , HH.div [ cls "c-album", HP.title album ] [ HH.text album ]
@@ -80,10 +86,10 @@ words s extra =
 
 -- | A row's tempo and key, as the catalog has them (Facts), when it
 -- | does. The key is a chip in its colour on the Camelot wheel. Before
--- | it is a mark that is lit when this track's key mixes with the key
--- | of the track above it (`before`, when there is one): the same key,
--- | its relative, or one place round the wheel. A run of lit marks down
--- | a queue is a run of changes that blend.
+-- | it is an arrow up when this track's key mixes with the key of the
+-- | track above it (`before`, when there is one): the same key, its
+-- | relative, or one place round the wheel. A run of arrows down a
+-- | queue is a run of changes that blend.
 -- |
 -- | The two cells are always there, empty when nothing is known, so the
 -- | columns of every row line up.
@@ -98,7 +104,12 @@ sound st before s =
                 [ classes ([ "mix" ] <> mixed)
                 , HP.title (maybe "" (\b -> "From the track above: " <> Wheel.blendWords b) how)
                 ]
-                []
+                -- An arrow up to the row above when the two keys go
+                -- together, fainter for the looser ways, and nothing
+                -- when they do not. It was a small round light, lit or
+                -- dim or hollow, and a light says nothing of what it
+                -- is for.
+                (if Array.elem "off" mixed || Array.null mixed then [] else [ icon "keyfit" ])
             , WheelView.keyChip k ("Key: " <> Wheel.label k <> ", " <> Wheel.name k)
             ]
       )

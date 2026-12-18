@@ -25,12 +25,13 @@ import Halogen.HTML as HH
 import Halogen.HTML.Events as HE
 import Halogen.HTML.Properties as HP
 import Marks as Marks
+import Facts as Facts
 import Mpd as Mpd
 import Reorder (drawn, lifted, rowRef, rowStyle)
 import RowView as RowView
 import Rule as Rule
 import Types (Action(..), PlArm(..), QueuePane(..), State)
-import Ui (classes, cls, gradeBadge, icon, iconSized)
+import Ui (classes, cls, glyphKey, gradeBadge, icon, iconSized)
 import Web.Event.Event (EventType(..))
 
 -- | Queue or Playlists, with whatever else belongs on that row after it.
@@ -189,6 +190,7 @@ editView st name =
         else
           HH.ul [ classes ([ "list" ] <> (if st.drag /= Nothing then [ "dragging" ] else [])) ] (Array.mapWithIndex row st.plSongs)
       ]
+    <> (if null st.plSongs then [] else [ glyphKey ])
   where
   tally n = if n == 1 then "1 track" else show n <> " tracks"
   -- A playlist made from a rule says so, and can be made again from it
@@ -229,7 +231,7 @@ editView st name =
           ]
           [ icon "grip" ]
       , RowView.tick st i
-      , RowView.body i (RowView.words s "")
+      , RowView.body i (RowView.words (Facts.factOf st s.file) s "")
       , gradeBadge s
       , HH.span [ cls "time" ] [ HH.text (if s.duration > 0.0 then Mpd.clock s.duration else "") ]
       , HH.button [ cls "ghost icon-btn", HP.title "Remove from this playlist", HE.onClick \_ -> PlRemove i ] [ iconSized "sm" "x" ]

@@ -22,6 +22,7 @@ import Led (ledMorphWrapped, ledTextWrapped)
 import Library (libraryView)
 import Marks as Marks
 import Mpd (PlayState(..))
+import Facts as Facts
 import Mpd as Mpd
 import Near as Near
 import NowView (nowInfo)
@@ -46,7 +47,7 @@ import Types
   , vetoLimit
   , votersAgainst
   )
-import Ui (classes, cls, gradeBadge, icon, iconSized)
+import Ui (classes, cls, glyphKey, gradeBadge, icon, iconSized)
 import Web.Event.Event (EventType(..))
 
 render :: forall m. State -> H.ComponentHTML Action () m
@@ -275,7 +276,7 @@ queueView st = case st.role, st.pane of
                 <> youtubeForm st
                 <> PlaylistView.saveForm st
                 <> (if null st.queue then [] else [ RowView.bulk st (length st.queue) true ])
-                <> [ queueList ]
+                <> [ queueList ] <> key
             )
         ]
     ]
@@ -286,7 +287,9 @@ queueView st = case st.role, st.pane of
       else HH.text ""
     , queueList
     ]
+      <> key
   where
+  key = if null st.queue then [] else [ glyphKey ]
   pane kind = HH.div [ classes [ "pane", "pane-" <> kind ] ]
   queueList =
     if null st.queue then HH.p [ cls "empty" ] [ HH.text "The queue is empty. Add something from the library or pick a station." ]
@@ -416,7 +419,7 @@ queueView st = case st.role, st.pane of
     rowBody =
       if st.role == Host then RowView.body i rowInner
       else HH.div [ cls "grow words" ] rowInner
-    rowInner = RowView.words s (maybe "" (\w -> "added by " <> w) (whoAdded st s.file))
+    rowInner = RowView.words (Facts.factOf st s.file) s (maybe "" (\w -> "added by " <> w) (whoAdded st s.file))
 
 -- | A sound's loudness, 0 to 1, as its fade has brought it: equal power,
 -- | as the deck crossfades.

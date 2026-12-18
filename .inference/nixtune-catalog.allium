@@ -862,6 +862,39 @@ rule ApiSuspect {
         -- requests one held result.
 }
 
+rule ApiQueryMarks {
+    -- Added 2026-12-17.
+    when: HttpRequest(POST, "/v1/query", body) where Line(body, "marks", "1")
+    requires: config.api_enable
+    ensures:
+        each row of the reply ends with three more fields, after the two
+        of `sound 1` when those were asked for too:
+            Verdict(file).verdict or null,
+            null where Album(track.mb_release_group).state != known or track.track = null,
+                else "extra" where Place(track) > Album(track.mb_release_group).tracks,
+                else "album",
+            Album(track.mb_release_group).first_year or null
+
+    @guidance
+        -- So a row has 23 fields, 25 with sound, 26 with marks, 28 with
+        -- both. Place and its limits are rule ApiExtras's, and the two
+        -- agree: a row marked "extra" here is a line of /v1/extras.
+        -- The marks are of the rows shown. They are not part of what
+        -- makes two requests one held result, so they change neither
+        -- which rows nor their order, and any value but 1 is no marks.
+        -- A page from before this does not ask and gets the rows it
+        -- always got. A catalog from before this ignores the line, and
+        -- the page reads rows without marks as rows with nothing said.
+        -- Tried 2026-12-17 with the real api over HTTP against
+        -- PostgreSQL 16 and the nine files of the album rig: without
+        -- `marks` every row has 23 fields; with it 26, and the four
+        -- marked "extra" are the four /v1/extras names (both files of
+        -- the box's second disc, the reissue's track 4, the unlisted
+        -- edition's second disc), the other five "album", all with
+        -- 1969; with `sound 1` as well, 28. 178 tests pass, no warnings
+        -- (GHC 9.4.7). Not seen: on blade.
+}
+
 rule ApiQuery {
     when: HttpRequest(POST, "/v1/query", body)
     requires: config.api_enable
@@ -1214,9 +1247,10 @@ invariant TheApiOnlyReads {
 -- KnownIssue verdicts_are_partly_used_by_the_page
 --   Changed 2026-12-17. Album order (Kissaten mode) leaves out the
 --   files the catalog doubts, and a smart playlist asks for none of
---   them (rule ApiSuspect; nixtune-page.allium P90). NOT built: a mark
---   on a doubted row in the Library and the queue, the reasons shown in
---   the page, and a way to list only the doubted files there. A track
+--   them (rule ApiSuspect; nixtune-page.allium P90). A doubted row is
+--   marked in the queue, an open playlist and the Library (rule
+--   ApiQueryMarks; nixtune-page.allium P92). NOT built: the reasons
+--   shown in the page, and a way to list only the doubted files there. A track
 --   added by hand from the Library, or a whole filter sent to MPD with
 --   Kissaten mode off, is not checked. The reasons are read with
 --   `nixtune-catalog suspects`.

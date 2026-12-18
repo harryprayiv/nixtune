@@ -163,7 +163,7 @@ body r want =
         <> flag "desc" r.desc
         -- Each row ends with its tempo and its key, which the builder
         -- shows beside the track and counts on the wheel.
-        <> [ "sound\t1" ]
+        <> [ "sound\t1", "marks\t1" ]
         <> [ "offset\t0", "limit\t" <> show (min want (wanted r)) ]
     )
   where

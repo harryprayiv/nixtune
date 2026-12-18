@@ -4,7 +4,8 @@ module Ui where
 
 import Prelude
 
-import Data.Maybe (Maybe(..))
+import Canon (Fact)
+import Data.Maybe (Maybe(..), maybe)
 import Halogen.HTML as HH
 import Halogen.HTML.Properties as HP
 import Mpd (Quality(..), Song)
@@ -25,6 +26,47 @@ cls = HP.class_ <<< HH.ClassName
 
 classes :: forall r i. Array String -> HP.IProp (class :: String | r) i
 classes = HP.classes <<< map HH.ClassName
+
+-- | The catalog's marks on a track, as small glyphs before its title,
+-- | each with what it means in words for a pointer that rests on it:
+-- |
+-- |   a disc and a +   something a later edition added to the album: a
+-- |                    session take, a demo, a bonus track
+-- |   a ?              the catalog doubts the file is the recording its
+-- |                    tags say
+-- |
+-- | A track on its album as the album first came out has no mark. It
+-- | had a small disc at first, which at this size was a grey dot on
+-- | nearly every row, and a mark on nearly every row marks nothing.
+-- | `glyphKey` says the same under a list, for a finger.
+placeMarks :: forall w i. Maybe Fact -> Array (HH.HTML w i)
+placeMarks = case _ of
+  Nothing -> []
+  Just f ->
+    ( if f.doubted then [ mark "doubt" "The catalog doubts this file is the recording its tags say. Kissaten mode and smart playlists leave it out." ]
+      else []
+    )
+      <> case f.extra of
+        Just true -> [ mark "extra" ("Not on the album as it first came out" <> year f <> ": a take, a demo or a bonus track from a later edition. Kissaten mode leaves it out of the album.") ]
+        _ -> []
+  where
+  year f = maybe "" (\y -> " in " <> show y) f.firstYear
+  mark kind words = HH.span [ classes [ "place", kind ], HP.title words ] [ icon kind ]
+
+-- | What the small glyphs on a row mean, in a line under a list of
+-- | rows. A pointer that rests on a glyph is told; a finger is not, and
+-- | a glyph nobody can ask about is a light on some rows for no reason
+-- | anybody can see.
+glyphKey :: forall w i. HH.HTML w i
+glyphKey =
+  HH.p [ cls "glyphkey" ]
+    [ entry (HH.span [ classes [ "mix", "on" ] ] [ icon "keyfit" ]) "its key goes with the track above"
+    , entry (HH.span [ classes [ "place", "extra" ] ] [ icon "extra" ]) "added by a later edition, not on the album as first released"
+    , entry (HH.span [ classes [ "place", "doubt" ] ] [ icon "doubt" ]) "the catalog doubts it is the recording its tags say"
+    , entry (HH.span [ classes [ "fmt", "hires" ] ] [ HH.text "24/96" ]) "amber figures: beyond CD resolution"
+    ]
+  where
+  entry glyph words = HH.span [ cls "entry" ] [ glyph, HH.text words ]
 
 -- | What a track is: its container, and for a lossless file the depth
 -- | and rate MPD read from it, "FLAC 24/96". Three colours carry the

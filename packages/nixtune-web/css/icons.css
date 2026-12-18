@@ -25,12 +25,22 @@
 .i-grip { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23000'%3E%3Ccircle cx='9' cy='6' r='1.7'/%3E%3Ccircle cx='15' cy='6' r='1.7'/%3E%3Ccircle cx='9' cy='12' r='1.7'/%3E%3Ccircle cx='15' cy='12' r='1.7'/%3E%3Ccircle cx='9' cy='18' r='1.7'/%3E%3Ccircle cx='15' cy='18' r='1.7'/%3E%3C/svg%3E"); }
 .i-folder { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linejoin='round'%3E%3Cpath d='M3 6.5h6l2 2.5h10v9.5H3z'/%3E%3C/svg%3E"); }
 .i-disc { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Ccircle cx='12' cy='12' r='1.6' fill='%23000'/%3E%3C/svg%3E"); }
-.i-album { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Ccircle cx='12' cy='12' r='2.8'/%3E%3Cpath d='M12 6.2a5.8 5.8 0 0 1 5.8 5.8'/%3E%3C/svg%3E"); }
+.i-keyfit { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 20.5V5'/%3E%3Cpath d='M5.5 11.5L12 5l6.5 6.5'/%3E%3C/svg%3E"); }
 .i-shuffle { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 7h3c4 0 5 10 9 10h5.5M17.5 14l3 3-3 3'/%3E%3Cpath d='M3 17h3c1.3 0 2.3-1 3.1-2.3M12.2 9.3C13 8 14 7 15 7h5.5M17.5 4l3 3-3 3'/%3E%3C/svg%3E"); }
 .i-repeat { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 11.5V10a4 4 0 0 1 4-4h11.5M16.5 3l3 3-3 3'/%3E%3Cpath d='M20 12.5V14a4 4 0 0 1-4 4H4.5M7.5 21l-3-3 3-3'/%3E%3C/svg%3E"); }
 .i-single { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 11.5V10a4 4 0 0 1 4-4h11.5M16.5 3l3 3-3 3'/%3E%3Cpath d='M20 12.5V14a4 4 0 0 1-4 4H4.5M7.5 21l-3-3 3-3'/%3E%3Cpath d='M11 10.6l1.6-1v5.2'/%3E%3C/svg%3E"); }
 .i-lock { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='5' y='10.5' width='14' height='10' rx='2' fill='%23000'/%3E%3Cpath d='M8 10.5V7.5a4 4 0 0 1 8 0v3'/%3E%3C/svg%3E"); }
 .i-unlock { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='5' y='10.5' width='14' height='10' rx='2'/%3E%3Cpath d='M8 10.5V7.5a4 4 0 0 1 7.6-1.7'/%3E%3C/svg%3E"); }
+.i-album { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2'%3E%3Ccircle cx='12' cy='12' r='8.5' fill='%23000'/%3E%3Ccircle cx='12' cy='12' r='2.2' fill='%23fff' stroke='none'/%3E%3C/svg%3E"); }
+.i-extra { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.2' stroke-linecap='round'%3E%3Ccircle cx='10' cy='13' r='7'/%3E%3Ccircle cx='10' cy='13' r='1.4' fill='%23000'/%3E%3Cpath d='M19 2.5v6M16 5.5h6'/%3E%3C/svg%3E"); }
+.i-doubt { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 8.5a4 4 0 1 1 6.2 3.3c-1.4 1-2.2 1.800-2.200 3.700'/%3E%3Ccircle cx='12' cy='19.800' r='1.300' fill='%23000' stroke='none'/%3E%3C/svg%3E"); }
+/* The catalog's marks before a track's title (Ui.placeMarks): a disc
+   with a plus for what a later edition added, a question mark for a
+   file the catalog doubts. */
+.place { display: inline-block; vertical-align: -0.1em; margin-right: .35em; line-height: 1; cursor: help; }
+.place .i { width: .82em; height: .82em; display: inline-block; }
+.place.extra { color: var(--tui-amber, var(--hires)); }
+.place.doubt { color: var(--tui-red, var(--danger, #c33)); }
 .i-locate { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='12' cy='12' r='6.5'/%3E%3Ccircle cx='12' cy='12' r='1.8' fill='%23000'/%3E%3Cpath d='M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3'/%3E%3C/svg%3E"); }
 /* The queue's Now playing key: the glyph and its word, apart. */
 .toplaying { gap: .4rem; }
@@ -97,3 +107,8 @@
 .crumbs { display: flex; flex-wrap: wrap; gap: .25rem; align-items: center; }
 .crumb { background: transparent; border-color: transparent; color: var(--accent); padding: .25rem .4rem; }
 .crumb + .crumb::before { content: "/"; color: var(--muted); margin-right: .4rem; }
+/* The key to the glyphs, under a list of rows (Ui.glyphKey). */
+.glyphkey { display: flex; flex-wrap: wrap; gap: .3rem 1.1rem; margin: .7rem 0 0; font-size: .72rem; line-height: 1.4; color: var(--tui-ink-3, var(--muted)); }
+.glyphkey .entry { display: inline-flex; align-items: center; gap: .35rem; }
+.glyphkey .place { margin-right: 0; cursor: default; }
+.glyphkey .fmt { font-size: .68rem; }
