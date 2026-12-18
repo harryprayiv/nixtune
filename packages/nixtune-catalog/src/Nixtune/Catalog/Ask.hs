@@ -41,13 +41,21 @@ module Nixtune.Catalog.Ask
   , again
   , busy
   , busyWaits
+  , Pressing (..)
+  , Album (..)
+  , pressingsUrl
+  , pressingsFrom
+  , firstPressed
+  , askAlbum
   ) where
 
 import Control.Concurrent (threadDelay)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as B
 import Data.Char (isHexDigit, toLower)
+import Data.List (group, sort, sortOn)
 import Data.Maybe (mapMaybe)
+import Data.Ord (Down (..))
 import Nixtune.Catalog.Child (capture)
 import Nixtune.Catalog.Json (Value (..))
 import Nixtune.Catalog.Json qualified as Json
@@ -261,6 +269,139 @@ busyWaits = [ 2, 4, 8, 16, 32 ]
 -- recording" is an answer and is not asked again.
 askRecordingAgain :: [Int] -> Curl -> String -> IO (Either String (Maybe Recording))
 askRecordingAgain waits curl address = again waits (askRecording curl address)
+
+-- ---------------------------------------------------------------------
+-- An album as it was first released
+--
+-- MusicBrainz keeps every edition of an album under one release group:
+-- the LP of 1969, the CD of 1987, the remaster, and the box of 2019
+-- whose second and third discs are session takes and demos. A file
+-- from any of them carries the group's id and the album's name. So
+-- "every track of Abbey Road" is forty tracks where the record has
+-- seventeen.
+--
+-- What the record has is how many tracks it had when it first came
+-- out. A later edition nearly always starts with those, in that order,
+-- and puts what it adds after them: at the end of the disc, or on
+-- discs of their own. So a track is on the album proper when it falls
+-- within that many, counting through its own edition's discs.
+--
+-- One question to MusicBrainz gives both halves: every release in the
+-- group, each with its date, whether it is official, and how many
+-- tracks each of its discs has.
+
+-- | One release of a group, as far as this needs it.
+data Pressing = Pressing
+  { pId :: !ByteString
+  , pDate :: !ByteString
+  -- ^ "1969-09-26", "1969", or empty
+  , pOfficial :: !Bool
+  , pMedia :: ![Int]
+  -- ^ how many tracks each disc has, in order
+  }
+  deriving stock (Eq, Show)
+
+-- | What is kept about a release group.
+data Album = Album
+  { aYear :: !(Maybe Int)
+  -- ^ the year it first came out
+  , aTracks :: !(Maybe Int)
+  -- ^ how many tracks it had then
+  , aPressings :: ![Pressing]
+  }
+  deriving stock (Eq, Show)
+
+-- | Where a group's releases are asked for, a hundred at a time.
+pressingsUrl :: ByteString -> Int -> Maybe String
+pressingsUrl ident from
+  | shaped ident =
+      Just ("https://musicbrainz.org/ws/2/release?release-group=" <> B.unpack (B.map toLower ident) <> "&inc=media&limit=100&offset=" <> show (max 0 from) <> "&fmt=json")
+  | otherwise = Nothing
+
+-- | One page of a group's releases read: how many there are in all,
+-- and the ones on this page. A group MusicBrainz does not know is
+-- `Nothing`.
+pressingsFrom :: ByteString -> Either String (Maybe (Int, [Pressing]))
+pressingsFrom out = case numbered out of
+  (body, Just 200) -> case Json.parse body of
+    Nothing -> Left "MusicBrainz's answer is not JSON"
+    Just doc -> case Json.at [ "releases" ] doc of
+      Just (Array rs) -> Right (Just (maybe (length rs) round (Json.at [ "release-count" ] doc >>= Json.number), mapMaybe pressing rs))
+      _ -> Left "MusicBrainz's answer lists no releases"
+  (_, Just n)
+    | n == 404 || n == 400 -> Right Nothing
+    | n == 503 || n == 429 -> Left busy
+    | otherwise -> Left ("MusicBrainz answered " <> show n)
+  (_, Nothing) -> Left "MusicBrainz gave no answer"
+  where
+    pressing r = do
+      ident <- Json.at [ "id" ] r >>= Json.text
+      let media = case Json.at [ "media" ] r of
+            Just (Array ms) -> [ maybe 0 round (Json.at [ "track-count" ] m >>= Json.number) | m <- sortOn place ms ]
+            _ -> []
+          place m = maybe (0 :: Int) round (Json.at [ "position" ] m >>= Json.number)
+      pure
+        Pressing
+          { pId = B.map toLower ident
+          , pDate = maybe "" id (Json.at [ "date" ] r >>= Json.text)
+          , pOfficial = (Json.at [ "status" ] r >>= Json.text) == Just "Official"
+          , pMedia = media
+          }
+
+-- | The year a group first came out and how many tracks it had then.
+--
+-- The year is the earliest on an official release that says when it
+-- came out. The count is the commonest among the official releases of
+-- that year, because one of them is sometimes an oddity: a promotional
+-- sampler, a cassette with a track added. When two counts are as
+-- common the larger is taken, since a count that is too large leaves
+-- extras in and one that is too small cuts the record short. With no
+-- official release dated, any dated release is gone by.
+firstPressed :: [Pressing] -> Maybe (Int, Int)
+firstPressed ps = case filter (\(_, p) -> pOfficial p) dated of
+  [] -> pick dated
+  official -> pick official
+  where
+    dated = [ (y, p) | p <- ps, Just y <- [ yearOf (pDate p) ], sum (pMedia p) > 0 ]
+    yearOf d = case B.readInt (B.take 4 d) of
+      Just (y, rest) | B.null rest && y > 1800 && y < 3000 -> Just y
+      _ -> Nothing
+    pick [] = Nothing
+    pick found =
+      let first = minimum (map fst found)
+          counts = [ sum (pMedia p) | (y, p) <- found, y == first ]
+          byCommonness = sortOn (\g -> (Down (length g), Down (head' g))) (group (sort counts))
+       in case byCommonness of
+            (g : _) -> Just (first, head' g)
+            [] -> Nothing
+    head' = foldr const 0
+
+-- | How many pages of a group's releases are read: a thousand releases.
+-- The few groups with more are judged by their first thousand.
+pagesAtMost :: Int
+pagesAtMost = 10
+
+-- | Ask MusicBrainz for every release of a group, a page after
+-- another with `pause` seconds between, each page asked again while
+-- there is no answer. `Nothing` is a group it does not know.
+askAlbum :: [Int] -> Double -> Curl -> ByteString -> IO (Either String (Maybe Album))
+askAlbum waits pause curl ident = go 0 []
+  where
+    go page sofar = case pressingsUrl ident (page * 100) of
+      Nothing -> pure (Right Nothing)
+      Just address -> do
+        r <- again waits (page' address)
+        case r of
+          Left why -> pure (Left why)
+          Right Nothing -> pure (Right Nothing)
+          Right (Just (count, ps)) ->
+            let all' = sofar <> ps
+             in if null ps || length all' >= count || page + 1 >= pagesAtMost
+                  then pure (Right (Just (Album (fst <$> firstPressed all') (snd <$> firstPressed all') all')))
+                  else threadDelay (round (pause * 1e6)) >> go (page + 1) all'
+    page' address = do
+      out <- capture patience (cPath curl) [ "-sS", "-L", "--max-redirs", "3", "--proto-redir", "=https", "--max-time", "30", "-A", cAgent curl, "-w", "\n%{http_code}", address ] ""
+      pure (out >>= pressingsFrom)
 
 -- | Ask, and ask again after each wait for as long as there is no
 -- answer.

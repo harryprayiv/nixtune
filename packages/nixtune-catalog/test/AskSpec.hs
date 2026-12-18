@@ -3,6 +3,7 @@ module AskSpec (spec) where
 import Data.ByteString.Char8 qualified as B
 import Data.Either (isLeft)
 import Nixtune.Catalog.Ask
+import Nixtune.Catalog.Verify (ordinal)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory, removeDirectoryRecursive)
 import System.Posix.Files (ownerModes, setFileMode)
 import System.Posix.Process (getProcessID)
@@ -61,6 +62,51 @@ spec = describe "asking the services" $ do
       recordingFrom "\n502" `shouldSatisfy` isLeft
       recordingFrom "" `shouldSatisfy` isLeft
       recordingFrom "not json\n200" `shouldSatisfy` isLeft
+  describe "an album as it first came out" $ do
+    let lp = Pressing "r-lp" "1969-09-26" True [ 17 ]
+        us = Pressing "r-us" "1969-10-01" True [ 17 ]
+        cd = Pressing "r-cd" "1987-10-19" True [ 17 ]
+        box = Pressing "r-box" "2019-09-27" True [ 17, 12, 11, 17 ]
+        boot = Pressing "r-boot" "1968" False [ 9 ]
+    it "asks for a group's releases a hundred at a time, and only by what is shaped like an id" $ do
+      pressingsUrl "AAAAAAAA-0000-0000-0000-000000000001" 200 `shouldBe` Just "https://musicbrainz.org/ws/2/release?release-group=aaaaaaaa-0000-0000-0000-000000000001&inc=media&limit=100&offset=200&fmt=json"
+      pressingsUrl "x&inc=recordings" 0 `shouldBe` Nothing
+    it "reads each release's date, whether it is official, and its discs in their order" $
+      pressingsFrom "{\"release-count\":412,\"release-offset\":0,\"releases\":[{\"id\":\"R-BOX\",\"date\":\"2019-09-27\",\"status\":\"Official\",\"media\":[{\"position\":2,\"track-count\":12},{\"position\":1,\"format\":\"CD\",\"track-count\":17}]},{\"id\":\"r-boot\",\"status\":\"Bootleg\",\"media\":[{\"position\":1,\"track-count\":9}]},{\"id\":\"r-bare\",\"date\":\"1970\",\"status\":null}]}\n200"
+        `shouldBe` Right (Just (412, [ Pressing "r-box" "2019-09-27" True [ 17, 12 ], Pressing "r-boot" "" False [ 9 ], Pressing "r-bare" "1970" False [] ]))
+    it "reads a group it does not know as none, and a busy server as no answer" $ do
+      pressingsFrom "{\"error\":\"Not Found\"}\n404" `shouldBe` Right Nothing
+      pressingsFrom "{}\n503" `shouldBe` Left busy
+      pressingsFrom "{\"releases\":7}\n200" `shouldSatisfy` isLeft
+    it "takes the year of the earliest official release and the track count of that year's releases" $
+      firstPressed [ box, cd, us, lp, boot ] `shouldBe` Just (1969, 17)
+    it "does not let a later box, or an earlier bootleg, say what the album is" $ do
+      firstPressed [ box, lp ] `shouldBe` Just (1969, 17)
+      firstPressed [ boot, cd ] `shouldBe` Just (1987, 17)
+    it "takes the commonest count of the first year, and the larger of two as common" $ do
+      firstPressed [ Pressing "a" "1959" True [ 5 ], Pressing "b" "1959-08-17" True [ 5 ], Pressing "c" "1959" True [ 2 ] ] `shouldBe` Just (1959, 5)
+      firstPressed [ Pressing "a" "1970" True [ 10 ], Pressing "b" "1970" True [ 11 ] ] `shouldBe` Just (1970, 11)
+    it "counts a record of two discs as all its tracks" $
+      firstPressed [ Pressing "a" "1968-11-22" True [ 17, 13 ] ] `shouldBe` Just (1968, 30)
+    it "goes by any dated release when none is official, and says nothing with none dated or none with tracks" $ do
+      firstPressed [ boot ] `shouldBe` Just (1968, 9)
+      firstPressed [ Pressing "a" "" True [ 9 ], Pressing "b" "1970" True [] ] `shouldBe` Nothing
+      firstPressed [] `shouldBe` Nothing
+    it "places a track in its edition by the discs before it" $ do
+      ordinal [ 17, 12, 11 ] 1 3 `shouldBe` Just 3
+      ordinal [ 17, 12, 11 ] 2 1 `shouldBe` Just 18
+      ordinal [ 17, 12, 11 ] 3 5 `shouldBe` Just 34
+      ordinal [ 17 ] 3 1 `shouldBe` Nothing
+      ordinal [] 1 4 `shouldBe` Just 4
+  describe "asking for an album through curl" $ around withDir $ do
+    it "reads page after page until it has them all" $ \dir -> do
+      script (dir <> "/curl") ("for a; do url=\"$a\"; done\necho x >> " <> dir <> "/calls\ncase \"$url\" in *offset=0*) printf '%s\\n200' '{\"release-count\":3,\"releases\":[{\"id\":\"r1\",\"date\":\"1969\",\"status\":\"Official\",\"media\":[{\"position\":1,\"track-count\":17}]},{\"id\":\"r2\",\"date\":\"2019\",\"status\":\"Official\",\"media\":[{\"position\":1,\"track-count\":17},{\"position\":2,\"track-count\":12}]}]}';; *) printf '%s\\n200' '{\"release-count\":3,\"releases\":[{\"id\":\"r3\",\"date\":\"1987\",\"status\":\"Official\",\"media\":[{\"position\":1,\"track-count\":17}]}]}';; esac\n")
+      r <- askAlbum [ 0 ] 0 (Curl (dir <> "/curl") "x") "aaaaaaaa-0000-0000-0000-000000000001"
+      fmap (fmap (\a -> (aYear a, aTracks a, map pId (aPressings a)))) r `shouldBe` Right (Just (Just 1969, Just 17, [ "r1", "r2", "r3" ]))
+      length . B.lines <$> B.readFile (dir <> "/calls") `shouldReturn` 2
+    it "asks nobody about what is not shaped like an id" $ \dir -> do
+      script (dir <> "/curl") ("echo x >> " <> dir <> "/calls\n")
+      askAlbum [ 0 ] 0 (Curl (dir <> "/curl") "x") "various" `shouldReturn` Right Nothing
   describe "through curl" $ around withDir $ do
     it "gives the form to curl's input and never to its arguments" $ \dir -> do
       script (dir <> "/curl") ("echo \"$@\" > " <> dir <> "/args\ncat > " <> dir <> "/input\nprintf '%s' '{\"status\":\"ok\",\"results\":[]}'\n")

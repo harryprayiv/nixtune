@@ -9,6 +9,7 @@ given :: [String] -> Maybe Settings
 given args = case parse args of
   Right (Run s) -> Just s
   Right (Check s _) -> Just s
+  Right (AlbumOf s _) -> Just s
   Right (Suspects s) -> Just s
   _ -> Nothing
 
@@ -27,6 +28,10 @@ spec = describe "the command line, for checking files against their tags" $ do
     (fmap fpcalcPath (given [ "check", "/music/a.flac", "--fpcalc", "fpcalc" ])) `shouldBe` Just (Just "fpcalc")
     parse [ "check", "/music/a.flac" ] `shouldSatisfy` isLeft
     parse [ "check", "--fpcalc", "fpcalc" ] `shouldSatisfy` isLeft
+  it "takes a file first for album, and needs a contact" $ do
+    fmap contact (given [ "album", "/music/a.flac", "--contact", "me@example.org" ]) `shouldBe` Just (Just "me@example.org")
+    parse [ "album", "/music/a.flac" ] `shouldSatisfy` isLeft
+    parse [ "album", "--contact", "me@example.org" ] `shouldSatisfy` isLeft
   it "lists 200 suspects unless told how many" $ do
     fmap listed (given [ "suspects" ]) `shouldBe` Just 200
     fmap listed (given [ "suspects", "--limit", "25" ]) `shouldBe` Just 25

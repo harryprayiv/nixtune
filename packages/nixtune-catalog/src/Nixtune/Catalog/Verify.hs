@@ -58,6 +58,8 @@ module Nixtune.Catalog.Verify
   , counts
   , check
   , suspects
+  , albumOf
+  , ordinal
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -76,12 +78,13 @@ import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8', encodeUtf8)
 import Data.Time.Clock.POSIX (getPOSIXTime)
-import Nixtune.Catalog.Ask (Curl (..), Match (..), Named (..), Recording (..), again, agent, askRecording, askRecordingAgain, askRecordings, askSound, busyWaits, recordingUrl, shaped)
+import Nixtune.Catalog.Ask (Album (..), Curl (..), Match (..), Named (..), Pressing (..), Recording (..), again, agent, askAlbum, askRecording, askRecordingAgain, askRecordings, askSound, busyWaits, recordingUrl, shaped)
 import Nixtune.Catalog.Machine (Plan (..))
 import Nixtune.Catalog.Pace (crew)
 import Nixtune.Catalog.Print (Print (..), different, likeness, same, signed, unsigned)
 import Nixtune.Catalog.Print qualified as Print
 import Nixtune.Catalog.Probe (Facts (..), Tools (..), probe)
+import Nixtune.Catalog.Probe qualified as Probe
 import Nixtune.Catalog.Psql (Db, copyIn, exec, rows)
 import Nixtune.Catalog.Psql qualified as Psql
 import Nixtune.Catalog.Schema (schema)
@@ -398,9 +401,10 @@ recordingsWaiting db = do
       \ order by 1 limit 400"
   pure [ r | [ Just r ] <- rs ]
 
--- | A question for MusicBrainz: about many ids at once, through its
--- search, or about one.
-data Question = Many ![ByteString] | One !ByteString
+-- | A question for MusicBrainz: about many recording ids at once,
+-- through its search; about one; or about a release group, which is an
+-- album in all its editions.
+data Question = Many ![ByteString] | One !ByteString | Group !ByteString
 
 -- | The next questions. Ids the search has not been asked about go to
 -- it, `together` at a time. Only when there are none of those are the
@@ -410,7 +414,12 @@ recordingQuestions db missed = do
   waiting <- recordingsWaiting db
   known <- readIORef missed
   let (singly, fresh) = partition (`Set.member` known) waiting
-  pure (if null fresh then map One singly else map Many (chunks fresh))
+  if not (null fresh)
+    then pure (map Many (chunks fresh))
+    else
+      if not (null singly)
+        then pure (map One singly)
+        else map Group <$> albumsWaiting db
   where
     chunks [] = []
     chunks xs = let (a, rest) = splitAt together xs in a : chunks rest
@@ -419,6 +428,56 @@ askAbout :: Bench -> Db -> IORef (Set.Set ByteString) -> Question -> IO (Either 
 askAbout b db missed = \case
   One ident -> askOneRecording b db ident
   Many idents -> askManyRecordings b db missed idents
+  Group ident -> askOneAlbum b db ident
+
+-- | The release groups in the tags that MusicBrainz has not been asked
+-- about. They wait until no recording id does: whether a file is what
+-- its tags say comes before which edition's extras it is.
+albumsWaiting :: Db -> IO [ByteString]
+albumsWaiting db = do
+  rs <-
+    rows
+      db
+      "select distinct t.mb_release_group from tracks t join files f on f.path = t.path\
+      \ where f.stage = 'probed' and t.mb_release_group is not null and t.mb_release_group <> ''\
+      \ and not exists (select 1 from albums a where a.mb_release_group = t.mb_release_group\
+      \ and (a.state <> 'failed' or a.asked_at > now() - interval '1 day'))\
+      \ order by 1 limit 50"
+  pure [ r | [ Just r ] <- rs ]
+
+-- | Ask about one release group and keep the year it first came out,
+-- how many tracks it had then, and every release of it with its discs.
+-- A group with more than a hundred releases is several questions, the
+-- same time apart as any others.
+askOneAlbum :: Bench -> Db -> ByteString -> IO (Either String ())
+askOneAlbum b db ident = do
+  answer <- askAlbum busyWaits recordingEvery (bCurl b) ident
+  let row = case answer of
+        Right (Just a) -> [ Just ident, Just "known", int <$> aYear a, int <$> aTracks a, Nothing ]
+        Right Nothing -> [ Just ident, Just "unknown", Nothing, Nothing, Nothing ]
+        Left why -> [ Just ident, Just "failed", Nothing, Nothing, Just (text why) ]
+      pressed = case answer of
+        Right (Just a) -> [ [ Just (pId p), Just (lower ident), if B.null (pDate p) then Nothing else Just (pDate p), Just (if pOfficial p then "t" else "f"), Just ("{" <> B.intercalate "," (map int (pMedia p)) <> "}") ] | p <- aPressings a ]
+        _ -> []
+  exec db "create temporary table if not exists album_told (mb_release_group text primary key, state text, first_year integer, tracks integer, error text)"
+  exec db "create temporary table if not exists pressing_told (mb_release text primary key, mb_release_group text, date text, official boolean, media integer[])"
+  exec db "begin"
+  exec db "truncate album_told, pressing_told"
+  copyIn db "album_told (mb_release_group, state, first_year, tracks, error)" [ row ]
+  -- A release listed twice across two pages is kept once.
+  copyIn db "pressing_told (mb_release, mb_release_group, date, official, media)" (Map.elems (Map.fromList [ (r, p) | p@(r : _) <- pressed ]))
+  exec db
+    "insert into albums (mb_release_group, state, first_year, tracks, error, asked_at)\
+    \ select mb_release_group, state, first_year, tracks, error, now() from album_told\
+    \ on conflict (mb_release_group) do update set state = excluded.state, first_year = excluded.first_year,\
+    \ tracks = excluded.tracks, error = excluded.error, asked_at = excluded.asked_at"
+  exec db
+    "insert into pressings (mb_release, mb_release_group, date, official, media)\
+    \ select mb_release, mb_release_group, date, official, media from pressing_told\
+    \ on conflict (mb_release) do update set mb_release_group = excluded.mb_release_group, date = excluded.date,\
+    \ official = excluded.official, media = excluded.media"
+  exec db "commit"
+  pure (either Left (const (Right ())) answer)
 
 -- | Ask the search about many ids and keep what it knows. An id it
 -- does not know is remembered, to be asked about by itself. What is in
@@ -708,6 +767,56 @@ check s file = do
               mapM_ (putStrLn . ("  " <>)) why
     _ -> hPutStrLn stderr "check needs --fpcalc" >> exitFailure
 
+-- | Where a track falls in its own edition, counting through the discs
+-- before its own: track 3 of disc 2, after a disc of 17, is the 20th.
+-- Nothing when the edition's discs are not known that far.
+ordinal :: [Int] -> Int -> Int -> Maybe Int
+ordinal media disc track
+  | disc <= 1 = Just track
+  | length media >= disc - 1 = Just (sum (take (disc - 1) media) + track)
+  | otherwise = Nothing
+
+-- | Ask MusicBrainz about the album one file is from and say whether
+-- the file is on it as it first came out. For trying the question on a
+-- machine. It reads no database and writes nothing.
+albumOf :: Settings -> FilePath -> IO ()
+albumOf s file = do
+  (made, _) <- bench s
+  case made of
+    Just b | bMusicBrainz b -> do
+      facts <- probe (Tools (ffprobePath s) (ffmpegPath s)) file
+      case facts of
+        Left why -> hPutStrLn stderr ("not read: " <> why) >> exitFailure
+        Right f -> do
+          putStrLn ("tagged as: " <> maybe "?" untext (artist f) <> " - " <> maybe "?" untext (title f) <> maybe "" (\a -> " (" <> untext a <> ")") (Probe.album f))
+          putStrLn ("disc " <> maybe "?" show (disc f) <> ", track " <> maybe "?" show (track f))
+          case mbReleaseGroup f of
+            Nothing -> putStrLn "no release group id in its tags, so there is nothing to ask"
+            Just g -> do
+              putStrLn ("release group id in its tags: " <> untext g)
+              r <- askAlbum busyWaits recordingEvery (bCurl b) g
+              case r of
+                Left why -> hPutStrLn stderr why >> exitFailure
+                Right Nothing -> putStrLn "MusicBrainz knows no release group with that id"
+                Right (Just a) -> do
+                  putStrLn ("MusicBrainz lists " <> show (length (aPressings a)) <> " releases of it, " <> show (length (filter pOfficial (aPressings a))) <> " of them official")
+                  putStrLn ("first released: " <> maybe "no release says when" show (aYear a))
+                  putStrLn ("tracks then: " <> maybe "not known" show (aTracks a))
+                  let own = [ p | p <- aPressings a, Just (pId p) == (lower <$> mbRelease f) ]
+                  case own of
+                    (p : _) -> do
+                      putStrLn ("this file's edition: " <> (if B.null (pDate p) then "undated" else untext (pDate p)) <> ", discs of " <> joined' (map show (pMedia p)) <> " tracks")
+                      case (aTracks a, track f) of
+                        (Just n, Just t) -> case ordinal (pMedia p) (fromMaybe 1 (disc f)) t of
+                          Just o -> putStrLn ("it is track " <> show o <> " of its edition: " <> (if o > n then "an extra, past the " <> show n <> " the album had" else "on the album as first released"))
+                          Nothing -> putStrLn "its disc is past the discs MusicBrainz lists for the edition"
+                        _ -> pure ()
+                    [] -> putStrLn "this file's edition is not among them, so where it falls is reckoned from the library's other files of that edition"
+    _ -> hPutStrLn stderr "album needs --contact, which MusicBrainz asks to be told" >> exitFailure
+  where
+    joined' [] = "no"
+    joined' (w : ws) = w <> concatMap (", " <>) ws
+
 -- | The verdicts counted, how far the stage has got, and the suspect
 -- files with why each is one and what AcoustID would call it instead.
 suspects :: Settings -> IO ()
@@ -730,6 +839,15 @@ suspects s = do
       out ("sounds " <> sounds <> ", fingerprinted " <> printed' <> ", AcoustID asked about " <> asked')
       out ("recording ids in the tags " <> ids <> ", MusicBrainz asked about " <> known)
     _ -> pure ()
+  albumProgress <-
+    rows
+      db
+      "select (select count(distinct t.mb_release_group) from tracks t join files f on f.path = t.path where f.stage = 'probed' and t.mb_release_group <> ''),\
+      \ (select count(*) from albums where state <> 'failed'),\
+      \ (select count(*) from albums where state = 'known' and tracks is not null)"
+  forM_ albumProgress $ \case
+    [ Just groups, Just askedOf, Just counted ] -> out ("albums in the tags " <> groups <> ", MusicBrainz asked about " <> askedOf <> ", with a first release to count " <> counted)
+    _ -> pure ()
   found <-
     rows db $
       "select v.path, v.reasons, t.artist, t.title, t.album, r.title, r.note,\
@@ -742,10 +860,10 @@ suspects s = do
            \ where v.verdict = 'suspect' order by v.path limit "
         <> int (listed s)
   forM_ found $ \case
-    [ Just path, why, artistOf, titleOf, albumOf, theirTitle, theirNote, others ] -> do
+    [ Just path, why, artistOf, titleOf, albumName, theirTitle, theirNote, others ] -> do
       out ""
       out path
-      out ("  tagged as: " <> fromMaybe "?" artistOf <> " - " <> fromMaybe "?" titleOf <> maybe "" (\a -> " (" <> a <> ")") albumOf)
+      out ("  tagged as: " <> fromMaybe "?" artistOf <> " - " <> fromMaybe "?" titleOf <> maybe "" (\a -> " (" <> a <> ")") albumName)
       forM_ theirTitle (\t -> out ("  MusicBrainz calls that recording: " <> t <> maybe "" (\n -> " (" <> n <> ")") theirNote))
       forM_ why (\w -> unless (B.null w) (out ("  why: " <> w)))
       forM_ others (\o -> out ("  AcoustID knows a sound this long as: " <> o))

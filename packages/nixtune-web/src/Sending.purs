@@ -266,12 +266,28 @@ releasesSaid w songs answer = do
     -- A file the catalog doubts is the recording its tags say is in no
     -- album: it carries the album's name and is a concert, or a file
     -- cut short.
-    kept = case answer of
-      Canon.Known _ doubts -> Array.filter (\s -> not (Canon.isDoubted doubts s.file)) songs
+    sure = case answer of
+      Canon.Known _ doubts _ -> Array.filter (\s -> not (Canon.isDoubted doubts s.file)) songs
       _ -> songs
-    left = Array.length songs - Array.length kept
+    left = Array.length songs - Array.length sure
+    -- A file a later edition added to an album is not on the record:
+    -- the session takes on a box's other discs, the bonus tracks after
+    -- the last song. Kissaten mode plays the album as it first came
+    -- out. The one case they are kept is when nothing else of their
+    -- album was asked for, since that is somebody choosing the takes.
+    kept = case answer of
+      Canon.Known rows _ added ->
+        let
+          ids = Canon.idsOf rows
+          groupOf s = ids s.file >>= _.group
+          isExtra s = Canon.isDoubted added s.file
+          proper = Array.nub (Array.mapMaybe groupOf (Array.filter (not <<< isExtra) sure))
+        in
+          Array.filter (\s -> not (isExtra s && maybe false (\g -> Array.elem g proper) (groupOf s))) sure
+      _ -> sure
+    beyond = Array.length sure - Array.length kept
     a = case answer of
-      Canon.Known rows _ -> Album.assembleWith (Canon.idsOf rows) kept
+      Canon.Known rows _ _ -> Album.assembleWith (Canon.idsOf rows) kept
       _ -> Album.assemble kept
     total = Array.length kept
   deliver w.dest w.play (map _.file a.songs)
@@ -286,11 +302,14 @@ releasesSaid w songs answer = do
         <> case answer of
           Canon.NoCatalog -> ""
           Canon.Silent -> " The catalog did not answer, so this went by tags alone."
-          Canon.Known _ _
+          Canon.Known _ _ _
             | total == 0 -> ""
             | a.matched == total -> " Every track was placed by its release."
             | a.matched == 0 -> " The catalog has no release for any of these, so this went by tags alone."
             | otherwise -> " " <> show a.matched <> " of " <> show total <> " were placed by their release, the rest by tags."
+        <> ( if beyond == 0 then ""
+             else " " <> show beyond <> (if beyond == 1 then " track was" else " tracks were") <> " left out as not on the album when it first came out."
+           )
         <> ( if left == 0 then ""
              else " " <> show left <> (if left == 1 then " file was" else " files were") <> " left out: the catalog doubts " <> (if left == 1 then "it is" else "they are") <> " the " <> (if left == 1 then "recording its tags say." else "recordings their tags say.")
            )

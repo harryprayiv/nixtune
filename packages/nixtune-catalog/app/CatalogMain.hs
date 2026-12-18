@@ -5,7 +5,7 @@ import Nixtune.Catalog.Api (answer)
 import Nixtune.Catalog.Catalog (hear, serve, status, want)
 import Nixtune.Catalog.Machine (describe, survey)
 import Nixtune.Catalog.Settings (Command (..), parse)
-import Nixtune.Catalog.Verify (check, suspects)
+import Nixtune.Catalog.Verify (albumOf, check, suspects)
 import System.Environment (getArgs)
 import System.Exit (exitFailure)
 import System.IO (hPutStrLn, stderr)
@@ -27,4 +27,5 @@ main = do
     Right (Api s) -> answer s
     Right (Sound s file) -> hear s file
     Right (Check s file) -> check s file
+    Right (AlbumOf s file) -> albumOf s file
     Right (Suspects s) -> suspects s

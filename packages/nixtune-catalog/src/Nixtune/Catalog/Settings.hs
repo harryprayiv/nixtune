@@ -58,6 +58,7 @@ data Command
   | Api !Settings
   | Sound !Settings !FilePath
   | Check !Settings !FilePath
+  | AlbumOf !Settings !FilePath
   | Suspects !Settings
   deriving stock (Eq, Show)
 
@@ -95,6 +96,7 @@ usage =
     , "nixtune-catalog api [--listen HOST:PORT] [--database URI]   answer a player's page over HTTP, reading only"
     , "nixtune-catalog sound FILE --extractor PATH [--ffmpeg PATH]  analyse one file and say what was found; writes nothing"
     , "nixtune-catalog check FILE --fpcalc PATH [--contact C] [--acoustid-key-file PATH]  say whether one file is believably what its tags say; writes nothing"
+    , "nixtune-catalog album FILE --contact C                       ask MusicBrainz how many tracks one file's album had when first released, and say whether the file is one of them; writes nothing"
     , "nixtune-catalog suspects [--limit N] [--database URI]       list the files a witness disagrees with, and why"
     , "nixtune-catalog want --title T [--artist A] [--album B] [--isrc I] [--recording MBID] [--source S] [--ref R] [--note N]"
     , ""
@@ -145,6 +147,12 @@ parse = \case
       Nothing -> Left "check needs --fpcalc, the path of Chromaprint's fpcalc"
       Just _ -> Right (Check s file)
   ("check" : _) -> Left "check takes a file first: nixtune-catalog check FILE --fpcalc PATH"
+  ("album" : file : rest) | take 2 file /= "--" -> do
+    s <- settings defaults rest
+    case contact s of
+      Nothing -> Left "album needs --contact, an address or a page MusicBrainz can reach you at"
+      Just _ -> Right (AlbumOf s file)
+  ("album" : _) -> Left "album takes a file first: nixtune-catalog album FILE --contact C"
   ("suspects" : rest) -> Suspects <$> settings defaults rest
   ("want" : rest) -> do
     (s, w) <- wish defaults (Wish Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing) rest

@@ -4657,6 +4657,43 @@ deferred Nixtune.system             -- see: nixtune.allium
 --   request always has the line). A new expectation broken on purpose
 --   failed the run.
 
+-- P91  Kissaten mode plays an album as it first came out (2026-12-17).
+--      AMENDS P39a. Built. The core's cases pass; not yet used on a
+--      player.
+--   WHY. Abbey Road queued in Kissaten mode was 35 tracks: the record's
+--   17, then takes, demos and session reductions from the 2019 box.
+--   MusicBrainz keeps every edition of a record under one release
+--   group, and album order took every track of every edition
+--   (nixtune-catalog.allium A1).
+--   a. After P90's question the catalog is asked a third: which of
+--      these files are not on their album as it first came out (POST
+--      <catalogPath>/v1/extras, the same file names).
+--   b. Those files are taken out before anything is ordered, after the
+--      doubted ones. The note says how many: "18 tracks were left out
+--      as not on the album when it first came out."
+--   c. EXCEPT WHEN THEY ARE ALL THAT WAS ASKED FOR. An extra is kept
+--      when no track that is on its album proper is among the tracks
+--      being added: somebody who selects the takes and nothing else
+--      wants the takes. "Its album" is the release group the catalog
+--      gives the file.
+--   d. There is no switch. Kissaten mode never queues a box's extras
+--      along with the record. With Kissaten mode off, tracks are added
+--      as they always were.
+--   e. A catalog that has not asked MusicBrainz about an album yet, or
+--      one from before this, names no extras, and the album is queued
+--      as before.
+--   WHAT THIS DOES NOT CHOOSE. Which edition's copy of track 3 is
+--   played is still P39's choice: the edition with the most of the
+--   album's tracks, then the best files, then the earliest. With the
+--   extras gone a remix of 2019 at 24/96 and the CD at 16/44.1 both
+--   have all seventeen, and the better files win. The owner said he
+--   wants "studio released tracks from the original recording"; whether
+--   that means the first mix before the better file has not been asked.
+--   Tried: 169 cases of the core pass, one of them new (two CD tracks
+--   and two of a box's second disc send the two CD tracks and say "2
+--   tracks were left out"; the two box tracks alone are both sent and
+--   nothing is said of it).
+
 
 --
 -- KnownIssue far_rows_are_one_height

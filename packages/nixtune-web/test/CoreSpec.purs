@@ -895,9 +895,9 @@ cases =
   , let
       three = Mpd.parseSongs (song 1 "so-what.flac" <> song 2 "so-what-live.flac" <> song 3 "blue-in-green.flac")
       from = (withCatalog twoHeld { albumMode = true }) { albumBusy = true }
-      some = did [ ReleasesSaid { dest: ToQueue, play: false } three (Canon.Known [] [ "so-what-live.flac" ]) ] from
-      every = did [ ReleasesSaid { dest: ToQueue, play: false } three (Canon.Known [] [ "blue-in-green.flac", "so-what-live.flac", "so-what.flac" ]) ] from
-      none = did [ ReleasesSaid { dest: ToQueue, play: false } three (Canon.Known [] []) ] from
+      some = did [ ReleasesSaid { dest: ToQueue, play: false } three (Canon.Known [] [ "so-what-live.flac" ] []) ] from
+      every = did [ ReleasesSaid { dest: ToQueue, play: false } three (Canon.Known [] [ "blue-in-green.flac", "so-what-live.flac", "so-what.flac" ] []) ] from
+      none = did [ ReleasesSaid { dest: ToQueue, play: false } three (Canon.Known [] [] []) ] from
       adds r = Array.sort (Array.concat r.lists)
     in
       check "Kissaten mode leaves out the files the catalog doubts are the recordings their tags say, and says how many"
@@ -907,6 +907,21 @@ cases =
             && map (contains (Pattern "Nothing was added: the catalog doubts every one of these 3 files")) every.state.libNote == Just true
             && Array.length (adds none) == 3
             && map (contains (Pattern "left out: the catalog")) none.state.libNote == Just false
+        )
+  , let
+      filed file disc track = { file, ids: { audio: file, group: Just "abbey", release: Just ("r" <> show disc), recording: Nothing, disc: Just disc, track: Just track } }
+      songs = Mpd.parseSongs (song 1 "cd/1.flac" <> song 2 "cd/2.flac" <> song 3 "box/take-5.flac" <> song 4 "box/demo.flac")
+      rows = Array.sortWith _.file [ filed "cd/1.flac" 1 1, filed "cd/2.flac" 1 2, filed "box/take-5.flac" 2 1, filed "box/demo.flac" 2 2 ]
+      from = (withCatalog twoHeld { albumMode = true }) { albumBusy = true }
+      album = did [ ReleasesSaid { dest: ToQueue, play: false } songs (Canon.Known rows [] [ "box/demo.flac", "box/take-5.flac" ]) ] from
+      takes = did [ ReleasesSaid { dest: ToQueue, play: false } (Mpd.parseSongs (song 3 "box/take-5.flac" <> song 4 "box/demo.flac")) (Canon.Known rows [] [ "box/demo.flac", "box/take-5.flac" ]) ] from
+      adds r = Array.sort (Array.concat r.lists)
+    in
+      check "Kissaten mode plays an album as it first came out, and keeps a box's takes only when nothing else of the album was asked for"
+        ( adds album == [ "add \"cd/1.flac\"", "add \"cd/2.flac\"" ]
+            && map (contains (Pattern "2 tracks were left out as not on the album when it first came out.")) album.state.libNote == Just true
+            && Array.length (adds takes) == 2
+            && map (contains (Pattern "left out as not on the album")) takes.state.libNote == Just false
         )
   , check "the catalog's list of doubted files is read a path a line, sorted, and looked up in"
       ( Canon.parseDoubted "b/two.flac\na\\tb/one.flac\n\nc\tx\n" == [ "a\tb/one.flac", "b/two.flac" ]

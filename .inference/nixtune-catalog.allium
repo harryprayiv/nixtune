@@ -744,6 +744,97 @@ rule ApiTracks {
         -- One request a connection. Requests take turns on one session.
 }
 
+-- ---------------------------------------------------------------------
+-- An album as it first came out. Added 2026-12-17.
+--
+-- WHY. The owner queued Abbey Road in Kissaten mode and got 35 tracks:
+-- the 17 of the record, then "Come Together (take 5)", demos and
+-- session reductions. None of those is mistagged. They are on the 2019
+-- box, which MusicBrainz keeps under the same release group as the LP
+-- of 1969, as it does every edition of every record. Kind of Blue the
+-- same, from its Legacy edition. Album order took every track of every
+-- edition.
+--
+-- A1. THE ALBUM IS WHAT IT HAD WHEN IT FIRST CAME OUT. A later edition
+-- nearly always starts with those tracks in that order and puts what it
+-- adds after them, at the end of the disc or on discs of its own. So a
+-- track is on the album when, counting through its own edition's discs,
+-- it falls within the number of tracks the first release had.
+
+entity Album {
+    mb_release_group: String    -- as it is in the tags
+    state: known | unknown | failed
+    first_year: Integer?        -- the earliest year on an official release that is dated
+    tracks: Integer?            -- the commonest track total among that year's official releases
+    error: String?
+    asked_at: Timestamp
+}
+
+entity Pressing {
+    -- One release of a group.
+    mb_release: String
+    mb_release_group: String
+    date: String?
+    official: Boolean
+    media: List<Integer>        -- tracks on each disc, in order
+}
+
+rule AskAlbums {
+    -- On MusicBrainz's line, after the recordings: only when no
+    -- recording id is waiting.
+    when: AskTurn()
+    requires: config.verify_contact != null
+    let waiting = distinct mb_release_group of Tracks where file.stage = probed and mb_release_group != "" and
+        not (album.state != failed or album.asked_at > now - config.ask_retry)
+    ensures:
+        for g in waiting, no faster than config.recording_every:
+            let pressings = every release of g, a hundred to a question, ten questions at most
+            Album(g) = known with FirstPressed(pressings), unknown on 404 or 400 or an id not shaped like one, failed otherwise
+            Pressings of g = pressings
+
+    @guidance
+        -- FirstPressed: among the official releases that say when they
+        -- came out and have tracks, the earliest year; the count is the
+        -- commonest track total among that year's, since one of them is
+        -- sometimes a sampler or a cassette with a track added. Two
+        -- counts as common: the larger, because a count too large
+        -- leaves extras in and one too small cuts the record short.
+        -- With no official release dated, any dated release is gone by.
+        -- A record of two discs counts all its tracks.
+        -- A group with more than a thousand releases is judged by its
+        -- first thousand.
+        -- `nixtune-catalog album FILE --contact C` asks about one
+        -- file's album and writes nothing.
+}
+
+rule ApiExtras {
+    when: HttpRequest(POST, "/v1/extras", body)
+    requires: config.api_enable
+    requires: Bytes(body) <= config.api_max_body and Count(Lines(body)) <= config.api_max_paths
+    ensures:
+        Replied(200, for rel in NonEmptyLines(body) where exists File f with f.rel = rel and f.stage = probed and
+            track.track != null and Album(track.mb_release_group).state = known and
+            Place(track) > Album(track.mb_release_group).tracks: CopyLine(rel))
+
+    @guidance
+        -- Place(track) = its track number plus the tracks on the discs
+        -- before its own. Those are Pressing(track.mb_release).media
+        -- where MusicBrainz lists the edition that far. Where it does
+        -- not, they are the highest track number the library holds on
+        -- each earlier disc of that edition, which is the least they
+        -- can be: a track is then never called an extra wrongly on that
+        -- account, and may be kept wrongly.
+        -- A file whose album has not been asked about, or with no
+        -- track number or no release group, has no line.
+        -- WHERE THIS IS WRONG. An edition that puts an added track
+        -- among the original ones, or plays them in another order,
+        -- pushes a real album track past the count. A group whose
+        -- earliest release was a shorter record than the one known by
+        -- the name cuts the album short. Neither can be seen from the
+        -- counts. The owner's word on a file would settle both and is
+        -- not kept yet (a_right_file_cut_differently_is_suspect).
+}
+
 rule ApiSuspect {
     -- Added 2026-12-17.
     when: HttpRequest(POST, "/v1/suspect", body)
@@ -1034,6 +1125,29 @@ invariant TheApiOnlyReads {
 --   recording, which is a cut-off file; two files a minute and more
 --   longer than the recording they are tagged as; and two copies of
 --   one album track each unlike both other sounds tagged as it.
+--   On blade at 22:26 the same day, with each service on its own
+--   thread: MusicBrainz had answered for 65085 of 65233 recording ids
+--   (about 340 questions a half hour, fifty ids to most). AcoustID had
+--   answered for 24334 sounds at about 1910 a half hour, which is one a
+--   second: the 0.4 s between questions plus the time each takes.
+--   42301 of 78892 sounds were fingerprinted, about 2660 a half hour.
+--   Verdicts: 22502 verified, 60921 plausible, 1586 suspect, 128
+--   unchecked, 94 untagged. No failure of either service in ninety
+--   minutes of journal.
+--   `check FILE` run on blade at 22:35 on a real file, against the real
+--   fpcalc and both real services: 948 frames and 3242 packed
+--   characters from fpcalc; MusicBrainz's title and length; AcoustID's
+--   match at score 1.00 with the recording's artists, title, length and
+--   "said 5 times", so AcoustID does take `sources` in `meta`. Every
+--   part of the stage has now been seen working against the real thing.
+--   WHAT THAT FILE SHOWS. A track of a concert album, tagged with that
+--   concert's own recording, which AcoustID confirms, and which runs
+--   8:35 where MusicBrainz has 7:05. Suspect by V3. The likeliest
+--   reading is a copy of the concert cut at different places, and the
+--   tag right. V3 cannot tell that from a concert tagged as a studio
+--   take through a wrong AcoustID link, which looks the same from here:
+--   AcoustID agreeing, the file longer. See KnownIssue
+--   a_right_file_cut_differently_is_suspect.
 --   Not seen: MusicBrainz's real search answer. If its recordings came
 --   back without `length`, every id would be known with no length and
 --   every file plausible at best; `select state, count(*),
@@ -1059,6 +1173,38 @@ invariant TheApiOnlyReads {
 --   two rips that run at slightly different speeds drift apart and
 --   would read as unlike. Closes when: the owner has listened to a
 --   handful of pairs under 0.25.
+--
+-- KnownIssue albums_not_yet_asked_of_the_real_musicbrainz
+--   Added 2026-12-17. The question for a release group's releases and
+--   the reading of its answer were tried against a stand-in only.
+--   Tried, with PostgreSQL 16 and nine generated files of one group
+--   whose stand-in has five releases (two of 1969 with 3 tracks, a 2019
+--   box of 3 and 2, a 2009 reissue of 5, a 1968 bootleg of 9): the
+--   album was known as 1969 with 3 tracks and five pressings kept;
+--   /v1/extras named both files of the box's second disc though the
+--   library has none of its first, the reissue's track 4, and the
+--   second disc of an edition MusicBrainz does not list, and none of
+--   the five that are on the album; `album FILE` said "track 4 of its
+--   edition: an extra, past the 3 the album had"; a second run asked
+--   nothing more. 177 tests pass, no warnings on a build from nothing.
+--   Not seen: MusicBrainz's real answer (whether a browse of releases
+--   takes `inc=media` and gives `track-count`, `status` and `date` as
+--   read here), how many release groups blade's library has, and
+--   whether FirstPressed gives 17 for Abbey Road and 5 for Kind of
+--   Blue, which is what the owner asked for.
+--   Closes when: `nixtune-catalog album` on a file of each of those two
+--   records, run on blade, prints those counts.
+--
+-- KnownIssue a_right_file_cut_differently_is_suspect
+--   Added 2026-12-17 from the first real `check`. A file of the right
+--   performance whose length is far from MusicBrainz's, because its
+--   copy of the record was cut at other places or carries applause or
+--   a hidden track, is suspect, and Kissaten mode then leaves it out of
+--   its album. Loosening V3 for files AcoustID agrees about would let
+--   back in the mistake V3 is there for. There is no way yet for the
+--   owner to say "I have listened, this file is what its tags say".
+--   Closes when: the owner's word on a file is kept and outranks the
+--   witnesses.
 --
 -- KnownIssue a_quiet_concert_of_the_right_length_passes
 --   A concert take within a few seconds of the studio one, whose sound

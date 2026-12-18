@@ -24,6 +24,13 @@
 --   recordings  what MusicBrainz says a recording id in the tags stands
 --            for: its length, its title, the editors' note, and the id
 --            it answers to now if it has been merged (Ask).
+--   albums   what MusicBrainz says of a release group in the tags: the
+--            year the album first came out and how many tracks it had
+--            then (Ask.firstPressed), and
+--   pressings every release of it, with how many tracks each disc has.
+--            Together they say whether a track is on the album as it
+--            first came out or is something a later edition added
+--            (Api, /v1/extras).
 --   twins    how alike two sounds are that are tagged as one recording
 --            (Print.likeness), each pair once, the lesser id first.
 --   verdicts whether each file is believably the recording its tags
@@ -155,6 +162,22 @@ schema =
     \ length_ms integer, title text, note text,\
     \ error text,\
     \ asked_at timestamptz not null default now())"
+  -- What MusicBrainz says of a release group in the tags: the year it
+  -- first came out and how many tracks it had then (Ask.firstPressed).
+  , "create table if not exists albums (\
+    \ mb_release_group text primary key,\
+    \ state text not null check (state in ('known', 'unknown', 'failed')),\
+    \ first_year integer, tracks integer,\
+    \ error text,\
+    \ asked_at timestamptz not null default now())"
+  -- Every release of those groups, with how many tracks each of its
+  -- discs has, in order: where a track falls in its own edition.
+  , "create table if not exists pressings (\
+    \ mb_release text primary key,\
+    \ mb_release_group text not null,\
+    \ date text, official boolean not null,\
+    \ media integer[] not null)"
+  , "create index if not exists pressings_group on pressings (mb_release_group)"
   , "create table if not exists twins (\
     \ a text not null,\
     \ b text not null,\

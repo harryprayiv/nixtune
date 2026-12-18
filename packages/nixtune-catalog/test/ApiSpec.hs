@@ -2,6 +2,7 @@ module ApiSpec (spec) where
 
 import Data.ByteString.Char8 qualified as B
 import Nixtune.Catalog.Api (Problem (..), Query (..), Request (..), keepFor, maxBody, maxPage, parseHead, queryKey, readQuery, respond, resultStatement, sortKeys, suspectStatement, windowStatement)
+import Nixtune.Catalog.Api (extrasStatement)
 import Nixtune.Catalog.Settings (Command (..), Settings (..), parse)
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 import Test.QuickCheck (property)
@@ -43,6 +44,12 @@ spec = describe "Api" $ do
     -- Before copies are chosen between, so a doubted copy is never the
     -- one that stands for a sound or a recording.
     fst (B.breakSubstring "best as" (resultStatement "result" 1 asked)) `shouldSatisfy` B.isInfixOf doubt
+  it "asks which of some paths are past their album's first release, by MusicBrainz's discs or else the library's" $ do
+    extrasStatement `shouldSatisfy` B.isInfixOf "f.rel in (select rel from asked)"
+    extrasStatement `shouldSatisfy` B.isInfixOf "unnest(p.media[1:t.disc - 1])"
+    extrasStatement `shouldSatisfy` B.isInfixOf "max(o.track)"
+    extrasStatement `shouldSatisfy` B.isInfixOf "end > a.tracks"
+    B.count '\'' extrasStatement `shouldBe` 4
   it "asks which of some paths are doubted with a statement that names none of them" $ do
     suspectStatement `shouldSatisfy` B.isInfixOf "v.verdict = 'suspect' and f.rel in (select rel from asked)"
     B.count '\'' suspectStatement `shouldBe` 4

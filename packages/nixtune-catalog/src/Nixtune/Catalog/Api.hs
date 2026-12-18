@@ -37,6 +37,22 @@
 --                     because a page reads a line of /v1/tracks only
 --                     when it has seven.
 --
+--   POST /v1/extras   The body is file paths, as for /v1/tracks. The
+--                     reply is one line for each of them that is not on
+--                     its album as the album first came out: the path,
+--                     alone on the line. An album is a release group,
+--                     and holds every edition of the record, so the
+--                     session takes on the third disc of a box carry
+--                     the album's name. The catalog has asked
+--                     MusicBrainz how many tracks the album had when it
+--                     was first released, and how many tracks each disc
+--                     of every edition has (Ask.firstPressed). A file
+--                     is an extra when, counting through its own
+--                     edition's discs, it falls after that many. A file
+--                     whose album MusicBrainz has not been asked about,
+--                     or with no track number, has no line. A page asks
+--                     this before it puts tracks in album order.
+--
 --   POST /v1/query    The track list a player's page shows: the files
 --                     that pass a filter, one row for each sound, in
 --                     an order, a window at a time. The body is lines
@@ -212,6 +228,7 @@ module Nixtune.Catalog.Api
   , resultStatement
   , windowStatement
   , suspectStatement
+  , extrasStatement
   ) where
 
 import Control.Concurrent (forkFinally)
@@ -400,6 +417,12 @@ route s held r body = case (target r, method r) of
     where
       paths = filter (not . B.null) (map (B.dropWhileEnd (== '\r')) (B.lines body))
   ("/v1/suspect", _) -> pure (plain 405 "POST only\n")
+  ("/v1/extras", "POST")
+    | length paths > maxPaths -> pure (plain 413 "too many paths\n")
+    | otherwise -> asking s held (extras paths . sDb) (respond 200 "text/tab-separated-values; charset=utf-8" . B.unlines . map copyLine)
+    where
+      paths = filter (not . B.null) (map (B.dropWhileEnd (== '\r')) (B.lines body))
+  ("/v1/extras", _) -> pure (plain 405 "POST only\n")
   ("/v1/query", "POST") -> asking s held (queried (readQuery body)) (respond 200 "text/tab-separated-values; charset=utf-8" . B.unlines . map copyLine)
   ("/v1/query", _) -> pure (plain 405 "POST only\n")
   _ -> pure (plain 404 "no such thing here\n")
@@ -430,6 +453,34 @@ suspectStatement :: ByteString
 suspectStatement =
   "select distinct f.rel from files f join verdicts v on v.path = f.path\
   \ where f.stage = 'probed' and v.verdict = 'suspect' and f.rel in (select rel from asked)\
+  \ order by f.rel"
+
+-- | Which of these paths are not on their album as it first came out.
+extras :: [ByteString] -> Db -> IO [[Maybe ByteString]]
+extras paths db = do
+  exec db "delete from asked"
+  copyIn db "asked (rel)" [ [ Just p ] | p <- paths ]
+  rows db extrasStatement
+
+-- | A track's place in its edition is its number plus the tracks on
+-- the discs before its own. Those are MusicBrainz's count for the
+-- edition where it gave one. Where it did not, because the edition is
+-- one it does not list, they are the highest track number the library
+-- holds on each earlier disc of that edition, which is the least they
+-- can be.
+extrasStatement :: ByteString
+extrasStatement =
+  "select distinct f.rel from files f join tracks t on t.path = f.path\
+  \ join albums a on a.mb_release_group = t.mb_release_group and a.state = 'known' and a.tracks > 0\
+  \ left join pressings p on p.mb_release = lower(t.mb_release)\
+  \ where f.stage = 'probed' and f.rel in (select rel from asked) and t.track is not null\
+  \ and t.track + case\
+  \ when coalesce(t.disc, 1) <= 1 then 0\
+  \ when p.media is not null and coalesce(array_length(p.media, 1), 0) >= t.disc - 1\
+  \ then (select coalesce(sum(m), 0) from unnest(p.media[1:t.disc - 1]) m)\
+  \ else coalesce((select sum(x.top) from (select max(o.track) as top from tracks o\
+  \ where o.mb_release = t.mb_release and coalesce(o.disc, 1) < t.disc group by coalesce(o.disc, 1)) x), 0)\
+  \ end > a.tracks\
   \ order by f.rel"
 
 -- | A query, as read from a request's body.

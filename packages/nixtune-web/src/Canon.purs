@@ -18,7 +18,9 @@
 -- |
 -- | The catalog also judges whether each file is the recording its tags
 -- | say (`doubted`). Album order leaves out the files it doubts, and a
--- | smart playlist asks for none of them (Rule.body, `sure`).
+-- | smart playlist asks for none of them (Rule.body, `sure`). And it
+-- | knows which files a later edition added to an album (`extras`),
+-- | which album order leaves out too.
 -- |
 -- | The Library's track list is the catalog's too (`query`): one row
 -- | for each sound, in whatever order a heading asks for, with more
@@ -30,6 +32,7 @@ module Canon
   , Filed
   , ask
   , doubted
+  , extras
   , parseDoubted
   , isDoubted
   , idsOf
@@ -85,9 +88,10 @@ data Answer
   -- It names one, and it did not answer.
   | Silent
   -- The rows it has, sorted by file. A file it has not read has none.
-  -- And the files of those asked about that it doubts are the
-  -- recordings their tags say (`doubted`), sorted.
-  | Known (Array Filed) (Array String)
+  -- Then the files of those asked about that it doubts are the
+  -- recordings their tags say (`doubted`), sorted. Then the files that
+  -- are not on their album as it first came out (`extras`), sorted.
+  | Known (Array Filed) (Array String) (Array String)
 
 -- | How long the page waits for the catalog, in milliseconds. The
 -- | host's nginx gives up on the catalog sooner than this
@@ -114,16 +118,29 @@ post url body = do
 
 -- | Ask about these files. Never fails: no answer is `Silent`.
 -- |
--- | Two questions: which release each file is from, and which of the
--- | files the catalog doubts. The second is asked only when the first
+-- | Three questions: which release each file is from, which of the
+-- | files the catalog doubts, and which are not on their album as it
+-- | first came out. The second and third are asked only when the first
 -- | was answered.
 ask :: Maybe String -> Array String -> Aff Answer
 ask Nothing _ = pure NoCatalog
 ask (Just path) files = do
   r <- post (path <> "/v1/tracks") (joinWith "\n" files)
   case r of
-    Just body -> Known (parse body) <$> doubted path files
+    Just body -> Known (parse body) <$> doubted path files <*> extras path files
     Nothing -> pure Silent
+
+-- | Which of these files are not on their album as it first came out:
+-- | the session takes and demos on the later discs of a box, the bonus
+-- | tracks a reissue puts after the record. They carry the album's name
+-- | and its release group, because MusicBrainz keeps every edition of a
+-- | record under one. The catalog has asked how many tracks the album
+-- | had when it was first released and where each file falls in its own
+-- | edition (nixtune-catalog, Api, /v1/extras). Sorted. None when the
+-- | catalog does not answer or has no such question. Read as `doubted`
+-- | is: a path a line.
+extras :: String -> Array String -> Aff (Array String)
+extras path files = map (maybe [] parseDoubted) (post (path <> "/v1/extras") (joinWith "\n" files))
 
 -- | Which of these files the catalog doubts are the recordings their
 -- | tags say: a concert tagged as the studio take, a file cut short
