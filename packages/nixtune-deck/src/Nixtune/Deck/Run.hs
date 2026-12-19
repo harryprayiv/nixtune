@@ -343,7 +343,9 @@ runDeck o = do
   journal $ case optStream o of
     Just so -> "streaming at " <> B.pack (show (soRate so)) <> " Hz to " <> B.pack (soDevice so)
     Nothing -> "leveling only: the samples go from MPD to the card untouched"
-  effects env effects0
+  -- Said at every start, so a room that comes up quiet after a restart
+  -- can be traced to the level that was kept.
+  effects env (Journal ("level: starts at " <> B.pack (show target) <> " of 100, " <> maybe "the default, nothing having been kept" (const "kept from before the restart") stored) : effects0)
   loop env engine0
 
 -- | Step the engine with an event, carry out what it says, and journal a

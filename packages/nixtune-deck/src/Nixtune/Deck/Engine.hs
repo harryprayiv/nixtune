@@ -228,6 +228,15 @@ data Engine = Engine
   { eCfg :: !Config
   , eSettings :: !Settings
   , eTargetPct :: !Int
+  , -- | The level the journal was last told of, and who asked for the
+    -- level there is now. Every level the room is left at is written
+    -- down with who asked for it (see the save in `step`): the owner
+    -- came home to a room at 14 of 100, playing so quietly he took it
+    -- for silent, and nothing anywhere said when it had got there or
+    -- who had put it there (2026-12-18). A plain `level N`, which is
+    -- what a page's fader sends, was not journaled at all.
+    eLevelSaid :: !Int
+  , eLevelBy :: !B.ByteString
   , -- | The level a mute left, to go back to on an unmute.
     eUnmuted :: !(Maybe Int)
   , ePos :: !Double
@@ -341,6 +350,8 @@ new cfg settings target now =
           { eCfg = cfg
           , eSettings = settings
           , eTargetPct = target
+          , eLevelSaid = target
+          , eLevelBy = "nobody yet: it is the level the deck started with"
           , eUnmuted = Nothing
           , ePos = percentToDb target
           , eMotion = Nothing
@@ -728,13 +739,15 @@ take' now = \case
 
 asked :: Origin -> Request -> M ()
 asked origin = \case
-  Level p -> forgetUnmuted >> setTarget Nothing p
+  Level p -> forgetUnmuted >> levelBy origin >> setTarget Nothing p
   LevelOver p ms -> do
     forgetUnmuted
+    levelBy origin
     journal ("level: " <> int p <> " over " <> int ms <> " ms")
     setTarget (Just (timedMs ms)) p
   LevelShaped p ms g -> do
     forgetUnmuted
+    levelBy origin
     journal ("level: " <> int p <> " over " <> int ms <> " ms, " <> glideName g)
     setTarget (Just (Shaped g (fromIntegral (max 0 ms) / 1000))) p
   Mute ms -> do
@@ -742,6 +755,7 @@ asked origin = \case
     -- Muting a room that is already silent keeps what an earlier mute
     -- kept, so a second press does not lose the level to come back to.
     when (eTargetPct e > 0) $ modify $ \st -> st {eUnmuted = Just (eTargetPct st)}
+    levelBy origin
     journal ("mute: over " <> int ms <> " ms, keeping " <> maybe "nothing" int (if eTargetPct e > 0 then Just (eTargetPct e) else eUnmuted e))
     setTarget (Just (timedMs ms)) 0
   Unmute ms -> do
@@ -749,6 +763,7 @@ asked origin = \case
     forgetUnmuted
     case eUnmuted e of
       Just p | eTargetPct e == 0 -> do
+        levelBy origin
         journal ("unmute: to " <> int p <> " over " <> int ms <> " ms")
         setTarget (Just (timedMs ms)) p
       Just _ -> journal "unmute: the level was set since the mute; left as it is"
@@ -780,6 +795,14 @@ tune f = do
 -- | Forget the level a mute kept.
 forgetUnmuted :: M ()
 forgetUnmuted = modify $ \st -> st {eUnmuted = Nothing}
+
+-- | Remember who asked for the level, for the journal.
+levelBy :: Origin -> M ()
+levelBy origin = modify $ \st -> st {eLevelBy = who}
+  where
+    who = case origin of
+      FromPage (ConnId n) -> "a page (connection " <> int n <> ")"
+      FromClient c -> "an MPD client (" <> B.pack (show c) <> ")"
 
 -- | A pace over so many milliseconds.
 timedMs :: Int -> Pace
@@ -986,7 +1009,8 @@ report st block = do
       when (eBooted e && quiet && abs (v - ours) > 1) $
         modify $ \y ->
           y
-            { eTargetPct = v
+            { eLevelBy = "the card's own control, set from outside the deck"
+            , eTargetPct = v
             , ePos = percentToDb v
             , eWritten = Just (percentToDb v)
             , eSaveDue = Just (eNow y + saveAfter)
@@ -1391,6 +1415,12 @@ housekeep = do
   e <- get
   forM_ (eSaveDue e) $ \t -> when (eNow e >= t) $ do
     modify $ \st -> st {eSaveDue = Nothing}
+    -- The level has stood still long enough to be kept. That is the
+    -- moment it is written down: once for a fader dragged through
+    -- thirty values, and always with the value the room was left at.
+    when (eTargetPct e /= eLevelSaid e) $ do
+      journal ("level: now " <> int (eTargetPct e) <> " of 100, was " <> int (eLevelSaid e) <> ", asked by " <> eLevelBy e)
+      modify $ \st -> st {eLevelSaid = eTargetPct e}
     emit (Save (eSettings e) (eTargetPct e))
   when (isStreaming e) $ do
     grant

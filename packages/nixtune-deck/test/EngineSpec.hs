@@ -482,6 +482,20 @@ spec = do
           steps = zipWith (-) (drop 1 written) written
       last written `shouldBe` (fromIntegral (round (percentToDb' 90 * 2) :: Int) / 2)
       all (\d -> d > 0 && d <= 0.5 + 1e-9) steps `shouldBe` True
+    it "writes down each level the room is left at, once, with who asked for it" $ do
+      let said fx = [l | Journal l <- fx, "level: " `B.isPrefixOf` l]
+          run' (e, acc) t = let (e', fx) = step t Nothing e in (e', acc <> fx)
+          -- A fader dragged from 50 through 40 and 30 to 14.
+          drag e = foldl (\(x, acc) (t, p) -> let (x', fx) = step t (Just (Asked (FromPage (ConnId 7)) (Level p))) x in (x', acc <> fx)) (e, []) [(100, 40), (150, 30), (200, 14)]
+          (e1, during) = drag (fst linked)
+          (e2, after) = foldl run' (e1, []) [300, 400 .. 20000]
+          (e3, again) = foldl run' (e2, []) [20100, 20200 .. 40000]
+          (e4, fx4) = step 40100 (Just (Asked (FromClient (ClientId 2)) (Level 25))) e3
+          (_, later) = foldl run' (e4, fx4) [40200, 40300 .. 60000]
+      said during `shouldBe` []
+      said after `shouldBe` ["level: now 14 of 100, was 50, asked by a page (connection 7)"]
+      said again `shouldBe` []
+      said later `shouldBe` ["level: now 25 of 100, was 14, asked by an MPD client (ClientId 2)"]
     it "runs a cut at once, as MPD's own cut, and answers a client when MPD has" $ do
       let (e1, fx1) = step 100 (Just (ClientCut (ClientId 3) Bare ["next"])) (fst linked)
           jobs = [j | Run j (DoCut _) <- fx1]

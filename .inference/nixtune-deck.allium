@@ -1166,6 +1166,14 @@ default KnownIssue natural_mark_early = {
     closes_when: "measured against the real MPD on the Pi; if it is there, the mark is placed from the stream's own border (the bytes MPD's pipe output writes at a song change) rather than from elapsed"
 }
 
+default KnownIssue quiet_room_taken_for_silent = {
+    repo: nixtune,
+    name: "the kitchen was found at level 14 of 100 after hours unattended, and nothing recorded when or by whom",
+    status: open,
+    effect: "2026-12-18. The owner left a 3,173 track classical queue playing, kitchen grouped with labtunes since 13:40, and came back about 18:56 to what he took for silence. MPD was playing and crossfading, none of mpd, nixtune-deck, nixtune-room, nixtune-player had restarted since the 13:29 boot, the card was RUNNING and fed without a break since 13:40, and the level was 14, at which quiet piano is close to inaudible. At 25 it was heard. The deck's journal for the boot has no level line at all, his own change to 25 included: a plain `level N`, which is what a page's fader sends, was never journaled, only timed and shaped ones, and the level the deck starts with was never said. So whether 14 was kept across the day's six restarts of the player or was set during the afternoon by a page somewhere cannot be told. CHANGED: every level the room is left at is journaled once it has stood still long enough to be kept (`level: now 14 of 100, was 50, asked by a page (connection 7)`), with who asked: a page and its connection, an MPD client, or the card's own control; and the deck says at each start the level it starts with and whether it was kept from before. Tried 2026-12-18: 158 tests pass, no warnings (GHC 9.4.7), one new: a fader dragged 40, 30, 14 writes nothing while it moves and one line when it rests, nothing again while nothing changes, and a client's 25 after it a second line. Not seen on a player. ALSO SEEN THAT EVENING AND NOT EXPLAINED: on `play` after a 23 minute pause the Sendspin player logged `Sync error 678275.1 ms too large; scheduling reanchor`, then an underflow and a new start; MPD logged decoder resyncs on four files between 15:16 and 16:53, which are damaged files and were probably heard; and each of the player's shutdowns that day failed to unmount /srv/music and left the journal marked uncleanly shut down.",
+    closes_when: "the next time a room is found quieter than it was left, the journal names the level, the time and the asker; and the 678 s sync error is either reproduced and explained or shown not to recur"
+}
+
 ------------------------------------------------------------
 -- Open questions
 ------------------------------------------------------------
