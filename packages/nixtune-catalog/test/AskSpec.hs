@@ -97,10 +97,10 @@ spec = describe "asking the services" $ do
       -- tracks, a two-disc and a six-disc edition fifty years on.
       let first = [ Pressing (B.pack ("lp" <> show n)) "1967-05-26" True [ 13 ] | n <- [ 1 :: Int .. 9 ] ]
           tape = Pressing "tape" "1967" True [ 14 ]
-          cd = Pressing "cd" "1987-06-01" True [ 13 ]
+          onCd = Pressing "cd" "1987-06-01" True [ 13 ]
           two = Pressing "two" "2017-05-26" True [ 13, 18 ]
           six = Pressing "six" "2017-05-26" True [ 13, 18, 15, 19, 39, 39 ]
-      firstPressed (six : two : cd : tape : first) `shouldBe` Just (1967, 13)
+      firstPressed (six : two : onCd : tape : first) `shouldBe` Just (1967, 13)
       ordinal (pMedia six) 1 13 `shouldBe` Just 13
       ordinal (pMedia six) 2 1 `shouldBe` Just 14
       ordinal (pMedia six) 4 1 `shouldBe` Just 47

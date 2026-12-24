@@ -37,6 +37,9 @@
 --            say, and why (Verdict). Written again from the tables
 --            above on every pass, so it never holds anything they do
 --            not.
+--   shelved  what became of each new file that was to be put into the
+--            library (Shelve): shelved, a duplicate, held in the queue
+--            for want of tags, or failed, and why.
 --   meta     the schema's version and the walk counter.
 module Nixtune.Catalog.Schema
   ( schema
@@ -223,6 +226,17 @@ schema =
   -- Whether a suspect's sound is against its tags, or only its length
   -- (Verdict.bySound).
   , "alter table verdicts add column if not exists by_sound boolean not null default false"
+  -- `path` is where the file was found: in the queue for one held
+  -- there, in the renamed directory for the rest.
+  , "create table if not exists shelved (\
+    \ path text primary key,\
+    \ came_from text,\
+    \ state text not null check (state in ('shelved', 'duplicate', 'held', 'failed')),\
+    \ reason text not null default '',\
+    \ shelved_as text,\
+    \ crc text,\
+    \ at timestamptz not null default now())"
+  , "create index if not exists shelved_state on shelved (state)"
   ]
 -- | The table of albums a page is waiting to hear about. By itself as
 -- well as in `schema`, because the api writes to it and may be started

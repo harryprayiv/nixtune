@@ -47,6 +47,13 @@
 --          thread and a connection of its own; and every file is judged
 --          again after each probe.
 --
+--   SHELVE With a queue, a renamed directory and a library named, new
+--          music is put away before each walk (Shelve): named from its
+--          tags, moved, copied into the library with its checksum in
+--          its name, and the copy read back. It is the one stage that
+--          writes to the music. What became of each file is kept in
+--          the table `shelved` and said once.
+--
 --   STATUS With a status file configured, the counts of files at each
 --          stage, the pace and the time of the last whole pass are
 --          kept in it (Report), for the node exporter and for a status
@@ -57,6 +64,8 @@ module Nixtune.Catalog.Catalog
   , status
   , want
   , hear
+  , shelved
+  , names
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -81,7 +90,9 @@ import Nixtune.Catalog.Psql qualified as Psql
 import Nixtune.Catalog.Report (Report (..))
 import Nixtune.Catalog.Report qualified as Report
 import Nixtune.Catalog.Schema (schema)
+import Nixtune.Catalog.Name (Fit (..), Tagged (..), fit, totalDiscsFrom)
 import Nixtune.Catalog.Settings (Settings (..), Wish (..))
+import Nixtune.Catalog.Shelve (Does (..), Fate (..), Note (..), Places (..), Tally (..), fateWord, shelve)
 import Nixtune.Catalog.Json qualified as Json
 import Nixtune.Catalog.Sound (Loudness (..), Traits (..), Wheel (..), analysisVersion, arrayLiteral, camelot)
 import Nixtune.Catalog.Sound qualified as Sound
@@ -206,7 +217,9 @@ serve s = do
   askDb <- forM verifying (\_ -> (,) <$> Psql.open (psqlPath s) (database s) <*> Psql.open (psqlPath s) (database s))
   let hands = Hands (allowed pacer) (restFrom pacer) ((/= Closed) <$> look pacer) say
   recount board db
+  drySaid <- newIORef False
   let pass = do
+        shelveAll s pacer db drySaid
         walkAll s pacer db
         recount board db
         probeAll s plan pacer board db
@@ -763,6 +776,186 @@ status s = do
   forM_ wants $ \r -> say ("wanted " <> unwords [ untext v | Just v <- r ])
   judged <- rows db "select verdict, count(*) from verdicts group by verdict order by verdict"
   forM_ judged $ \r -> say ("verdict " <> unwords [ untext v | Just v <- r ])
+  -- How far each of the slower jobs has got, of the sounds there are.
+  sounds <- rows db "select count(distinct audio_id) from tracks t join files f on f.path = t.path where f.stage = 'probed'"
+  let ofAll = case sounds of
+        [ [ Just n ] ] -> " of " <> untext n <> " sounds"
+        _ -> ""
+  forM_ [ ("fingerprinted", "prints", "printed"), ("asked of AcoustID", "asked", "answered"), ("levels measured", "levels", "measured") ] $ \(what, table, good) -> do
+    r <- rows db ("select count(*) filter (where state = '" <> good <> "'), count(*) filter (where state = 'failed') from " <> table)
+    forM_ r $ \case
+      [ Just a, Just b ] -> say (what <> " " <> untext a <> ofAll <> ", failed " <> untext b)
+      _ -> pure ()
+  albums <- rows db "select (select count(distinct mb_release_group) from tracks where mb_release_group is not null), (select count(*) from albums), (select count(*) from albums where state = 'known')"
+  forM_ albums $ \case
+    [ Just a, Just b, Just c ] -> say ("albums in the tags " <> untext a <> ", asked of MusicBrainz " <> untext b <> ", known there " <> untext c)
+    _ -> pure ()
+  recordings <- rows db "select (select count(distinct mb_recording) from tracks where mb_recording is not null), (select count(*) from recordings)"
+  forM_ recordings $ \case
+    [ Just a, Just b ] -> say ("recordings in the tags " <> untext a <> ", asked of MusicBrainz " <> untext b)
+    _ -> pure ()
+  put <- rows db "select state, count(*) from shelved group by state order by state"
+  forM_ put $ \r -> say ("new music " <> unwords [ untext v | Just v <- r ])
+  Psql.close db
+
+-- ---------------------------------------------------------------------
+-- New music
+
+-- | The three directories, when all are given.
+places :: Settings -> Maybe Places
+places s = Places <$> shelveQueue s <*> shelveRenamed s <*> shelveLibrary s
+
+-- | A number no other program is likely to ask PostgreSQL to hold as
+-- an advisory lock. The stage holds it while it works, so two
+-- catalogs given the same directories do not both copy one file.
+shelveLock :: ByteString
+shelveLock = "8611122401"
+
+-- | Put new music away (Shelve), record what became of each file, and
+-- say what is new since the last pass.
+shelveAll :: Settings -> Pacer -> Db -> IORef Bool -> IO ()
+shelveAll s pacer db drySaid = forM_ (places s) $ \p -> do
+  got <- rows db ("select pg_try_advisory_lock(" <> shelveLock <> ")")
+  if got /= [ [ Just "t" ] ]
+    then say "shelve: another catalog is putting new music away just now, so this pass does not"
+    else do
+      quiet <- readIORef drySaid
+      let tools = Tools (ffprobePath s) (ffmpegPath s)
+          does =
+            Does
+              { dPause = void (allowed pacer)
+              , dSay = if quiet then const (pure ()) else say
+              , dProbe = probe tools
+              , dDry = dryRun s
+              , dSettle = fromIntegral (settleSeconds s)
+              }
+      done <- shelve does p
+      void (rows db ("select pg_advisory_unlock(" <> shelveLock <> ")"))
+      case done of
+        Left why -> say ("shelve: nothing was done: " <> why)
+        Right (t, notes) -> do
+          news <- if dryRun s then pure notes else recordShelved db notes
+          let line n = case nFate n of
+                Shelved -> "shelve: [COPY] " <> nPath n <> " -> " <> fromMaybe "" (nAs n)
+                Duplicate -> "shelve: [SKIP DUP] " <> nPath n <> ": " <> nReason n
+                Held -> "shelve: left in the queue: " <> nPath n <> ": " <> nReason n
+                Failed -> "shelve: FAILED " <> nPath n <> ": " <> nReason n
+              most = 60
+          unless quiet $ do
+            mapM_ (say . line) (take most news)
+            when (length news > most) (say ("shelve: and " <> show (length news - most) <> " more; `nixtune-catalog shelved` lists what was not put away"))
+          when (dryRun s) (writeIORef drySaid True)
+          when (tTaken t + tCopied t + tFailed t > 0 || not (null news) || (dryRun s && not quiet)) $
+            say
+              ( "shelve: "
+                  <> (if dryRun s then "DRY RUN, nothing was written. Would have taken in " else "took in ")
+                  <> show (tTaken t)
+                  <> " from the queue and copied "
+                  <> show (tCopied t)
+                  <> " into the library; "
+                  <> show (tDuplicate t)
+                  <> " duplicates, "
+                  <> show (tHeld t)
+                  <> " left in the queue, "
+                  <> show (tFailed t)
+                  <> " failed, "
+                  <> show (tThere t)
+                  <> " already in the library, "
+                  <> show (tPassed t)
+                  <> " under names that are not taken, "
+                  <> show (tSettling t)
+                  <> " changed too lately to touch"
+              )
+
+-- | Keep what became of each file, and give back the notes that say
+-- something the table did not already say. A file that was held or
+-- failed and is not any more has its row taken out.
+recordShelved :: Db -> [Note] -> IO [Note]
+recordShelved db notes = do
+  exec db "create temporary table if not exists shelving (path text primary key, came_from text, state text, reason text, shelved_as text, crc text)"
+  exec db "truncate shelving"
+  let byPath = [ (text (nPath n), n) | n <- notes ]
+  copyIn
+    db
+    "shelving (path, came_from, state, reason, shelved_as, crc)"
+    [ [ Just path, text <$> nCameFrom n, Just (text (fateWord (nFate n))), Just (text (nReason n)), text <$> nAs n, text <$> nCrc n ]
+    | (path, n) <- byPath
+    ]
+  new <- rows db "select n.path from shelving n left join shelved s on s.path = n.path where s.path is null or s.state <> n.state or s.reason <> n.reason"
+  exec db
+    "insert into shelved (path, came_from, state, reason, shelved_as, crc) select path, came_from, state, reason, shelved_as, crc from shelving\
+    \ on conflict (path) do update set came_from = coalesce(excluded.came_from, shelved.came_from), state = excluded.state,\
+    \ reason = excluded.reason, shelved_as = excluded.shelved_as, crc = excluded.crc, at = now()\
+    \ where shelved.state <> excluded.state or shelved.reason <> excluded.reason"
+  exec db "delete from shelved s where s.state in ('held', 'failed') and not exists (select 1 from shelving n where n.path = s.path)"
+  let fresh = [ p | [ Just p ] <- new ]
+  pure [ n | (path, n) <- byPath, path `elem` fresh ]
+
+-- | List the new files that were not put into the library, and why.
+shelved :: Settings -> IO ()
+shelved s = do
+  db <- Psql.open (psqlPath s) (database s)
+  mapM_ (exec db) schema
+  counts <- rows db "select state, count(*) from shelved group by state order by state"
+  when (null counts) (say "nothing has been put away or left out yet")
+  forM_ counts $ \r -> say (unwords [ untext v | Just v <- r ])
+  listed' <- rows db ("select state, path, reason, to_char(at, 'YYYY-MM-DD HH24:MI') from shelved where state <> 'shelved' order by state desc, at desc limit " <> int (listed s))
+  forM_ listed' $ \case
+    [ Just state, Just path, Just reason, Just at ] -> say (untext at <> "  " <> untext state <> "  " <> untext path <> "\n    " <> untext reason)
+    _ -> pure ()
+  Psql.close db
+
+-- | Name every file in the catalog from its tags, the way new music is
+-- named (Name), and count how many are called exactly that in the
+-- library now. Nothing is written or renamed. It is how the naming can
+-- be checked against a library Picard and music.sh named.
+names :: Settings -> IO ()
+names s = do
+  db <- Psql.open (psqlPath s) (database s)
+  mapM_ (exec db) schema
+  all' <-
+    rows
+      db
+      "select f.rel, t.album_artist, t.artist, t.album, t.title, t.date, t.mb_recording, t.track, t.disc,\
+      \ (select g.value from tags g where g.path = t.path and g.key in ('totaldiscs', 'disctotal') order by g.key desc limit 1),\
+      \ (select g.value from tags g where g.path = t.path and g.key in ('disc', 'discnumber') order by g.key limit 1)\
+      \ from tracks t join files f on f.path = t.path where f.stage = 'probed' order by f.rel"
+  let number v = v >>= \b -> case reads (B.unpack b) of
+        [ (n, "") ] -> Just (n :: Int)
+        _ -> Nothing
+      utf v = v >>= either (const Nothing) Just . decodeUtf8'
+      fits =
+        [ (rel', fit tagged rel')
+        | [ Just rel, albumArtist', artist', album', title', date', recording, track', disc', total, discTag ] <- all'
+        , Right rel' <- [ decodeUtf8' rel ]
+        , let tagged =
+                Tagged
+                  { tAlbumArtist = utf albumArtist'
+                  , tArtist = utf artist'
+                  , tAlbum = utf album'
+                  , tTitle = utf title'
+                  , tDate = utf date'
+                  , tRecording = utf recording
+                  , tTrack = number track'
+                  , tDisc = number disc'
+                  , tTotalDiscs = totalDiscsFrom total discTag
+                  , tExt = T.takeWhileEnd (/= '.') rel'
+                  }
+        ]
+      count p = length (filter (p . snd) fits)
+      other = \case
+        OtherFolder e -> Just e
+        OtherName e -> Just e
+        _ -> Nothing
+  say (show (length fits) <> " files in the catalog")
+  say (show (count (== Same)) <> " are called exactly what their tags would call them now")
+  say (show (count (\case OtherFolder _ -> True; _ -> False)) <> " would be in another folder")
+  say (show (count (\case OtherName _ -> True; _ -> False)) <> " would be in the same folder under another name")
+  say (show (count (\case Unnamed _ -> True; _ -> False)) <> " could not be named from their tags")
+  say (show (count (== NotShelved)) <> " have names that do not end in _~ and a checksum, so music.sh did not put them there")
+  let differing = [ (rel, e) | (rel, f) <- fits, Just e <- [ other f ] ]
+  unless (null differing) (say ("the first " <> show (min (listed s) (length differing)) <> " that differ, each as it is and then as its tags give it, without the checksum:"))
+  forM_ (take (listed s) differing) $ \(rel, e) -> say ("  is    " <> T.unpack rel <> "\n  tags  " <> T.unpack e)
   Psql.close db
 
 -- | Add one wanted track.

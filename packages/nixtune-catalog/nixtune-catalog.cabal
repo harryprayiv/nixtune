@@ -37,8 +37,10 @@ library
     Nixtune.Catalog.Ask
     Nixtune.Catalog.Catalog
     Nixtune.Catalog.Child
+    Nixtune.Catalog.Crc
     Nixtune.Catalog.Json
     Nixtune.Catalog.Machine
+    Nixtune.Catalog.Name
     Nixtune.Catalog.Pace
     Nixtune.Catalog.Levels
     Nixtune.Catalog.Print
@@ -47,11 +49,13 @@ library
     Nixtune.Catalog.Report
     Nixtune.Catalog.Schema
     Nixtune.Catalog.Settings
+    Nixtune.Catalog.Shelve
     Nixtune.Catalog.Sound
     Nixtune.Catalog.Verdict
     Nixtune.Catalog.Verify
     Nixtune.Catalog.Walk
   build-depends:
+    , array       >=0.5  && <0.6
     , async       >=2.2  && <2.3
     , base        >=4.17 && <5
     , bytestring  >=0.11 && <0.13
@@ -85,6 +89,7 @@ test-suite catalog-tests
     AskSpec
     JsonSpec
     MachineSpec
+    NameSpec
     PaceSpec
     LevelsSpec
     PrintSpec
@@ -92,6 +97,7 @@ test-suite catalog-tests
     PsqlSpec
     ReportSpec
     SettingsSpec
+    ShelveSpec
     SoundSpec
     VerdictSpec
     WalkSpec
@@ -103,4 +109,5 @@ test-suite catalog-tests
     , hspec            >=2.10 && <2.12
     , nixtune-catalog
     , QuickCheck       >=2.14 && <2.18
+    , text
     , unix

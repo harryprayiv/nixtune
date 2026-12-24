@@ -5,6 +5,7 @@ import ApiSpec qualified
 import AskSpec qualified
 import JsonSpec qualified
 import MachineSpec qualified
+import NameSpec qualified
 import PaceSpec qualified
 import LevelsSpec qualified
 import PrintSpec qualified
@@ -12,6 +13,7 @@ import ProbeSpec qualified
 import PsqlSpec qualified
 import ReportSpec qualified
 import SettingsSpec qualified
+import ShelveSpec qualified
 import SoundSpec qualified
 import Test.Hspec (hspec)
 import VerdictSpec qualified
@@ -34,3 +36,5 @@ main = hspec $ do
   PrintSpec.spec
   AskSpec.spec
   VerdictSpec.spec
+  NameSpec.spec
+  ShelveSpec.spec

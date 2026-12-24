@@ -1,6 +1,8 @@
--- | Finding the library's files. The catalog only ever reads the
--- library: this module lists directories and reads sizes and times,
--- and nothing in the package opens a library file for writing.
+-- | Finding the library's files. This module lists directories and
+-- reads sizes and times. Nothing in the package opens a file that is
+-- in the library for writing; the one stage that adds files to the
+-- library, and only adds, is Shelve, which is off until it is given
+-- its directories.
 --
 -- File names are bytes here, as they are on disk. A name that is not
 -- UTF-8 cannot be a row in the database, so it is counted and left out,

@@ -13,7 +13,8 @@
 # it: the pace, the machine readings, the tag reader, the walk over a
 # directory it makes, COPY's text format, the JSON reader, the key
 # wheel, and the analysis runner against two shell scripts standing in
-# for ffmpeg and the extractor. It starts no database and runs neither
+# for ffmpeg and the extractor, the names new music is given, and the
+# putting away of new music in three directories it makes. It starts no database and runs neither
 # ffmpeg nor the extractor; nix/module/catalog.nix hands the program
 # the paths of psql, ffprobe, ffmpeg and the extractor, so the package
 # itself depends on none of them.
@@ -39,6 +40,7 @@ hp.mkDerivation {
   isLibrary = true;
   isExecutable = true;
   libraryHaskellDepends = with hp; [
+    array
     async
     base
     bytestring
@@ -57,6 +59,7 @@ hp.mkDerivation {
     directory
     hspec
     QuickCheck
+    text
     unix
   ];
   testFlags = [ "--qc-max-success=2000" ];

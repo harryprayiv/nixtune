@@ -12,7 +12,7 @@
 # WHAT IT DOES
 # ============================================================================
 #
-# It walks every root, which it only reads, and keeps a row for every
+# It walks every root and keeps a row for every
 # audio file: where it is, every tag it carries, its format, and an id
 # made from its sound alone. Tags and format come from ffprobe; the id is
 # the SHA-256 of the audio packets, from ffmpeg, so a retag leaves it
@@ -106,8 +106,8 @@
 #                with this one by fingerprint. Needs nothing.
 #
 # Each file gets a verdict: verified, plausible, suspect, unchecked or
-# untagged. Nothing is renamed and no tag is written. The library is
-# still only ever read.
+# untagged. The check renames nothing and writes no tag: it
+# only reads the library.
 #
 #   nixtune-catalog suspects     lists the suspect files, why each is
 #                                one, and what AcoustID calls a sound of
@@ -137,6 +137,58 @@
 #
 # Fingerprinting is about a second of one processor a recording, and is
 # done before the analysis in the time between two walks.
+#
+# ============================================================================
+# PUTTING NEW MUSIC AWAY
+# ============================================================================
+#
+# Everything above only reads the music. With shelving.enable the
+# catalog also puts new music into the library, and that is the one
+# thing it does that writes to it. It is off unless turned on, and it
+# writes in shelving.queue, shelving.renamed and shelving.library and
+# nowhere else.
+#
+# Before each walk:
+#
+#   1. Every audio file under shelving.queue that has been left alone
+#      for shelving.settleSeconds is read for its tags and moved to
+#      shelving.renamed as
+#        AlbumArtist/Album (Year)/NN [Artist_Album] Title ~uid.ext
+#      where uid is the first eight characters of its MusicBrainz
+#      recording id. packages/nixtune-catalog/src/Nixtune/Catalog/Name.hs
+#      has the whole rule. A file whose tags cannot name it (no
+#      recording id, no title, no artist) stays in the queue. No tag is
+#      written and nothing is looked up.
+#   2. Every file under shelving.renamed with such a name is copied into
+#      the same folder of shelving.library with the CRC-32 of the whole
+#      file added to its name (name ~uid_~crc.ext). The copy is written
+#      under a temporary name, read back, its checksum compared, and
+#      only then given its name. A file already there is passed over; a
+#      file whose checksum that library folder already holds under
+#      another name is a duplicate and is not copied. Each folder keeps
+#      its checksums in a file called .checksums, and the library keeps
+#      a line for every copy in .sync_log at its root.
+#
+# Nothing in the library is ever deleted or written over. The files in
+# shelving.renamed are left there.
+#
+# What became of each file is in the journal once, and in the catalog:
+#
+#   sudo -u nixtune-catalog nixtune-catalog shelved   what was left in
+#                                 the queue, failed, or was a duplicate
+#   sudo -u nixtune-catalog nixtune-catalog names     names every file
+#                                 already in the catalog from its tags
+#                                 and counts how many are called exactly
+#                                 that; writes nothing
+#
+# shelving.dryRun says in the journal what would be done and writes
+# nothing, not even a checksum file.
+#
+# The catalog's account has to be able to write in all three
+# directories, and the file system they are on has to be mounted for
+# writing on this machine. When it cannot, the journal says which
+# directory and nothing is done. List shelving.library among the roots,
+# so what is put there is catalogued on the walk that follows.
 #
 # ============================================================================
 # THE STATUS FILE
@@ -234,6 +286,14 @@ let
   # (LoadCredential, below).
   acoustidKey = "/run/credentials/nixtune-catalog.service/acoustid";
 
+  # The three directories the service may write in when it puts new
+  # music away, and none when it does not.
+  shelved = lib.optionals cfg.shelving.enable [
+    cfg.shelving.queue
+    cfg.shelving.renamed
+    cfg.shelving.library
+  ];
+
   args = [
     "run"
     "--database"
@@ -293,6 +353,19 @@ let
     "--acoustid-key-file"
     acoustidKey
   ]
+  ++ lib.optionals cfg.shelving.enable (
+    [
+      "--shelve-queue"
+      cfg.shelving.queue
+      "--shelve-renamed"
+      cfg.shelving.renamed
+      "--shelve-library"
+      cfg.shelving.library
+      "--settle-seconds"
+      (toString cfg.shelving.settleSeconds)
+    ]
+    ++ lib.optionals cfg.shelving.dryRun [ "--dry-run" ]
+  )
   ++ lib.optionals (cfg.fetch.command != null) [
     "--fetch-command"
     (toString cfg.fetch.command)
@@ -318,7 +391,8 @@ in
       example = [ "/srv/music" ];
       description = ''
         The directories the library is under, as absolute paths. They are
-        only ever read. A root that is not there, or holds no audio
+        only read, except the one shelving.library names when shelving
+        is on. A root that is not there, or holds no audio
         files, marks nothing in the catalog as gone.
       '';
     };
@@ -547,6 +621,54 @@ in
       };
     };
 
+    shelving = {
+      enable = lib.mkEnableOption ''
+        putting new music into the library: naming each file in
+        shelving.queue from its tags and copying it into
+        shelving.library with its checksum in its name. This is the one
+        thing the catalog does that writes to the music. See "Putting
+        new music away" at the top of nix/module/catalog.nix
+      '';
+      queue = lib.mkOption {
+        type = lib.types.strMatching "/.*";
+        example = "/srv/music/RenameQueue";
+        description = "Where new music is put. Files are moved out of it.";
+      };
+      renamed = lib.mkOption {
+        type = lib.types.strMatching "/.*";
+        example = "/srv/music/Renamed";
+        description = ''
+          Where a new file is moved to under the name its tags give it,
+          and kept. On the same file system as the queue the move is a
+          rename.
+        '';
+      };
+      library = lib.mkOption {
+        type = lib.types.strMatching "/.*";
+        example = "/srv/music/Music";
+        description = ''
+          The library new files are copied into. Files are only ever
+          added to it. List it in roots as well.
+        '';
+      };
+      dryRun = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Say in the journal what would be moved and copied, once after
+          each start of the service, and write nothing at all.
+        '';
+      };
+      settleSeconds = lib.mkOption {
+        type = lib.types.ints.between 0 86400;
+        default = 120;
+        description = ''
+          A new file changed less than this many seconds ago is left for
+          the next pass, so one still being written is not taken.
+        '';
+      };
+    };
+
     fetch = {
       command = lib.mkOption {
         type = lib.types.nullOr lib.types.path;
@@ -577,6 +699,16 @@ in
       {
         assertion = cfg.fetch.command == null || cfg.fetch.intake != null;
         message = "services.nixtune-catalog.fetch.command is set without fetch.intake, so the command would have nowhere to write.";
+      }
+      {
+        assertion =
+          cfg.shelving.enable
+          -> (
+            cfg.shelving.queue != cfg.shelving.renamed
+            && cfg.shelving.queue != cfg.shelving.library
+            && cfg.shelving.renamed != cfg.shelving.library
+          );
+        message = "services.nixtune-catalog.shelving: queue, renamed and library have to be three different directories.";
       }
       {
         assertion = cfg.analysis.enable -> canAnalyse;
@@ -698,8 +830,10 @@ in
         # Read-only and not hidden: a library is often under a home
         # directory.
         ProtectHome = "read-only";
-        ReadOnlyPaths = cfg.roots;
-        ReadWritePaths = lib.optionals (cfg.fetch.intake != null) [ cfg.fetch.intake ];
+        # Every root is read-only to the service except the library new
+        # music is put into, when shelving is on.
+        ReadOnlyPaths = lib.subtractLists shelved cfg.roots;
+        ReadWritePaths = lib.optionals (cfg.fetch.intake != null) [ cfg.fetch.intake ] ++ shelved;
         PrivateTmp = true;
         PrivateDevices = true;
         ProtectKernelTunables = true;

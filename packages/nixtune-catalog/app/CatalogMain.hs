@@ -2,7 +2,7 @@ module Main (main) where
 
 import GHC.IO.Encoding (setFileSystemEncoding, setLocaleEncoding, utf8)
 import Nixtune.Catalog.Api (answer)
-import Nixtune.Catalog.Catalog (hear, serve, status, want)
+import Nixtune.Catalog.Catalog (hear, names, serve, shelved, status, want)
 import Nixtune.Catalog.Machine (describe, survey)
 import Nixtune.Catalog.Settings (Command (..), parse)
 import Nixtune.Catalog.Verify (albumOf, albumsLike, check, copiesLike, keysLike, suspects)
@@ -32,3 +32,5 @@ main = do
     Right (Albums s word) -> albumsLike s word
     Right (Copies s word) -> copiesLike s word
     Right (Keys s word) -> keysLike s word
+    Right (Shelved s) -> shelved s
+    Right (Names s) -> names s

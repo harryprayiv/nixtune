@@ -32,9 +32,12 @@
 -- canonical album lists, no favourites, no similarity. Those are the
 -- next stages and each has a line under "NOT BUILT" at the end.
 --
--- THE LIBRARY IS ONLY EVER READ. Nothing in the package opens a library
--- file for writing, renames one or moves one. The unit mounts every root
--- read-only for the service (ReadOnlyPaths).
+-- THE LIBRARY IS ONLY EVER READ, WITH ONE EXCEPTION SINCE 2026-12-24.
+-- Nothing in the package opens a file that is in the library for
+-- writing, renames one or moves one. With shelving on, new files are
+-- ADDED to the library (rules TakeIn, Shelve); none there is changed.
+-- The unit mounts every root read-only for the service
+-- (ReadOnlyPaths) except the three shelving directories.
 
 config {
     -- services.nixtune-catalog.*
@@ -443,7 +446,7 @@ rule Arrived {
 -- does not object.
 --
 -- V1. A VERDICT IS NOT A CORRECTION. Nothing is renamed and no tag is
--- written. The library is still only ever read.
+-- written. The check only reads the library.
 
 entity Print {
     -- One for each sound (audio_id).
@@ -1283,6 +1286,137 @@ rule ApiDoubts {
         -- playlists and `sure 1` leave both out, as before.
         -- 0.08 s for 3,000 files on the library-sized database.
 }
+
+-- ---------------------------------------------------------------------
+-- New music (added 2026-12-24)
+--
+-- THE ONE STAGE THAT WRITES TO THE MUSIC. Until this date the catalog
+-- only read the library. The owner named new files by hand: MusicBrainz
+-- Picard moved them from RenameQueue to Renamed under a naming script,
+-- and a shell script of his, music.sh, copied them from Renamed into
+-- Music with a CRC-32 (toybox's crc32) in each name. He asked for both
+-- to be ported to blade: "I am very tired of having to manually rerun
+-- this script and also fed up with how many issues picard presented me
+-- with." Name.hs, Crc.hs, Shelve.hs; Catalog.shelveAll.
+-- ---------------------------------------------------------------------
+
+rule NameFromTags {
+    -- Picard's script, to the letter, and what Picard does around it.
+    let uid = first 8 characters of tags.musicbrainz_recordingid
+    let clean(v) = v with "/" made "_" (Picard, before the script), then without : < > ! @ # ^ & |
+    let folder = clean(tags.albumartist, or tags.artist when there is none)
+    ensures:
+        with an album:
+            name = folder / clean(album) + " (" + year(date) + ")" when there is a date
+                 / [disc as 2 digits + "_" when totaldiscs > 1] + track as 2 digits
+                   + " [" + clean(artist) + "_" + clean(album) + "] " + clean(title) + " ~" + uid + "." + lower(ext)
+        with none:
+            name = folder / clean(artist) + "_" + clean(title) + " ~" + uid + "." + lower(ext)
+        each part of the path loses the spaces at its ends, and one that begins with "." begins with "_"
+        no name when there is no recording id, no title, or neither artist; the reason is given
+    -- totaldiscs is its own tag or the "2" of a disc number "1/2".
+    -- ASSUMED FROM PICARD'S SOURCE AS REMEMBERED, NOT SEEN ON HIS FILES:
+    -- the "/" to "_" before the script, the trimming, the leading dot.
+    -- NamesCommand is how that is checked against his library.
+}
+
+rule TakeIn {
+    when: PassBegins() or OnceRun()
+    requires: config.shelve_queue, config.shelve_renamed and config.shelve_library all set
+    requires: Ready()
+    ensures:
+        for f in audio files under config.shelve_queue not changed in the last config.settle_seconds:
+            if NameFromTags(probe(f)) is a name:
+                f is moved to config.shelve_renamed / name, or "name (1)", "name (2)" when that is taken
+                -- a rename on one file system; across two, a copy read back and compared before f is removed
+            else:
+                f stays; Shelved(f) = held with the reason
+    -- No tag is written and nothing is looked up. A file is named from
+    -- the tags it arrives with. Folders left empty in the queue stay.
+}
+
+rule Shelve {
+    -- music.sh's loop.
+    when: TakeIn has run
+    ensures:
+        for f under config.shelve_renamed whose name ends "~" + 8 hex digits [+ spaces + "(n)"] + "." + ext:
+            let crc = the folder's .checksums line for f's whole name, else CRC-32 of f, then written there
+            let dest = config.shelve_library / f's folder / f's stem without " (n)" + "_~" + crc + "." + ext
+            if dest exists: nothing
+            else if crc is in the library folder's .checksums: Shelved(f) = duplicate; nothing is copied
+            else:
+                f is copied to dest + ".tmp", read back, and renamed to dest only if its CRC-32 is crc
+                the library folder's .checksums gets "crc  name"; .sync_log at the library's root gets music.sh's COPY line
+                Shelved(f) = shelved, with dest and where in the queue f came from
+        f is left in config.shelve_renamed
+    invariant: no file in config.shelve_library is deleted or written over
+    -- NOT AS music.sh: the cached checksum is taken for the whole name
+    -- (music.sh matched the name anywhere in a line); a duplicate is
+    -- told once, not on every run, and gets no .sync_log line; there is
+    -- no .console_log; a file changed in the last config.settle_seconds
+    -- with no cached checksum waits.
+}
+
+rule Ready {
+    ensures: nothing is moved or copied unless
+        the three directories exist, none is another or inside another,
+        config.shelve_library / .dedupe.lock is not there (music.sh's lock),
+        and each can be written to by the catalog's account (not asked on a dry run)
+    ensures: the journal says which of these failed, every pass
+    -- One catalog at a time: PostgreSQL advisory lock 8611122401.
+}
+
+rule ShelveDryRun {
+    requires: config.dry_run
+    ensures: nothing is written anywhere, not a file, not a .checksums line, not a row
+    ensures: the journal says each move and copy that would be made, on the first pass after a start, and the counts
+}
+
+rule ShelveSaid {
+    ensures: each Shelved that is new or changed is in the journal once (60 lines a pass at most, then a count)
+    ensures: a file no longer held or failed has its row taken out
+}
+
+rule ShelvedCommand {
+    when: `nixtune-catalog shelved [--limit N]`
+    ensures: prints the count of each state and the files held, failed or duplicate, newest first, each with its reason
+}
+
+rule NamesCommand {
+    when: `nixtune-catalog names [--limit N]`
+    ensures: for every probed file, NameFromTags of its catalogued tags is set against its path under its root without "_~crc"
+    ensures: prints how many are the same, in another folder, under another name, unnameable, or not named by music.sh,
+             and the first N that differ as they are and as their tags give them
+    ensures: writes nothing
+}
+
+rule StatusCommand {
+    -- Extended 2026-12-24: the owner asked how far blade had got after a week.
+    when: `nixtune-catalog status`
+    ensures: also prints, of the sounds there are: fingerprinted, asked of AcoustID, levels measured (each with failed);
+             albums in the tags, asked of MusicBrainz, known; recordings in the tags, asked; new music by state
+}
+
+-- TRIED 2026-12-24, on the workspace (GHC 9.4.7, PostgreSQL 16, ffmpeg):
+--   235 tests pass (207 before), no warnings on a build from nothing,
+--   tests included. A warning in test/AskSpec.hs from 2026-12-18 (a
+--   shadowed name) was found and removed: "no warnings" said that day
+--   had not covered the tests.
+--   CRC-32 of "123456789" is cbf43926, and three files the stage copied
+--   have in their names the CRC-32 Python's zlib computes for them.
+--   toybox itself was not run.
+--   The real program, once, over five files ffmpeg made: two FLACs with
+--   the same tags, one of a two-disc album by an artist whose album
+--   starts "...", one with no album and "&" and ":" in its title, one
+--   MP3 with no tags. Dry run: four WOULD TAKE IN lines, the MP3 left,
+--   no file written. Real run: four moved (the second same-named one as
+--   " (1)"), three copied, one already there, the MP3 held; .checksums
+--   on both sides and .sync_log as music.sh wrote them. A third run did
+--   and said nothing. `names` then found 3 of 3 the same.
+-- NOT TRIED: his NAS, his mount (is it writable on blade, and by the
+--   catalog's account), the module evaluated by Nix (it parses), GHC
+--   9.12.4, and Picard's own output for the same tags, which `names`
+--   on blade is for.
 
 rule ApiSuspect {
     -- Added 2026-12-17.

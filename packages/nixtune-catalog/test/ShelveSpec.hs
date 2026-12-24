@@ -1,0 +1,156 @@
+module ShelveSpec (spec) where
+
+import Control.Monad (forM_)
+import Data.ByteString.Char8 qualified as B
+import Data.ByteString.Lazy.Char8 qualified as BL
+import Data.Either (isLeft)
+import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.List (sort)
+import Nixtune.Catalog.Crc (crc32, crcOfFile, hex)
+import Nixtune.Catalog.Probe (Facts, factsFrom)
+import Nixtune.Catalog.Shelve
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getTemporaryDirectory, listDirectory, removePathForcibly)
+import System.Posix.Process (getProcessID)
+import Test.Hspec
+
+-- | Tags, as a probe would have read them, for a file whose name
+-- starts with a title. A name that starts with "untagged" has none.
+tagsFor :: FilePath -> Either String Facts
+tagsFor file
+  | "broken" `B.isInfixOf` B.pack file = Left "ffprobe ended with 1"
+  | "untagged" `B.isInfixOf` B.pack file = Right (factsFrom "hash" Nothing [])
+  | otherwise =
+      Right
+        ( factsFrom
+            "hash"
+            Nothing
+            [ ("format.tags.title", B.takeWhile (/= '.') (B.pack name))
+            , ("format.tags.artist", "Adele")
+            , ("format.tags.album", "19")
+            , ("format.tags.date", "2008-01-28")
+            , ("format.tags.track", "1/12")
+            , ("format.tags.MUSICBRAINZ_TRACKID", "27e08fb0-1111-2222-3333-444444444444")
+            ]
+        )
+  where
+    name = reverse (takeWhile (/= '/') (reverse file))
+
+-- | Three empty directories of this test's own, and the settings to
+-- work in them.
+withPlaces :: String -> (Places -> IO a) -> IO a
+withPlaces label act = do
+  pid <- getProcessID
+  tmp <- getTemporaryDirectory
+  let base = tmp <> "/nixtune-shelve-test-" <> show pid <> "-" <> label
+      p = Places (base <> "/queue") (base <> "/renamed") (base <> "/library")
+  removePathForcibly base
+  forM_ [ pQueue p, pRenamed p, pLibrary p ] (createDirectoryIfMissing True)
+  r <- act p
+  removePathForcibly base
+  pure r
+
+does :: Bool -> Does
+does dry = Does (pure ()) (const (pure ())) (pure . tagsFor) dry 0
+
+-- | Every file under a directory, as paths below it.
+tree :: FilePath -> IO [FilePath]
+tree dir = do
+  names <- listDirectory dir
+  fmap (sort . concat) $ mapM (\n -> do
+    isDir <- doesDirectoryExist (dir <> "/" <> n)
+    if isDir then map ((n <> "/") <>) <$> tree (dir <> "/" <> n) else pure [ n ]) names
+
+-- cbf43926 is the checksum of "123456789".
+spec :: Spec
+spec = describe "putting new music away" $ do
+  describe "the checksum" $ do
+    it "is the CRC-32 that toybox, zlib and gzip compute" $ do
+      hex (crc32 "123456789") `shouldBe` "cbf43926"
+      hex (crc32 "") `shouldBe` "00000000"
+      hex (crc32 "The quick brown fox jumps over the lazy dog") `shouldBe` "414fa339"
+    it "is the same read from a file" $ withPlaces "crc" $ \p -> do
+      BL.writeFile (pQueue p <> "/x") (BL.replicate 3000000 'a' <> "123456789")
+      fromFile <- crcOfFile (pQueue p <> "/x")
+      fromFile `shouldBe` Right (hex (crc32 (BL.replicate 3000000 'a' <> "123456789")))
+  it "reads a .checksums file: a checksum, two spaces, a name" $
+    cacheLines "a50dcafb  01 [Adele_19] Daydreamer ~27e08fb0.mp3\nnot a line\nabc  short\n" `shouldBe` [ ("a50dcafb", "01 [Adele_19] Daydreamer ~27e08fb0.mp3") ]
+  it "moves a new file to its name, copies it into the library with its checksum, and writes down that it did" $ withPlaces "whole" $ \p -> do
+    createDirectoryIfMissing True (pQueue p <> "/some download")
+    B.writeFile (pQueue p <> "/some download/Daydreamer.MP3") "123456789"
+    Right (t, notes) <- shelve (does False) p
+    (tTaken t, tCopied t, tHeld t, tFailed t) `shouldBe` (1, 1, 0, 0)
+    map nFate notes `shouldBe` [ Shelved ]
+    map nCameFrom notes `shouldBe` [ Just (pQueue p <> "/some download/Daydreamer.MP3") ]
+    tree (pQueue p) `shouldReturn` []
+    tree (pRenamed p) `shouldReturn` [ "Adele/19 (2008)/.checksums", "Adele/19 (2008)/01 [Adele_19] Daydreamer ~27e08fb0.mp3" ]
+    tree (pLibrary p) `shouldReturn` [ ".sync_log", "Adele/19 (2008)/.checksums", "Adele/19 (2008)/01 [Adele_19] Daydreamer ~27e08fb0_~cbf43926.mp3" ]
+    B.readFile (pLibrary p <> "/Adele/19 (2008)/01 [Adele_19] Daydreamer ~27e08fb0_~cbf43926.mp3") `shouldReturn` "123456789"
+    B.readFile (pLibrary p <> "/Adele/19 (2008)/.checksums") `shouldReturn` "cbf43926  01 [Adele_19] Daydreamer ~27e08fb0_~cbf43926.mp3\n"
+    B.readFile (pRenamed p <> "/Adele/19 (2008)/.checksums") `shouldReturn` "cbf43926  01 [Adele_19] Daydreamer ~27e08fb0.mp3\n"
+    log' <- B.readFile (pLibrary p <> "/.sync_log")
+    B.drop 21 log' `shouldBe` " COPY Adele/19 (2008)/01 [Adele_19] Daydreamer ~27e08fb0.mp3 -> Adele/19 (2008)/01 [Adele_19] Daydreamer ~27e08fb0_~cbf43926.mp3\n"
+    -- And a second run finds it there and does nothing.
+    was <- tree (pLibrary p)
+    Right (again, notes') <- shelve (does False) p
+    (tTaken again, tCopied again, tThere again, notes') `shouldBe` (0, 0, 1, [])
+    tree (pLibrary p) `shouldReturn` was
+  it "leaves a file its tags cannot name in the queue, and says why" $ withPlaces "held" $ \p -> do
+    B.writeFile (pQueue p <> "/untagged.flac") "abc"
+    B.writeFile (pQueue p <> "/broken.flac") "abc"
+    Right (t, notes) <- shelve (does False) p
+    (tTaken t, tCopied t, tHeld t) `shouldBe` (0, 0, 2)
+    map (\n -> (nFate n, nReason n)) notes
+      `shouldBe` [ (Held, "it could not be read: ffprobe ended with 1"), (Held, "it has no MusicBrainz recording id in its tags") ]
+    tree (pQueue p) `shouldReturn` [ "broken.flac", "untagged.flac" ]
+    tree (pLibrary p) `shouldReturn` []
+  it "gives a second file of the same name a (1), as Picard did, and the library still gets one copy" $ withPlaces "again" $ \p -> do
+    B.writeFile (pQueue p <> "/Daydreamer.mp3") "123456789"
+    Right _ <- shelve (does False) p
+    B.writeFile (pQueue p <> "/Daydreamer.mp3") "123456789"
+    Right (t, _) <- shelve (does False) p
+    (tTaken t, tCopied t, tThere t) `shouldBe` (1, 0, 2)
+    tree (pRenamed p) `shouldReturn` [ "Adele/19 (2008)/.checksums", "Adele/19 (2008)/01 [Adele_19] Daydreamer ~27e08fb0 (1).mp3", "Adele/19 (2008)/01 [Adele_19] Daydreamer ~27e08fb0.mp3" ]
+    (filter (/= ".sync_log") <$> tree (pLibrary p)) `shouldReturn` [ "Adele/19 (2008)/.checksums", "Adele/19 (2008)/01 [Adele_19] Daydreamer ~27e08fb0_~cbf43926.mp3" ]
+  it "does not copy a file whose checksum the library folder already has under another name" $ withPlaces "dup" $ \p -> do
+    B.writeFile (pQueue p <> "/Daydreamer.mp3") "123456789"
+    B.writeFile (pQueue p <> "/Other.mp3") "123456789"
+    Right (t, notes) <- shelve (does False) p
+    (tTaken t, tCopied t, tDuplicate t) `shouldBe` (2, 1, 1)
+    sort (map nFate notes) `shouldBe` sort [ Shelved, Duplicate ]
+    (length . filter (/= ".sync_log") <$> tree (pLibrary p)) `shouldReturn` 2
+  it "copies what was already in the renamed directory, and passes over names music.sh did not take" $ withPlaces "renamed" $ \p -> do
+    createDirectoryIfMissing True (pRenamed p <> "/A/B (2001)")
+    B.writeFile (pRenamed p <> "/A/B (2001)/01 [A_B] C ~0123abcd.flac") "123456789"
+    B.writeFile (pRenamed p <> "/A/B (2001)/02 no id.flac") "x"
+    Right (t, _) <- shelve (does False) p
+    (tCopied t, tPassed t) `shouldBe` (1, 1)
+    doesFileExist (pLibrary p <> "/A/B (2001)/01 [A_B] C ~0123abcd_~cbf43926.flac") `shouldReturn` True
+  it "writes nothing anywhere on a dry run, and says what it would do" $ withPlaces "dry" $ \p -> do
+    B.writeFile (pQueue p <> "/Daydreamer.mp3") "123456789"
+    createDirectoryIfMissing True (pRenamed p <> "/A/B (2001)")
+    B.writeFile (pRenamed p <> "/A/B (2001)/01 [A_B] C ~0123abcd.flac") "123456789"
+    said <- newIORef []
+    Right (t, _) <- shelve (does True) { dSay = \l -> modifyIORef' said (l :) } p
+    (tTaken t, tCopied t) `shouldBe` (1, 1)
+    tree (pQueue p) `shouldReturn` [ "Daydreamer.mp3" ]
+    tree (pRenamed p) `shouldReturn` [ "A/B (2001)/01 [A_B] C ~0123abcd.flac" ]
+    tree (pLibrary p) `shouldReturn` []
+    (sort <$> readIORef said)
+      `shouldReturn` [ "shelve: [WOULD COPY] A/B (2001)/01 [A_B] C ~0123abcd.flac -> A/B (2001)/01 [A_B] C ~0123abcd_~cbf43926.flac"
+                     , "shelve: [WOULD TAKE IN] Daydreamer.mp3 -> Adele/19 (2008)/01 [Adele_19] Daydreamer ~27e08fb0.mp3"
+                     ]
+  it "leaves alone a file that was changed too lately" $ withPlaces "settle" $ \p -> do
+    B.writeFile (pQueue p <> "/Daydreamer.mp3") "123456789"
+    Right (t, _) <- shelve (does False) { dSettle = 3600 } p
+    (tTaken t, tSettling t) `shouldBe` (0, 1)
+    tree (pQueue p) `shouldReturn` [ "Daydreamer.mp3" ]
+  it "does nothing while music.sh's lock is there, when a directory is missing, or when one is inside another" $ withPlaces "ready" $ \p -> do
+    B.writeFile (pQueue p <> "/Daydreamer.mp3") "123456789"
+    B.writeFile (pLibrary p <> "/.dedupe.lock") "123"
+    locked <- shelve (does False) p
+    locked `shouldSatisfy` isLeft
+    missing <- shelve (does False) p { pRenamed = pRenamed p <> "-not-there" }
+    missing `shouldSatisfy` isLeft
+    nested <- ready False p { pLibrary = pRenamed p }
+    nested `shouldSatisfy` isLeft
+    tree (pQueue p) `shouldReturn` [ "Daydreamer.mp3" ]

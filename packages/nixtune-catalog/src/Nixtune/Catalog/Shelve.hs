@@ -1,0 +1,419 @@
+-- | Putting new music into the library.
+--
+-- THIS IS THE ONE PART OF THE CATALOG THAT WRITES TO THE MUSIC. Every
+-- other stage only reads it. This one is off until three directories
+-- are named, and it writes in those three and nowhere else.
+--
+-- It does what the owner did by hand for every batch of new music
+-- until 2026-12-24: MusicBrainz Picard moved files out of a queue
+-- directory into a "renamed" directory under names made from their
+-- tags, and a shell script, music.sh, copied them from there into the
+-- library with a checksum in each name. Name says what the names are.
+--
+--   TAKE IN   Every audio file under the queue that has been left
+--             alone for a while is read for its tags (Probe) and moved
+--             to the renamed directory under Picard's name. A name
+--             already taken there gets " (1)", " (2)", as Picard gave
+--             it. A file whose tags cannot name it stays in the queue,
+--             and the reason is kept (table `shelved`) and said. No
+--             tag is written and nothing is looked up: a file is named
+--             from the tags it arrives with.
+--
+--   SHELVE    Every file under the renamed directory whose name ends
+--             in "~", eight hex digits and an extension is copied into
+--             the same folder of the library, as music.sh copied it:
+--             its CRC-32 is taken (or read from the folder's
+--             `.checksums`, where it is kept), the copy is named
+--             "name_~crc.ext", written beside its place under a
+--             temporary name, read back and its checksum compared, and
+--             only then given its name. The folder's `.checksums` in
+--             the library gets a line for it, and `.sync_log` at the
+--             library's root a line as music.sh wrote it. A file whose
+--             copy is already there is passed over; one whose checksum
+--             is already in that library folder's `.checksums` under
+--             another name is a duplicate, and is not copied. The file
+--             in the renamed directory is left where it is, as music.sh
+--             left it.
+--
+-- WHAT IS NOT AS IT WAS. music.sh took its cached checksum from the
+-- first line of `.checksums` that had the file's name anywhere in it,
+-- so "x.mp3" could be given the checksum of "01 x.mp3"; here the name
+-- must be the whole of the line's name. music.sh wrote a line to
+-- `.sync_log` and its console log for every duplicate on every run;
+-- here a duplicate is told once (Catalog). There is no console log:
+-- the journal is it. And a file changed within the last two minutes is
+-- left for the next pass, so a download still being written is never
+-- taken half way.
+--
+-- Nothing is ever deleted from the library, and nothing in it is
+-- written over: a copy goes to a name that is not there, or it is not
+-- made.
+module Nixtune.Catalog.Shelve
+  ( Places (..)
+  , Does (..)
+  , Fate (..)
+  , Note (..)
+  , Tally (..)
+  , shelve
+  , ready
+  , fateWord
+  , cacheLines
+  ) where
+
+import Control.Exception (IOException, try)
+import Control.Monad (forM_, unless, void)
+import Data.ByteString qualified as BS
+import Data.ByteString.Lazy qualified as BL
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Data.List (isPrefixOf, sortOn)
+import Data.Map.Strict qualified as M
+import Data.Set qualified as S
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Text.Encoding (decodeUtf8With, encodeUtf8)
+import Data.Text.Encoding.Error (lenientDecode)
+import Data.Time.Clock.POSIX (getPOSIXTime)
+import Data.Time.Format (defaultTimeLocale, formatTime)
+import Data.Time.LocalTime (getZonedTime)
+import Nixtune.Catalog.Crc (crcOfFile)
+import Nixtune.Catalog.Name (Named (..), inPattern, named, shelfName, taggedFrom)
+import Nixtune.Catalog.Probe (Facts)
+import Nixtune.Catalog.Walk (Found (..), walk)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, doesPathExist, listDirectory, removeFile, renameFile)
+
+-- | The three directories.
+data Places = Places
+  { pQueue :: !FilePath
+  -- ^ where new music is put
+  , pRenamed :: !FilePath
+  -- ^ where it is moved to under Picard's name
+  , pLibrary :: !FilePath
+  -- ^ where it is copied to with its checksum in its name
+  }
+  deriving stock (Eq, Show)
+
+-- | What the stage is given to work with.
+data Does = Does
+  { dPause :: !(IO ())
+  -- ^ called between directories and before every copy, which is where
+  -- the stage is paced
+  , dSay :: !(String -> IO ())
+  , dProbe :: !(FilePath -> IO (Either String Facts))
+  , dDry :: !Bool
+  -- ^ say what would be done, and write nothing at all
+  , dSettle :: !Integer
+  -- ^ seconds a file has to have been left alone
+  }
+
+data Fate = Shelved | Duplicate | Held | Failed
+  deriving stock (Eq, Ord, Show)
+
+fateWord :: Fate -> String
+fateWord = \case
+  Shelved -> "shelved"
+  Duplicate -> "duplicate"
+  Held -> "held"
+  Failed -> "failed"
+
+-- | What became of one file.
+data Note = Note
+  { nPath :: !FilePath
+  -- ^ where it was found: in the queue for a file held there, in the
+  -- renamed directory for the rest
+  , nCameFrom :: !(Maybe FilePath)
+  -- ^ where in the queue it was taken from, when this run took it
+  , nFate :: !Fate
+  , nReason :: !String
+  , nAs :: !(Maybe FilePath)
+  -- ^ what it is in the library
+  , nCrc :: !(Maybe String)
+  }
+  deriving stock (Eq, Show)
+
+data Tally = Tally
+  { tTaken :: !Int
+  -- ^ moved from the queue to the renamed directory
+  , tCopied :: !Int
+  , tDuplicate :: !Int
+  , tThere :: !Int
+  -- ^ already in the library
+  , tHeld :: !Int
+  , tFailed :: !Int
+  , tPassed :: !Int
+  -- ^ in the renamed directory under a name music.sh did not take
+  , tSettling :: !Int
+  -- ^ changed too lately to touch
+  }
+  deriving stock (Eq, Show)
+
+(</>) :: FilePath -> FilePath -> FilePath
+a </> b
+  | null b = a
+  | null a = b
+  | last a == '/' = a <> b
+  | otherwise = a <> "/" <> b
+
+folderOf, nameOf :: FilePath -> FilePath
+folderOf p = case break (== '/') (reverse p) of
+  (_, '/' : rest) -> reverse rest
+  _ -> ""
+nameOf = reverse . takeWhile (/= '/') . reverse
+
+-- | A path below a directory, without the directory.
+below :: FilePath -> FilePath -> FilePath
+below dir p = let d = if not (null dir) && last dir == '/' then dir else dir <> "/" in if d `isPrefixOf` p then drop (length d) p else p
+
+inside :: FilePath -> FilePath -> Bool
+inside outer inner = (trail outer) `isPrefixOf` (trail inner)
+  where
+    trail d = if not (null d) && last d == '/' then d else d <> "/"
+
+tryIO :: IO a -> IO (Either String a)
+tryIO act = either (\(e :: IOException) -> Left (show e)) Right <$> try act
+
+-- | Whether the stage can run, or why not. Nothing is done at all
+-- unless every one of these holds.
+ready :: Bool -> Places -> IO (Either String ())
+ready dry p = do
+  let dirs = [ ("the queue", pQueue p), ("the renamed directory", pRenamed p), ("the library", pLibrary p) ]
+  there <- mapM (doesDirectoryExist . snd) dirs
+  locked <- doesFileExist (pLibrary p </> ".dedupe.lock")
+  let nested = [ a <> " and " <> b | (i, (a, x)) <- numbered dirs, (j, (b, y)) <- numbered dirs, i < j, inside x y || inside y x ]
+  case () of
+    _ | (what, dir) : _ <- [ d | (d, False) <- zip dirs there ] -> pure (Left (what <> ", " <> dir <> ", is not there"))
+      | n : _ <- nested -> pure (Left (n <> " are the same directory or one is inside the other"))
+      | locked -> pure (Left ("music.sh's lock, " <> (pLibrary p </> ".dedupe.lock") <> ", is there, so music.sh is taken to be running. If it is not, delete that file"))
+      | dry -> pure (Right ())
+      | otherwise -> do
+          cannot <- mapM writable dirs
+          pure $ case [ w | Just w <- cannot ] of
+            w : _ -> Left w
+            [] -> Right ()
+  where
+    numbered = zip [ 0 :: Int .. ]
+    writable (what, dir) = do
+      let mark = dir </> ".nixtune-shelve-writable"
+      r <- tryIO (BS.writeFile mark "" >> removeFile mark)
+      pure (either (\e -> Just (what <> ", " <> dir <> ", cannot be written to by this account: " <> e)) (const Nothing) r)
+
+-- | The lines of a `.checksums` file: a checksum, two spaces, a name.
+cacheLines :: Text -> [(Text, Text)]
+cacheLines = concatMap line . T.lines
+  where
+    line l = case T.splitAt 8 l of
+      (crc, rest)
+        | T.length crc == 8
+        , Just name <- T.stripPrefix "  " rest
+        , not (T.null name) ->
+            [ (crc, name) ]
+      _ -> []
+
+readCache :: FilePath -> IO [(Text, Text)]
+readCache path = either (const []) (cacheLines . decodeUtf8With lenientDecode) <$> tryIO (BS.readFile path)
+
+appendLine :: FilePath -> Text -> IO ()
+appendLine path l = void (tryIO (BS.appendFile path (encodeUtf8 (l <> "\n"))))
+
+copyFile' :: FilePath -> FilePath -> IO (Either String ())
+copyFile' from to = tryIO (BL.readFile from >>= BL.writeFile to)
+
+seconds :: IO Integer
+seconds = floor <$> getPOSIXTime
+
+-- | One run of the stage: take in, then shelve. The answer is why
+-- nothing was done, or the count and what became of each file that was
+-- not simply already in the library.
+shelve :: Does -> Places -> IO (Either String (Tally, [Note]))
+shelve does p = do
+  can <- ready (dDry does) p
+  case can of
+    Left why -> pure (Left why)
+    Right () -> do
+      tally <- newIORef (Tally 0 0 0 0 0 0 0 0)
+      notes <- newIORef []
+      cameFrom <- newIORef M.empty
+      takeIn does p tally notes cameFrom
+      origins <- readIORef cameFrom
+      putAway does p tally notes origins
+      t <- readIORef tally
+      ns <- readIORef notes
+      pure (Right (t, reverse ns))
+
+note :: IORef [Note] -> Note -> IO ()
+note notes n = modifyIORef' notes (n :)
+
+-- | The queue, into the renamed directory under Picard's names.
+takeIn :: Does -> Places -> IORef Tally -> IORef [Note] -> IORef (M.Map FilePath FilePath) -> IO ()
+takeIn does p tally notes cameFrom = void (walk (encodeUtf8 (T.pack (pQueue p))) (dPause does) visit)
+  where
+    hold path why = do
+      modifyIORef' tally (\t -> t { tHeld = tHeld t + 1 })
+      note notes (Note path Nothing Held why Nothing Nothing)
+    visit files = forM_ (sortOn fPath files) $ \f -> do
+      let path = T.unpack (decodeUtf8With lenientDecode (fPath f))
+      t <- seconds
+      if t - fMtime f < dSettle does
+        then modifyIORef' tally (\x -> x { tSettling = tSettling x + 1 })
+        else do
+          facts <- dProbe does path
+          case facts of
+            Left e -> hold path ("it could not be read: " <> e)
+            Right fs -> case named (taggedFrom fs path) of
+              Left why -> hold path why
+              Right n -> do
+                let dir = foldl (</>) (pRenamed p) (map T.unpack (nDirs n))
+                free <- firstFree dir (T.unpack (nFile n))
+                case free of
+                  Nothing -> hold path ("a hundred files are already called " <> T.unpack (nFile n) <> " in " <> dir)
+                  Just target
+                    | dDry does -> do
+                        dSay does ("shelve: [WOULD TAKE IN] " <> below (pQueue p) path <> " -> " <> below (pRenamed p) target)
+                        modifyIORef' tally (\x -> x { tTaken = tTaken x + 1 })
+                    | otherwise -> do
+                        moved <- move path dir target
+                        case moved of
+                          Left e -> do
+                            modifyIORef' tally (\x -> x { tFailed = tFailed x + 1 })
+                            note notes (Note path Nothing Failed ("it could not be moved to " <> target <> ": " <> e) Nothing Nothing)
+                          Right () -> do
+                            dSay does ("shelve: took in " <> below (pQueue p) path <> " as " <> below (pRenamed p) target)
+                            modifyIORef' cameFrom (M.insert target path)
+                            modifyIORef' tally (\x -> x { tTaken = tTaken x + 1 })
+
+-- | The first of "name.ext", "name (1).ext", "name (2).ext" that is
+-- not there.
+firstFree :: FilePath -> FilePath -> IO (Maybe FilePath)
+firstFree dir file = go (0 :: Int)
+  where
+    (txe, mets) = break (== '.') (reverse file)
+    stem = reverse (drop 1 mets)
+    ext = reverse txe
+    candidate n = dir </> (if n == 0 then file else stem <> " (" <> show n <> ")." <> ext)
+    go n
+      | n > 99 = pure Nothing
+      | otherwise = do
+          taken <- doesPathExist (candidate n)
+          if taken then go (n + 1) else pure (Just (candidate n))
+
+-- | Move a file. On one file system that is a rename. Across two it is
+-- a copy that is read back and compared before the original is
+-- removed.
+move :: FilePath -> FilePath -> FilePath -> IO (Either String ())
+move from dir to = do
+  made <- tryIO (createDirectoryIfMissing True dir)
+  case made of
+    Left e -> pure (Left e)
+    Right () -> do
+      renamed <- tryIO (renameFile from to)
+      case renamed of
+        Right () -> pure (Right ())
+        Left _ -> do
+          let tmp = to <> ".tmp"
+          copied <- copyFile' from tmp
+          was <- crcOfFile from
+          is <- crcOfFile tmp
+          case (copied, was, is) of
+            (Right (), Right a, Right b) | a == b -> do
+              done <- tryIO (renameFile tmp to >> removeFile from)
+              pure done
+            (Left e, _, _) -> tryIO (removeFile tmp) >> pure (Left e)
+            _ -> tryIO (removeFile tmp) >> pure (Left "the copy did not read back the same")
+
+-- | The renamed directory, into the library with checksums in the
+-- names. music.sh's main loop.
+putAway :: Does -> Places -> IORef Tally -> IORef [Note] -> M.Map FilePath FilePath -> IO ()
+putAway does p tally notes origins = void (walk (encodeUtf8 (T.pack (pRenamed p))) (dPause does) visit)
+  where
+    count f = modifyIORef' tally f
+    visit [] = pure ()
+    visit files@(first : _) = do
+      let dir = folderOf (T.unpack (decodeUtf8With lenientDecode (fPath first)))
+          rel = below (pRenamed p) dir
+          relDir = if dir == pRenamed p || rel == dir then "" else rel
+          destDir = pLibrary p </> relDir
+      known <- M.fromListWith (\_ old -> old) . map (\(c, n) -> (n, c)) . reverse <$> readCache (dir </> ".checksums")
+      shelvedCrcs <- newIORef . S.fromList . map fst =<< readCache (destDir </> ".checksums")
+      shelvedNames <- newIORef . S.fromList . either (const []) id =<< tryIO (listDirectory destDir)
+      forM_ (sortOn fPath files) $ \f -> do
+        let path = T.unpack (decodeUtf8With lenientDecode (fPath f))
+            name = nameOf path
+        if not (inPattern (T.pack name))
+          then count (\x -> x { tPassed = tPassed x + 1 })
+          else do
+            t <- seconds
+            let cached = case M.lookup (T.pack name) known of
+                  Just c | T.length c == 8 -> Just (T.unpack c)
+                  _ -> Nothing
+            case cached of
+              Nothing | t - fMtime f < dSettle does, M.notMember path origins -> count (\x -> x { tSettling = tSettling x + 1 })
+              _ -> do
+                crc <- case cached of
+                  Just c -> pure (Right c)
+                  Nothing -> do
+                    fresh <- crcOfFile path
+                    forM_ fresh $ \c -> unless (dDry does) (appendLine (dir </> ".checksums") (T.pack c <> "  " <> T.pack name))
+                    pure fresh
+                case crc of
+                  Left e -> do
+                    count (\x -> x { tFailed = tFailed x + 1 })
+                    note notes (Note path (M.lookup path origins) Failed ("its checksum could not be taken: " <> e) Nothing Nothing)
+                  Right c -> do
+                    let new = T.unpack (shelfName (T.pack c) (T.pack name))
+                        dest = destDir </> new
+                    names <- readIORef shelvedNames
+                    crcs <- readIORef shelvedCrcs
+                    if S.member new names
+                      then count (\x -> x { tThere = tThere x + 1 })
+                      else
+                        if S.member (T.pack c) crcs
+                          then do
+                            count (\x -> x { tDuplicate = tDuplicate x + 1 })
+                            note notes (Note path (M.lookup path origins) Duplicate ("a file with its checksum, " <> c <> ", is already in " <> destDir) Nothing (Just c))
+                          else do
+                            let taken = do
+                                  modifyIORef' shelvedNames (S.insert new)
+                                  modifyIORef' shelvedCrcs (S.insert (T.pack c))
+                                  count (\x -> x { tCopied = tCopied x + 1 })
+                            if dDry does
+                              then dSay does ("shelve: [WOULD COPY] " <> below (pRenamed p) path <> " -> " <> (relDir </> new)) >> taken
+                              else do
+                                dPause does
+                                copied <- copyIn path destDir dest c
+                                case copied of
+                                  Left e -> do
+                                    count (\x -> x { tFailed = tFailed x + 1 })
+                                    note notes (Note path (M.lookup path origins) Failed e Nothing (Just c))
+                                  Right () -> do
+                                    appendLine (destDir </> ".checksums") (T.pack c <> "  " <> T.pack new)
+                                    stamp <- formatTime defaultTimeLocale "%Y-%m-%d %H:%M:%S" <$> getZonedTime
+                                    appendLine (pLibrary p </> ".sync_log") (T.pack ("[" <> stamp <> "] COPY " <> below (pRenamed p) path <> " -> " <> (relDir </> new)))
+                                    note notes (Note path (M.lookup path origins) Shelved "" (Just dest) (Just c))
+                                    taken
+
+-- | Copy one file to its place in the library: to a temporary name
+-- beside it, read back and compared, then renamed. A name that is
+-- there is never written over.
+copyIn :: FilePath -> FilePath -> FilePath -> String -> IO (Either String ())
+copyIn from destDir dest crc = do
+  let tmp = dest <> ".tmp"
+  made <- tryIO (createDirectoryIfMissing True destDir)
+  taken <- doesPathExist dest
+  case made of
+    Left e -> pure (Left ("its folder in the library could not be made: " <> e))
+    Right ()
+      | taken -> pure (Left (dest <> " is already there"))
+      | otherwise -> do
+          copied <- copyFile' from tmp
+          case copied of
+            Left e -> tryIO (removeFile tmp) >> pure (Left ("it could not be copied: " <> e))
+            Right () -> do
+              back <- crcOfFile tmp
+              if back == Right crc
+                then do
+                  placed <- tryIO (renameFile tmp dest)
+                  case placed of
+                    Left e -> tryIO (removeFile tmp) >> pure (Left ("its copy could not be given its name: " <> e))
+                    Right () -> pure (Right ())
+                else do
+                  void (tryIO (removeFile tmp))
+                  pure (Left ("its copy read back with checksum " <> either id id back <> " and not " <> crc <> ", and was removed"))

@@ -21,6 +21,12 @@ spec = describe "the command line, for checking files against their tags" $ do
   it "takes fpcalc, a contact and a key file for run" $
     fmap (\s -> (fpcalcPath s, contact s, acoustidKeyFile s, curlPath s)) (given [ "run", "--root", "/music", "--fpcalc", "/bin/fpcalc", "--contact", "harry@example.org", "--acoustid-key-file", "/run/secrets/acoustid", "--curl", "/bin/curl" ])
       `shouldBe` Just (Just "/bin/fpcalc", Just "harry@example.org", Just "/run/secrets/acoustid", "/bin/curl")
+  it "puts new music away only when given all three directories" $ do
+    fmap (\s -> (shelveQueue s, shelveRenamed s, shelveLibrary s, dryRun s, settleSeconds s)) (given [ "run", "--root", "/music/Music", "--shelve-queue", "/music/RenameQueue", "--shelve-renamed", "/music/Renamed", "--shelve-library", "/music/Music", "--dry-run", "--settle-seconds", "30" ])
+      `shouldBe` Just (Just "/music/RenameQueue", Just "/music/Renamed", Just "/music/Music", True, 30)
+    fmap shelveQueue (given [ "run", "--root", "/music" ]) `shouldBe` Just Nothing
+    parse [ "run", "--root", "/music", "--shelve-queue", "/music/RenameQueue" ] `shouldSatisfy` isLeft
+    parse [ "run", "--root", "/music", "--shelve-queue", "RenameQueue", "--shelve-renamed", "/a", "--shelve-library", "/b" ] `shouldSatisfy` isLeft
   it "checks nothing unless told to" $
     fmap (\s -> (fpcalcPath s, contact s, acoustidKeyFile s)) (given [ "run", "--root", "/music" ]) `shouldBe` Just (Nothing, Nothing, Nothing)
   it "wants the key file by its whole path, and a contact on one line" $ do

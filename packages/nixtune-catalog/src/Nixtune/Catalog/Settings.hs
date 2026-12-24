@@ -40,6 +40,14 @@ data Settings = Settings
   -- is not asked
   , listed :: !Int
   -- ^ how many files `suspects` lists
+  , shelveQueue, shelveRenamed, shelveLibrary :: !(Maybe FilePath)
+  -- ^ where new music is put, where it is moved to under its name,
+  -- and the library it is copied into (Shelve). New music is put away
+  -- only when all three are given
+  , dryRun :: !Bool
+  -- ^ say what putting new music away would do, and write nothing
+  , settleSeconds :: !Int
+  -- ^ how long a new file has to have been left alone
   , once :: !Bool
   }
   deriving stock (Eq, Show)
@@ -63,6 +71,8 @@ data Command
   | Albums !Settings !String
   | Copies !Settings !String
   | Keys !Settings !String
+  | Shelved !Settings
+  | Names !Settings
   deriving stock (Eq, Show)
 
 defaults :: Settings
@@ -87,6 +97,11 @@ defaults =
     , contact = Nothing
     , acoustidKeyFile = Nothing
     , listed = 200
+    , shelveQueue = Nothing
+    , shelveRenamed = Nothing
+    , shelveLibrary = Nothing
+    , dryRun = False
+    , settleSeconds = 120
     , once = False
     }
 
@@ -104,6 +119,8 @@ usage =
     , "nixtune-catalog copies WORD [--limit N] [--database URI]    set the copies of the tracks with WORD in their title side by side: loudness, range, peak, noise, and which is the better"
     , "nixtune-catalog keys WORD [--limit N] [--database URI]      print every estimate of the key of the tracks with WORD in their artist, album or title, the one gone by, and a count"
     , "nixtune-catalog albums WORD [--limit N] [--database URI]    say what is known of the albums with WORD in their name: first release, its track count, the extras here"
+    , "nixtune-catalog shelved [--limit N] [--database URI]        list the new files that were not put into the library, and why"
+    , "nixtune-catalog names [--limit N] [--database URI]          name every file in the catalog from its tags and count how many are called that in the library; writes nothing"
     , "nixtune-catalog want --title T [--artist A] [--album B] [--isrc I] [--recording MBID] [--source S] [--ref R] [--note N]"
     , ""
     , "options:"
@@ -123,6 +140,11 @@ usage =
     , "  --acoustid-key-file PATH  a file holding an AcoustID application key; AcoustID is asked about sounds only when this is given"
     , "  --curl PATH           the curl both are asked through (curl)"
     , "  --limit N             how many files `suspects` lists (200)"
+    , "  --shelve-queue DIR    where new music is put; with the two below, it is named from its tags and put into the library"
+    , "  --shelve-renamed DIR  where it is moved to under that name"
+    , "  --shelve-library DIR  the library it is then copied into, with its checksum in its name; list it as a --root too"
+    , "  --dry-run             say what putting new music away would do, and write nothing"
+    , "  --settle-seconds N    a new file changed less than this long ago is left for the next pass (120)"
     , "  --fetch-command PATH  a program run once for each wanted track"
     , "  --intake DIR          where that program is told to put files; list it as a --root too"
     , "  --status-file PATH    keep a file of counts there, in Prometheus's text format; name it *.prom"
@@ -135,7 +157,13 @@ parse :: [String] -> Either String Command
 parse = \case
   ("run" : rest) -> do
     s <- settings defaults rest
-    if null (roots s) then Left "run needs at least one --root" else Right (Run s)
+    let shelving = [ shelveQueue s, shelveRenamed s, shelveLibrary s ]
+    if null (roots s)
+      then Left "run needs at least one --root"
+      else
+        if any (/= Nothing) shelving && elem Nothing shelving
+          then Left "putting new music away needs all three of --shelve-queue, --shelve-renamed and --shelve-library"
+          else Right (Run s)
   ("plan" : rest) -> do
     s <- settings defaults rest
     if null (roots s) then Left "plan needs at least one --root" else Right (Plan (roots s))
@@ -166,6 +194,8 @@ parse = \case
   ("keys" : word : rest) | take 2 word /= "--" -> (\s -> Keys s word) <$> settings defaults rest
   ("keys" : _) -> Left "keys takes part of an artist's, an album's or a track's name first: nixtune-catalog keys Metallica"
   ("copies" : _) -> Left "copies takes part of a track's title first: nixtune-catalog copies Blackened"
+  ("shelved" : rest) -> Shelved <$> settings defaults rest
+  ("names" : rest) -> Names <$> settings defaults rest
   ("want" : rest) -> do
     (s, w) <- wish defaults (Wish Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing) rest
     case (wTitle w, wRecording w, wIsrc w) of
@@ -182,6 +212,7 @@ settings :: Settings -> [String] -> Either String Settings
 settings s = \case
   [] -> Right s { roots = reverse (roots s) }
   ("--once" : r) -> settings s { once = True } r
+  ("--dry-run" : r) -> settings s { dryRun = True } r
   (flag : v : r) -> do
     next <- one s flag v
     settings next r
@@ -216,6 +247,10 @@ one s flag v =
             then Right s { contact = Just v }
             else Left "--contact takes an address or a page, on one line"
         "--acoustid-key-file" -> if take 1 v == "/" then Right s { acoustidKeyFile = Just v } else Left "--acoustid-key-file takes an absolute path"
+        "--shelve-queue" -> if take 1 v == "/" then Right s { shelveQueue = Just v } else Left "--shelve-queue takes an absolute path"
+        "--shelve-renamed" -> if take 1 v == "/" then Right s { shelveRenamed = Just v } else Left "--shelve-renamed takes an absolute path"
+        "--shelve-library" -> if take 1 v == "/" then Right s { shelveLibrary = Just v } else Left "--shelve-library takes an absolute path"
+        "--settle-seconds" -> (\n -> s { settleSeconds = n }) <$> number flag v 0 86400
         "--limit" -> (\n -> s { listed = n }) <$> number flag v 1 1000000
         "--psql" -> Right s { psqlPath = v }
         "--ffprobe" -> Right s { ffprobePath = v }
