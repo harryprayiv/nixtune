@@ -56,10 +56,15 @@
 -- as proof for this. The file compared with is the copy just made, the
 -- copy that was already there, or, for a duplicate, the library file
 -- the folder's `.checksums` names for that checksum. A file that
--- differs, or whose twin cannot be read, stays. Files this run did not
--- copy itself are compared for ten minutes a pass at most
--- (`compareFor`), so a renamed directory with years of files in it is
--- worked through over many passes and never holds up the walk.
+-- differs, or whose twin cannot be read, stays.
+--
+-- THE BUDGET. Reading whole files that this run did not bring in
+-- itself, to take a checksum the folder's `.checksums` does not have
+-- or to compare a file with its copy, is done for `dBudget` seconds a
+-- pass and no longer. A renamed directory with years of files in it is
+-- worked through over many passes and never holds up the walk; the
+-- files not reached are counted as waiting. (On a dry run nothing is
+-- kept, so the same files wait every pass.)
 module Nixtune.Catalog.Shelve
   ( Places (..)
   , Does (..)
@@ -118,12 +123,10 @@ data Does = Does
   , dRemove :: !Bool
   -- ^ remove a file from the renamed directory once the library holds
   -- the same bytes
+  , dBudget :: !Integer
+  -- ^ seconds a pass may spend reading whole files it did not bring in
+  -- itself
   }
-
--- | How long one pass spends comparing files it did not copy itself
--- with their copies in the library, in seconds.
-compareFor :: Integer
-compareFor = 600
 
 data Fate = Shelved | Duplicate | Held | Failed
   deriving stock (Eq, Ord, Show)
@@ -166,6 +169,9 @@ data Tally = Tally
   , tRemoved :: !Int
   -- ^ removed from the renamed directory, the library holding the same
   -- bytes
+  , tWaiting :: !Int
+  -- ^ in the renamed directory with no checksum yet, and not reached
+  -- within this pass's budget
   }
   deriving stock (Eq, Show)
 
@@ -252,7 +258,7 @@ shelve does p = do
   case can of
     Left why -> pure (Left why)
     Right () -> do
-      tally <- newIORef (Tally 0 0 0 0 0 0 0 0 0)
+      tally <- newIORef (Tally 0 0 0 0 0 0 0 0 0 0)
       notes <- newIORef []
       cameFrom <- newIORef M.empty
       takeIn does p tally notes cameFrom
@@ -347,7 +353,7 @@ move from dir to = do
 putAway :: Does -> Places -> IORef Tally -> IORef [Note] -> M.Map FilePath FilePath -> IO ()
 putAway does p tally notes origins = do
   began <- seconds
-  void (walk (encodeUtf8 (T.pack (pRenamed p))) (dPause does) (visit (began + compareFor)))
+  void (walk (encodeUtf8 (T.pack (pRenamed p))) (dPause does) (visit (began + dBudget does)))
   where
     count f = modifyIORef' tally f
     -- Remove a renamed file the library holds byte for byte. `mine`
@@ -386,6 +392,7 @@ putAway does p tally notes origins = do
                   _ -> Nothing
             case cached of
               Nothing | t - fMtime f < dSettle does, M.notMember path origins -> count (\x -> x { tSettling = tSettling x + 1 })
+              Nothing | t >= stopAt, M.notMember path origins -> count (\x -> x { tWaiting = tWaiting x + 1 })
               _ -> do
                 crc <- case cached of
                   Just c -> pure (Right c)

@@ -50,7 +50,7 @@ withPlaces label act = do
   pure r
 
 does :: Bool -> Does
-does dry = Does (pure ()) (const (pure ())) (pure . tagsFor) dry 0 False
+does dry = Does (pure ()) (const (pure ())) (pure . tagsFor) dry 0 False 600
 
 -- | Every file under a directory, as paths below it.
 tree :: FilePath -> IO [FilePath]
@@ -166,6 +166,20 @@ spec = describe "putting new music away" $ do
     (tTaken t, tCopied t, tRemoved t) `shouldBe` (1, 1, 1)
     tree (pRenamed p) `shouldReturn` [ "Adele/19 (2008)/.checksums" ]
     B.readFile (pLibrary p <> "/Adele/19 (2008)/01 [Adele_19] Daydreamer ~27e08fb0_~cbf43926.mp3") `shouldReturn` "123456789"
+  it "leaves a renamed file with no checksum for a later pass once the pass's time for reading is spent" $ withPlaces "budget" $ \p -> do
+    createDirectoryIfMissing True (pRenamed p <> "/A/B (2001)")
+    B.writeFile (pRenamed p <> "/A/B (2001)/01 [A_B] C ~0123abcd.flac") "123456789"
+    B.writeFile (pRenamed p <> "/A/B (2001)/02 [A_B] D ~0123abce.flac") "abc"
+    B.writeFile (pRenamed p <> "/A/B (2001)/.checksums") "cbf43926  01 [A_B] C ~0123abcd.flac\n"
+    B.writeFile (pQueue p <> "/Daydreamer.mp3") "123456789"
+    Right (t, _) <- shelve (does False) { dBudget = 0 } p
+    -- The one with a checksum on file is copied, and so is the one
+    -- this run brought in from the queue; the other waits.
+    (tTaken t, tCopied t, tWaiting t) `shouldBe` (1, 2, 1)
+    doesFileExist (pLibrary p <> "/A/B (2001)/02 [A_B] D ~0123abce_~352441c2.flac") `shouldReturn` False
+    Right (later, _) <- shelve (does False) p
+    (tCopied later, tWaiting later) `shouldBe` (1, 0)
+    doesFileExist (pLibrary p <> "/A/B (2001)/02 [A_B] D ~0123abce_~352441c2.flac") `shouldReturn` True
   it "leaves alone a file that was changed too lately" $ withPlaces "settle" $ \p -> do
     B.writeFile (pQueue p <> "/Daydreamer.mp3") "123456789"
     Right (t, _) <- shelve (does False) { dSettle = 3600 } p

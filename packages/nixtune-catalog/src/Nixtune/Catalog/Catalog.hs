@@ -76,6 +76,7 @@ import Control.Monad (forM, forM_, unless, void, when)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as B
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
+import Data.Map.Strict qualified as M
 import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8', encodeUtf8)
@@ -829,6 +830,7 @@ shelveAll s pacer db drySaid = forM_ (places s) $ \p -> do
               , dDry = dryRun s
               , dSettle = fromIntegral (settleSeconds s)
               , dRemove = removeRenamed s
+              , dBudget = 600
               }
       done <- shelve does p
       void (rows db ("select pg_advisory_unlock(" <> shelveLock <> ")"))
@@ -866,6 +868,7 @@ shelveAll s pacer db drySaid = forM_ (places s) $ \p -> do
                   <> " under names that are not taken, "
                   <> show (tSettling t)
                   <> " changed too lately to touch"
+                  <> (if tWaiting t > 0 then ", " <> show (tWaiting t) <> " in the renamed directory still waiting for a checksum (ten minutes of reading a pass)" else "")
                   <> (if removeRenamed s then "; " <> show (tRemoved t) <> (if dryRun s then " would be compared with the library and removed from the renamed directory if the same" else " removed from the renamed directory, the library holding the same bytes") else "")
               )
 
@@ -920,15 +923,16 @@ names s = do
       db
       "select f.rel, t.album_artist, t.artist, t.album, t.title, t.date, t.mb_recording, t.track, t.disc,\
       \ (select g.value from tags g where g.path = t.path and g.key in ('totaldiscs', 'disctotal') order by g.key desc limit 1),\
-      \ (select g.value from tags g where g.path = t.path and g.key in ('disc', 'discnumber') order by g.key limit 1)\
+      \ (select g.value from tags g where g.path = t.path and g.key in ('disc', 'discnumber') order by g.key limit 1),\
+      \ coalesce(t.codec, '?') || ' ' || coalesce(t.bits::text, '?') || ' bit ' || coalesce(t.sample_rate::text, '?') || ' Hz'\
       \ from tracks t join files f on f.path = t.path where f.stage = 'probed' order by f.rel"
   let number v = v >>= \b -> case reads (B.unpack b) of
         [ (n, "") ] -> Just (n :: Int)
         _ -> Nothing
       utf v = v >>= either (const Nothing) Just . decodeUtf8'
       fits =
-        [ (rel', fit tagged rel')
-        | [ Just rel, albumArtist', artist', album', title', date', recording, track', disc', total, discTag ] <- all'
+        [ (rel', fit tagged rel', maybe "?" untext format')
+        | [ Just rel, albumArtist', artist', album', title', date', recording, track', disc', total, discTag, format' ] <- all'
         , Right rel' <- [ decodeUtf8' rel ]
         , let tagged =
                 Tagged
@@ -944,7 +948,16 @@ names s = do
                   , tExt = T.takeWhileEnd (/= '.') rel'
                   }
         ]
-      count p = length (filter (p . snd) fits)
+      count p = length (filter (\(_, f, _) -> p f) fits)
+      -- A folder that is the one the tags give with " [something]"
+      -- after it, and the something.
+      marked rel e =
+        let is' = T.splitOn "/" rel
+            gives = T.splitOn "/" e
+         in if length is' == length gives && length is' >= 2 && init (init is') == init (init gives)
+              then T.stripPrefix (last (init gives) <> " [") (last (init is')) >>= T.stripSuffix "]"
+              else Nothing
+      formats rows' = M.toList (M.fromListWith (+) [ (f, 1 :: Int) | f <- rows' ])
       other = \case
         OtherFolder e -> Just e
         OtherName e -> Just e
@@ -955,8 +968,19 @@ names s = do
   say (show (count (\case OtherName _ -> True; _ -> False)) <> " would be in the same folder under another name")
   say (show (count (\case Unnamed _ -> True; _ -> False)) <> " could not be named from their tags")
   say (show (count (== NotShelved)) <> " have names that do not end in _~ and a checksum, so music.sh did not put them there")
-  let differing = [ (rel, e) | (rel, f) <- fits, Just e <- [ other f ] ]
-  unless (null differing) (say ("the first " <> show (min (listed s) (length differing)) <> " that differ, each as it is and then as its tags give it, without the checksum:"))
+  -- The folders that differ only by a mark in square brackets, by
+  -- mark, with the formats of the files in them, so what earns a folder
+  -- its mark can be read off.
+  let marks = M.toList (M.fromListWith (<>) [ (m, [ format' ]) | (rel, f, format') <- fits, Just e <- [ other f ], Just m <- [ marked rel e ] ])
+  forM_ marks $ \(m, formats') -> do
+    say (show (length formats') <> " are in the folder their tags give with [" <> T.unpack m <> "] after it. Their formats:")
+    forM_ (formats formats') (\(f, n) -> say ("    " <> show n <> "  " <> f))
+  unless (null marks) $ do
+    say "and the formats of the files that are called exactly what their tags give:"
+    forM_ (formats [ format' | (_, Same, format') <- fits ]) (\(f, n) -> say ("    " <> show n <> "  " <> f))
+  let differing = [ (rel, e) | (rel, f, _) <- fits, Just e <- [ other f ], marked rel e == Nothing ]
+  say (show (length differing) <> " differ in some other way")
+  unless (null differing) (say ("the first " <> show (min (listed s) (length differing)) <> " of those, each as it is and then as its tags give it, without the checksum:"))
   forM_ (take (listed s) differing) $ \(rel, e) -> say ("  is    " <> T.unpack rel <> "\n  tags  " <> T.unpack e)
   Psql.close db
 

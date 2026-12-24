@@ -1387,6 +1387,37 @@ rule Shelve {
     -- with no cached checksum waits.
 }
 
+rule NamesSecondRun {
+    -- 2026-12-24, blade, after the rule above was corrected from
+    -- Picard's source: of 87,245 files, 68,510 the same (50,738 before),
+    -- 0 under another name in the same folder (6,933 before), 18,680 in
+    -- another folder, 43 unnameable, 12 not named by music.sh.
+    -- Every one of the 40 differing files listed was in the folder its
+    -- tags give with " [HQ]" after it, and every one a FLAC. The Picard
+    -- script the owner gave has no [HQ] in it. FLACs seen in the queue
+    -- under library names had no [HQ], so it is not every FLAC. What
+    -- earns a folder the mark is NOT KNOWN, and until it is, a new file
+    -- that belongs in an [HQ] folder would be put in a second folder
+    -- beside it.
+    ensures: `names` counts the folders that are the tags' folder with " [mark]" after it, by mark,
+             with the count of each format (codec, bits, sample rate) in them,
+             and the same count for the files named exactly as their tags give
+    ensures: `names` then lists only the files that differ in some other way
+}
+
+rule ShelveBudget {
+    -- 2026-12-24. On blade the dry run had printed no summary half an
+    -- hour after it began. The likely cause, not confirmed: the renamed
+    -- directory holds years of files, and a file there with no line in
+    -- its folder's .checksums is read in full for its checksum, on a dry
+    -- run every pass, all before the walk.
+    ensures: whole files this run did not bring in itself are read, for a checksum or a comparison, for 600 s a pass
+    ensures: a renamed file with no checksum that is not reached is counted as waiting, and said in the summary
+    -- Tried: with no time at all, a file with a checksum on file and one
+    -- brought in from the queue are copied and the third waits; the
+    -- next pass copies it. 244 tests pass.
+}
+
 rule RemoveRenamed {
     -- Added 2026-12-24, later the same day. Asked whether the copy in
     -- Renamed should be kept, the owner: "No. The point is to make sure
