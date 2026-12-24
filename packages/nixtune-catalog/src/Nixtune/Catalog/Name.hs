@@ -16,15 +16,36 @@
 -- file has a date, and the characters / : < > ! @ # ^ & | are taken
 -- out of the artist, album and title.
 --
--- Three things Picard does around a naming script are done here too,
--- because the names already in the library were made with them:
+-- What Picard does around a naming script is done here too, because
+-- the names already in the library were made with it. This is read
+-- from Picard's source (3.0.6: util/scripttofilename.py,
+-- util/filenaming.py, file.py, script/functions.py), with the two
+-- options the owner's library shows he had on: "Windows compatibility",
+-- which is Picard's default, and "Replace non-ASCII characters".
 --
---   * Before the script runs, Picard replaces every "/" in every tag
---     with "_". So AC/DC is filed as AC_DC, and the script's own
---     removal of "/" never finds one.
---   * After it, each part of the path loses the spaces at its ends,
---     and a part that begins with "." begins with "_" instead.
+--   * Before the script runs, Picard replaces every "/" and "\" in
+--     every tag with "_". So AC/DC is filed as AC_DC, and the script's
+--     own removal of "/" never finds one.
+--   * After it, every character outside ASCII is replaced (Ascii):
+--     a curly apostrophe is a straight one, an accented letter loses
+--     its accent, a character with no plain form is "_".
+--   * Then each of " * : < > ? | is "_".
+--   * Each part of the path loses the spaces at its ends.
+--   * A folder whose name ends in "." ends in "_" instead, and a part
+--     that is one of the names Windows keeps for itself (CON, NUL,
+--     COM1 and the rest) gets a "_" after it.
+--   * A part that begins with "." begins with "_" instead.
 --   * The extension is put in lower case.
+--
+-- And two of the script's functions do not do what their names say:
+-- $num of a tag that is missing is "00", not nothing, so a track with
+-- no number is "00 [Artist_Album] Title"; and $year is whatever digits
+-- the date starts with, so a date of 20170831 gives "(20170831)".
+--
+-- NOT DONE: with Windows compatibility on and "long paths" off, Picard
+-- shortens a path that would pass 259 characters on Windows, by a rule
+-- that depends on where his music folder was mounted. A file with a
+-- name that long is named here in full.
 --
 -- `nixtune-catalog names` makes this name for every file the catalog
 -- has and counts how many are called exactly that in the library, so
@@ -52,11 +73,12 @@ module Nixtune.Catalog.Name
   ) where
 
 import Data.ByteString (ByteString)
-import Data.Char (isDigit, isHexDigit, isSpace)
+import Data.Char (isDigit, isHexDigit, isSpace, toUpper)
 import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8', encodeUtf8)
+import Nixtune.Catalog.Ascii (plain)
 import Nixtune.Catalog.Probe (Facts (..), leadingNumber)
 
 -- | The tags the name is made from.
@@ -113,19 +135,28 @@ said v = case v of
 
 -- | What Picard does to every tag before a naming script sees it.
 picards :: Text -> Text
-picards = T.replace "/" "_"
+picards = T.map (\c -> if c == '/' || c == '\\' then '_' else c)
 
 -- | The script's own cleaning of the artist, the album and the title.
 safe :: Text -> Text
 safe = T.filter (`notElem` ("/:<>!@#^&|" :: String))
 
--- | What Picard does to each part of the path after the script.
-part :: Text -> Text
-part p = case T.uncons stripped of
-  Just ('.', rest) -> T.cons '_' rest
-  _ -> stripped
+-- | What Picard does to each part of the path after the script. A
+-- folder and a file differ in one thing: a folder may not end in ".".
+part :: Bool -> Text -> Text
+part folder p = undotted
   where
-    stripped = T.strip (T.filter (`notElem` ("\0\t\n" :: String)) p)
+    ascii = plain (T.filter (`notElem` ("\0\t\n" :: String)) p)
+    windows = T.map (\c -> if c `elem` ("\"*:<>?|" :: String) then '_' else c) ascii
+    stripped = T.strip windows
+    ended = case T.unsnoc stripped of
+      Just (rest, '.') | folder -> T.snoc rest '_'
+      _ -> stripped
+    kept = let (name, rest) = T.breakOn "." ended in if T.map toUpper name `elem` forbidden then name <> "_" <> rest else ended
+    undotted = case T.uncons kept of
+      Just ('.', rest) -> T.cons '_' rest
+      _ -> kept
+    forbidden = [ "CON", "PRN", "AUX", "NUL" ] <> [ d <> T.singleton n | d <- [ "COM", "LPT" ], n <- "123456789" ]
 
 two :: Int -> Text
 two n = let s = T.pack (show n) in T.replicate (2 - T.length s) "0" <> s
@@ -149,23 +180,28 @@ named t = do
   let clean = safe . picards
       artistName = clean (fromMaybe "" artistSaid)
       titleName = clean titleSaid
-      end = " ~" <> uid <> "." <> T.toLower (tExt t)
+      end = " ~" <> uid
+      ext = "." <> T.toLower (tExt t)
       name = case said (tAlbum t) of
         Nothing -> Named [ clean folderSaid ] (artistName <> "_" <> titleName <> end)
         Just a ->
           let albumName = clean a
-              -- Picard's $year: the year of a date that starts with
-              -- one, and nothing of a date that does not.
-              year d = let y = T.takeWhile isDigit (T.strip d) in if T.length y == 4 then y else ""
+              -- Picard's $year: the digits the date starts with,
+              -- however many, and nothing of a date that starts
+              -- with something else.
+              year d = T.takeWhile isDigit (T.strip d)
               folder = case said (tDate t) of
                 Just d -> albumName <> " (" <> year d <> ")"
                 Nothing -> albumName
               discs = case (tTotalDiscs t, tDisc t) of
-                (Just n, d) | n > 1 -> maybe "" two d <> "_"
+                (Just n, d) | n > 1 -> maybe "00" two d <> "_"
                 _ -> ""
-              number = maybe "" two (tTrack t)
+              -- Picard's $num: a number that is missing is 0.
+              number = maybe "00" two (tTrack t)
            in Named [ clean folderSaid, folder ] (discs <> number <> " [" <> artistName <> "_" <> albumName <> "] " <> titleName <> end)
-      tidy = Named (map part (nDirs name)) (part (nFile name))
+      -- The file is cleaned without its extension, as Picard cleans
+      -- it, and then given it.
+      tidy = Named (map (part True) (nDirs name)) (part False (nFile name) <> ext)
   if any T.null (nDirs tidy)
     then Left "its artist or album is nothing but characters a name cannot have"
     else Right ()

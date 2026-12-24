@@ -1315,9 +1315,39 @@ rule NameFromTags {
         each part of the path loses the spaces at its ends, and one that begins with "." begins with "_"
         no name when there is no recording id, no title, or neither artist; the reason is given
     -- totaldiscs is its own tag or the "2" of a disc number "1/2".
-    -- ASSUMED FROM PICARD'S SOURCE AS REMEMBERED, NOT SEEN ON HIS FILES:
-    -- the "/" to "_" before the script, the trimming, the leading dot.
-    -- NamesCommand is how that is checked against his library.
+    -- CORRECTED 2026-12-24 FROM BLADE. `names` on the real library: of
+    -- 87,245 files, 50,738 the same, 29,518 in another folder, 6,933
+    -- under another name, 44 unnameable, 12 not named by music.sh. The
+    -- first version was written from Picard's source as remembered, and
+    -- it was wrong or incomplete in these, each visible in his names:
+    --   it's (tag has a curly apostrophe), K-Ci, 1984-1986, N.I.G.G.A.Z...
+    --   Schopfer for Schöpfer; seven underscores for seven kana
+    --   _Jesus Christus_ for a title in double quotes
+    --   folder "1910 Fruitgum Co_" for the artist "1910 Fruitgum Co."
+    --   "(20170831)" for a date of 20170831
+    -- So Picard 3.0.6's source was fetched and read, and the rule is now:
+    ensures (after the script, in this order, on each part of the path):
+        every character outside ASCII becomes what Picard's replace_non_ascii(pathsave, win_compat) makes of it
+            -- Ascii.hs: a table made by running that function over every character; "_" for one with no plain form
+        each of " * : < > ? | becomes "_"
+        the spaces at its ends go
+        a folder ending "." ends "_"; a part named CON, PRN, AUX, NUL, COM1-9 or LPT1-9 gets "_" after the name
+        a part beginning "." begins "_"
+    ensures: "\" in a tag is "_" before the script, as "/" is
+    ensures: a missing track or disc number is "00" ($num of nothing is 0)
+    ensures: year(date) is the digits the date starts with, however many, or nothing
+    -- These are his Picard's settings as his names show them: Windows
+    -- compatibility (Picard's default) and Replace non-ASCII characters.
+    -- NOT DONE: Picard's shortening of a path past 259 characters.
+    -- Tried: 243 tests pass; ten of the new cases are names copied from
+    -- his library beside the tags `names` printed for them. Whether the
+    -- 36,000 now match is for `names` on blade to say; "Freelance
+    -- Bubblehead (2020) [HQ]" is a folder he renamed by hand and will
+    -- not.
+    -- ALSO SEEN in the dry run: RenameQueue on the NAS holds files that
+    -- are already library copies ("... ~474f31ae_~6305c43b.flac") and
+    -- files some other script renamed "... BAD 6305c43b != 474f31ae.flac".
+    -- They have tags, so TakeIn would move them to Renamed as "name (1)".
 }
 
 rule TakeIn {

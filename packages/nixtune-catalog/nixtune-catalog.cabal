@@ -1,6 +1,6 @@
 cabal-version:      3.0
 name:               nixtune-catalog
-version:            0.1.0.0
+version:            0.2.0.0
 synopsis:           The nixtune catalog: the music library as a PostgreSQL database
 description:
   One process on whichever machine is given the job. It walks the music
@@ -34,6 +34,7 @@ library
   exposed-modules:
     Nixtune.Catalog.Analyse
     Nixtune.Catalog.Api
+    Nixtune.Catalog.Ascii
     Nixtune.Catalog.Ask
     Nixtune.Catalog.Catalog
     Nixtune.Catalog.Child
