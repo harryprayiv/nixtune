@@ -1357,6 +1357,40 @@ rule Shelve {
     -- with no cached checksum waits.
 }
 
+rule RemoveRenamed {
+    -- Added 2026-12-24, later the same day. Asked whether the copy in
+    -- Renamed should be kept, the owner: "No. The point is to make sure
+    -- we are not deleting stuff. Maybe we can keep it there and only
+    -- delete it when it is guaranteed to be a dupe of something in the
+    -- library."
+    requires: config.remove_renamed          -- off unless asked for
+    when: Shelve has copied f, or found f's copy already there, or found f a duplicate
+    let twin = the copy just made, the copy already there, or the library file
+               that folder's .checksums names for f's checksum
+    ensures: f is removed from config.shelve_renamed only if f and twin, read side by side, are the same byte for byte
+    ensures: a checksum alone never removes a file
+    ensures: files this run did not copy are compared for 600 s a pass at most
+    -- Tried: 237 tests pass. A renamed file whose library copy had been
+    -- changed behind its back stayed; its two identical neighbours went.
+}
+
+rule ShelvingDirectoryMissing {
+    -- 2026-12-24. The first deploy to blade failed: the three
+    -- directories were given as /srv/music/RenameQueue, /srv/music/Renamed
+    -- and /srv/music/Music, a guess made here without seeing blade. On
+    -- blade /srv/music IS the export /volume2/music/Music, so none of
+    -- the three exists. systemd refuses to start a unit whose
+    -- ReadWritePaths names a path that is not there: status
+    -- 226/NAMESPACE, the catalog in a restart loop, and the whole
+    -- switch reported failed.
+    ensures: the unit names the three directories to systemd with "-", so one that is not there is passed over
+    ensures: the service starts; rule Ready then says which directory is missing, every pass; the rest of the catalog works
+    -- OPEN: blade mounts only the Music folder. RenameQueue and Renamed
+    -- are not mounted there at all, and whether /srv/music is mounted
+    -- for writing is not known here. That is in neoblade-config's
+    -- modules/system/catalog.nix, which this session has not seen.
+}
+
 rule Ready {
     ensures: nothing is moved or copied unless
         the three directories exist, none is another or inside another,

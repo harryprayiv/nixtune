@@ -1,11 +1,11 @@
 -- | Putting new music into the library.
 --
 -- THIS IS THE ONE PART OF THE CATALOG THAT WRITES TO THE MUSIC. Every
--- other stage only reads it. This one is off until three directories
+-- other stage only reads it. This one is off stopAt three directories
 -- are named, and it writes in those three and nowhere else.
 --
 -- It does what the owner did by hand for every batch of new music
--- until 2026-12-24: MusicBrainz Picard moved files out of a queue
+-- stopAt 2026-12-24: MusicBrainz Picard moved files out of a queue
 -- directory into a "renamed" directory under names made from their
 -- tags, and a shell script, music.sh, copied them from there into the
 -- library with a checksum in each name. Name says what the names are.
@@ -48,6 +48,18 @@
 -- Nothing is ever deleted from the library, and nothing in it is
 -- written over: a copy goes to a name that is not there, or it is not
 -- made.
+--
+-- THE RENAMED COPY. With `dRemove` (off unless asked for), a file in
+-- the renamed directory is removed once it is certain the library
+-- holds it: the two files are read side by side, and the renamed one
+-- is removed only if every byte is the same. A checksum is not taken
+-- as proof for this. The file compared with is the copy just made, the
+-- copy that was already there, or, for a duplicate, the library file
+-- the folder's `.checksums` names for that checksum. A file that
+-- differs, or whose twin cannot be read, stays. Files this run did not
+-- copy itself are compared for ten minutes a pass at most
+-- (`compareFor`), so a renamed directory with years of files in it is
+-- worked through over many passes and never holds up the walk.
 module Nixtune.Catalog.Shelve
   ( Places (..)
   , Does (..)
@@ -61,7 +73,7 @@ module Nixtune.Catalog.Shelve
   ) where
 
 import Control.Exception (IOException, try)
-import Control.Monad (forM_, unless, void)
+import Control.Monad (forM_, unless, void, when)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
@@ -103,7 +115,15 @@ data Does = Does
   -- ^ say what would be done, and write nothing at all
   , dSettle :: !Integer
   -- ^ seconds a file has to have been left alone
+  , dRemove :: !Bool
+  -- ^ remove a file from the renamed directory once the library holds
+  -- the same bytes
   }
+
+-- | How long one pass spends comparing files it did not copy itself
+-- with their copies in the library, in seconds.
+compareFor :: Integer
+compareFor = 600
 
 data Fate = Shelved | Duplicate | Held | Failed
   deriving stock (Eq, Ord, Show)
@@ -143,6 +163,9 @@ data Tally = Tally
   -- ^ in the renamed directory under a name music.sh did not take
   , tSettling :: !Int
   -- ^ changed too lately to touch
+  , tRemoved :: !Int
+  -- ^ removed from the renamed directory, the library holding the same
+  -- bytes
   }
   deriving stock (Eq, Show)
 
@@ -229,7 +252,7 @@ shelve does p = do
   case can of
     Left why -> pure (Left why)
     Right () -> do
-      tally <- newIORef (Tally 0 0 0 0 0 0 0 0)
+      tally <- newIORef (Tally 0 0 0 0 0 0 0 0 0)
       notes <- newIORef []
       cameFrom <- newIORef M.empty
       takeIn does p tally notes cameFrom
@@ -322,17 +345,34 @@ move from dir to = do
 -- | The renamed directory, into the library with checksums in the
 -- names. music.sh's main loop.
 putAway :: Does -> Places -> IORef Tally -> IORef [Note] -> M.Map FilePath FilePath -> IO ()
-putAway does p tally notes origins = void (walk (encodeUtf8 (T.pack (pRenamed p))) (dPause does) visit)
+putAway does p tally notes origins = do
+  began <- seconds
+  void (walk (encodeUtf8 (T.pack (pRenamed p))) (dPause does) (visit (began + compareFor)))
   where
     count f = modifyIORef' tally f
-    visit [] = pure ()
-    visit files@(first : _) = do
+    -- Remove a renamed file the library holds byte for byte. `mine`
+    -- is whether this run made the library's copy.
+    settle stopAt mine path twin = when (dRemove does) $ do
+      t <- seconds
+      when (mine || t < stopAt) $
+        if dDry does
+          then count (\x -> x { tRemoved = tRemoved x + 1 })
+          else do
+            dPause does
+            same <- sameBytes path twin
+            when same $ do
+              gone <- tryIO (removeFile path)
+              case gone of
+                Right () -> count (\x -> x { tRemoved = tRemoved x + 1 })
+                Left e -> dSay does ("shelve: " <> path <> " is in the library byte for byte and could not be removed: " <> e)
+    visit _ [] = pure ()
+    visit stopAt files@(first : _) = do
       let dir = folderOf (T.unpack (decodeUtf8With lenientDecode (fPath first)))
           rel = below (pRenamed p) dir
           relDir = if dir == pRenamed p || rel == dir then "" else rel
           destDir = pLibrary p </> relDir
       known <- M.fromListWith (\_ old -> old) . map (\(c, n) -> (n, c)) . reverse <$> readCache (dir </> ".checksums")
-      shelvedCrcs <- newIORef . S.fromList . map fst =<< readCache (destDir </> ".checksums")
+      shelvedCrcs <- newIORef . M.fromListWith (\_ old -> old) . reverse =<< readCache (destDir </> ".checksums")
       shelvedNames <- newIORef . S.fromList . either (const []) id =<< tryIO (listDirectory destDir)
       forM_ (sortOn fPath files) $ \f -> do
         let path = T.unpack (decodeUtf8With lenientDecode (fPath f))
@@ -363,19 +403,20 @@ putAway does p tally notes origins = void (walk (encodeUtf8 (T.pack (pRenamed p)
                     names <- readIORef shelvedNames
                     crcs <- readIORef shelvedCrcs
                     if S.member new names
-                      then count (\x -> x { tThere = tThere x + 1 })
+                      then count (\x -> x { tThere = tThere x + 1 }) >> settle stopAt False path dest
                       else
-                        if S.member (T.pack c) crcs
+                        if M.member (T.pack c) crcs
                           then do
                             count (\x -> x { tDuplicate = tDuplicate x + 1 })
                             note notes (Note path (M.lookup path origins) Duplicate ("a file with its checksum, " <> c <> ", is already in " <> destDir) Nothing (Just c))
+                            forM_ (M.lookup (T.pack c) crcs) (\twin -> settle stopAt False path (destDir </> T.unpack twin))
                           else do
                             let taken = do
                                   modifyIORef' shelvedNames (S.insert new)
-                                  modifyIORef' shelvedCrcs (S.insert (T.pack c))
+                                  modifyIORef' shelvedCrcs (M.insert (T.pack c) (T.pack new))
                                   count (\x -> x { tCopied = tCopied x + 1 })
                             if dDry does
-                              then dSay does ("shelve: [WOULD COPY] " <> below (pRenamed p) path <> " -> " <> (relDir </> new)) >> taken
+                              then dSay does ("shelve: [WOULD COPY] " <> below (pRenamed p) path <> " -> " <> (relDir </> new)) >> taken >> settle stopAt True path dest
                               else do
                                 dPause does
                                 copied <- copyIn path destDir dest c
@@ -389,6 +430,18 @@ putAway does p tally notes origins = void (walk (encodeUtf8 (T.pack (pRenamed p)
                                     appendLine (pLibrary p </> ".sync_log") (T.pack ("[" <> stamp <> "] COPY " <> below (pRenamed p) path <> " -> " <> (relDir </> new)))
                                     note notes (Note path (M.lookup path origins) Shelved "" (Just dest) (Just c))
                                     taken
+                                    settle stopAt True path dest
+
+-- | Whether two files hold the same bytes, read side by side. A file
+-- that cannot be read is not the same as anything.
+sameBytes :: FilePath -> FilePath -> IO Bool
+sameBytes a b = do
+  r <- tryIO $ do
+    x <- BL.readFile a
+    y <- BL.readFile b
+    let same = x == y
+    same `seq` pure same
+  pure (r == Right True)
 
 -- | Copy one file to its place in the library: to a temporary name
 -- beside it, read back and compared, then renamed. A name that is

@@ -170,7 +170,17 @@
 #      a line for every copy in .sync_log at its root.
 #
 # Nothing in the library is ever deleted or written over. The files in
-# shelving.renamed are left there.
+# shelving.renamed are left there, unless shelving.removeRenamed is on:
+# then a renamed file is removed once it has been read side by side
+# with its copy in the library and every byte is the same.
+#
+# A DIRECTORY THAT IS NOT THERE. The three directories are named to
+# systemd so the service may write in them. One that does not exist
+# when the service starts is passed over there, and the catalog then
+# says in the journal on every pass which directory is missing and
+# puts nothing away; everything else it does goes on. (Until 2026-12-24
+# a missing directory stopped the whole service from starting, with
+# status 226/NAMESPACE.)
 #
 # What became of each file is in the journal once, and in the catalog:
 #
@@ -365,6 +375,7 @@ let
       (toString cfg.shelving.settleSeconds)
     ]
     ++ lib.optionals cfg.shelving.dryRun [ "--dry-run" ]
+    ++ lib.optionals cfg.shelving.removeRenamed [ "--remove-renamed" ]
   )
   ++ lib.optionals (cfg.fetch.command != null) [
     "--fetch-command"
@@ -659,6 +670,17 @@ in
           each start of the service, and write nothing at all.
         '';
       };
+      removeRenamed = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Remove a file from shelving.renamed once the library holds it.
+          The two files are read side by side and the renamed one is
+          removed only if every byte is the same; a checksum is not
+          taken as proof. Files from before this was turned on are
+          worked through for ten minutes a pass.
+        '';
+      };
       settleSeconds = lib.mkOption {
         type = lib.types.ints.between 0 86400;
         default = 120;
@@ -833,7 +855,11 @@ in
         # Every root is read-only to the service except the library new
         # music is put into, when shelving is on.
         ReadOnlyPaths = lib.subtractLists shelved cfg.roots;
-        ReadWritePaths = lib.optionals (cfg.fetch.intake != null) [ cfg.fetch.intake ] ++ shelved;
+        # The "-" has systemd pass over a shelving directory that is
+        # not there, where it would otherwise refuse to start the
+        # service at all (226/NAMESPACE). The catalog says which one is
+        # missing and goes on with the rest of its work.
+        ReadWritePaths = lib.optionals (cfg.fetch.intake != null) [ cfg.fetch.intake ] ++ map (d: "-${d}") shelved;
         PrivateTmp = true;
         PrivateDevices = true;
         ProtectKernelTunables = true;

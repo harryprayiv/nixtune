@@ -50,7 +50,7 @@ withPlaces label act = do
   pure r
 
 does :: Bool -> Does
-does dry = Does (pure ()) (const (pure ())) (pure . tagsFor) dry 0
+does dry = Does (pure ()) (const (pure ())) (pure . tagsFor) dry 0 False
 
 -- | Every file under a directory, as paths below it.
 tree :: FilePath -> IO [FilePath]
@@ -139,6 +139,33 @@ spec = describe "putting new music away" $ do
       `shouldReturn` [ "shelve: [WOULD COPY] A/B (2001)/01 [A_B] C ~0123abcd.flac -> A/B (2001)/01 [A_B] C ~0123abcd_~cbf43926.flac"
                      , "shelve: [WOULD TAKE IN] Daydreamer.mp3 -> Adele/19 (2008)/01 [Adele_19] Daydreamer ~27e08fb0.mp3"
                      ]
+  it "removes a renamed file once the library holds the same bytes, when asked to, and only then" $ withPlaces "remove" $ \p -> do
+    B.writeFile (pQueue p <> "/Daydreamer.mp3") "123456789"
+    B.writeFile (pQueue p <> "/Other.mp3") "123456789"
+    createDirectoryIfMissing True (pRenamed p <> "/A/B (2001)")
+    B.writeFile (pRenamed p <> "/A/B (2001)/01 [A_B] C ~0123abcd.flac") "123456789"
+    -- Without being asked, nothing is removed.
+    Right (kept, _) <- shelve (does False) p
+    tRemoved kept `shouldBe` 0
+    (length <$> tree (pRenamed p)) `shouldReturn` 5
+    -- The library's copy of one is changed behind its back: that
+    -- renamed file is not the same any more and stays.
+    B.writeFile (pLibrary p <> "/A/B (2001)/01 [A_B] C ~0123abcd_~cbf43926.flac") "12345678X"
+    Right (dry, _) <- shelve (does True) { dRemove = True } p
+    tRemoved dry `shouldBe` 3
+    (length <$> tree (pRenamed p)) `shouldReturn` 5
+    Right (t, _) <- shelve (does False) { dRemove = True } p
+    -- The one already there and its duplicate under another name go;
+    -- the one whose copy differs stays.
+    tRemoved t `shouldBe` 2
+    tree (pRenamed p) `shouldReturn` [ "A/B (2001)/.checksums", "A/B (2001)/01 [A_B] C ~0123abcd.flac", "Adele/19 (2008)/.checksums" ]
+    (length . filter (/= ".sync_log") <$> tree (pLibrary p)) `shouldReturn` 4
+  it "removes the renamed file of a copy it has just made and read back" $ withPlaces "remove-new" $ \p -> do
+    B.writeFile (pQueue p <> "/Daydreamer.mp3") "123456789"
+    Right (t, _) <- shelve (does False) { dRemove = True } p
+    (tTaken t, tCopied t, tRemoved t) `shouldBe` (1, 1, 1)
+    tree (pRenamed p) `shouldReturn` [ "Adele/19 (2008)/.checksums" ]
+    B.readFile (pLibrary p <> "/Adele/19 (2008)/01 [Adele_19] Daydreamer ~27e08fb0_~cbf43926.mp3") `shouldReturn` "123456789"
   it "leaves alone a file that was changed too lately" $ withPlaces "settle" $ \p -> do
     B.writeFile (pQueue p <> "/Daydreamer.mp3") "123456789"
     Right (t, _) <- shelve (does False) { dSettle = 3600 } p

@@ -48,6 +48,9 @@ data Settings = Settings
   -- ^ say what putting new music away would do, and write nothing
   , settleSeconds :: !Int
   -- ^ how long a new file has to have been left alone
+  , removeRenamed :: !Bool
+  -- ^ remove a file from the renamed directory once the library holds
+  -- the same bytes
   , once :: !Bool
   }
   deriving stock (Eq, Show)
@@ -102,6 +105,7 @@ defaults =
     , shelveLibrary = Nothing
     , dryRun = False
     , settleSeconds = 120
+    , removeRenamed = False
     , once = False
     }
 
@@ -144,6 +148,7 @@ usage =
     , "  --shelve-renamed DIR  where it is moved to under that name"
     , "  --shelve-library DIR  the library it is then copied into, with its checksum in its name; list it as a --root too"
     , "  --dry-run             say what putting new music away would do, and write nothing"
+    , "  --remove-renamed      remove a file from the renamed directory once the library holds it, byte for byte"
     , "  --settle-seconds N    a new file changed less than this long ago is left for the next pass (120)"
     , "  --fetch-command PATH  a program run once for each wanted track"
     , "  --intake DIR          where that program is told to put files; list it as a --root too"
@@ -213,6 +218,7 @@ settings s = \case
   [] -> Right s { roots = reverse (roots s) }
   ("--once" : r) -> settings s { once = True } r
   ("--dry-run" : r) -> settings s { dryRun = True } r
+  ("--remove-renamed" : r) -> settings s { removeRenamed = True } r
   (flag : v : r) -> do
     next <- one s flag v
     settings next r

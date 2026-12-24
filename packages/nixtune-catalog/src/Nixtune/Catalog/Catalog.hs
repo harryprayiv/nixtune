@@ -828,6 +828,7 @@ shelveAll s pacer db drySaid = forM_ (places s) $ \p -> do
               , dProbe = probe tools
               , dDry = dryRun s
               , dSettle = fromIntegral (settleSeconds s)
+              , dRemove = removeRenamed s
               }
       done <- shelve does p
       void (rows db ("select pg_advisory_unlock(" <> shelveLock <> ")"))
@@ -845,7 +846,7 @@ shelveAll s pacer db drySaid = forM_ (places s) $ \p -> do
             mapM_ (say . line) (take most news)
             when (length news > most) (say ("shelve: and " <> show (length news - most) <> " more; `nixtune-catalog shelved` lists what was not put away"))
           when (dryRun s) (writeIORef drySaid True)
-          when (tTaken t + tCopied t + tFailed t > 0 || not (null news) || (dryRun s && not quiet)) $
+          when (tTaken t + tCopied t + tFailed t + tRemoved t > 0 || not (null news) || (dryRun s && not quiet)) $
             say
               ( "shelve: "
                   <> (if dryRun s then "DRY RUN, nothing was written. Would have taken in " else "took in ")
@@ -865,6 +866,7 @@ shelveAll s pacer db drySaid = forM_ (places s) $ \p -> do
                   <> " under names that are not taken, "
                   <> show (tSettling t)
                   <> " changed too lately to touch"
+                  <> (if removeRenamed s then "; " <> show (tRemoved t) <> (if dryRun s then " would be compared with the library and removed from the renamed directory if the same" else " removed from the renamed directory, the library holding the same bytes") else "")
               )
 
 -- | Keep what became of each file, and give back the notes that say

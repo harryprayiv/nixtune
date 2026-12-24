@@ -25,6 +25,8 @@ spec = describe "the command line, for checking files against their tags" $ do
     fmap (\s -> (shelveQueue s, shelveRenamed s, shelveLibrary s, dryRun s, settleSeconds s)) (given [ "run", "--root", "/music/Music", "--shelve-queue", "/music/RenameQueue", "--shelve-renamed", "/music/Renamed", "--shelve-library", "/music/Music", "--dry-run", "--settle-seconds", "30" ])
       `shouldBe` Just (Just "/music/RenameQueue", Just "/music/Renamed", Just "/music/Music", True, 30)
     fmap shelveQueue (given [ "run", "--root", "/music" ]) `shouldBe` Just Nothing
+    fmap removeRenamed (given [ "run", "--root", "/music" ]) `shouldBe` Just False
+    fmap removeRenamed (given [ "run", "--root", "/music", "--remove-renamed" ]) `shouldBe` Just True
     parse [ "run", "--root", "/music", "--shelve-queue", "/music/RenameQueue" ] `shouldSatisfy` isLeft
     parse [ "run", "--root", "/music", "--shelve-queue", "RenameQueue", "--shelve-renamed", "/a", "--shelve-library", "/b" ] `shouldSatisfy` isLeft
   it "checks nothing unless told to" $
