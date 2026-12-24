@@ -19,6 +19,7 @@ module Nixtune.Catalog.Report
   , stages
   , sounds
   , wants
+  , jobs
   , render
   , write
   ) where
@@ -38,6 +39,13 @@ import System.Directory (renameFile)
 --   wanted    how many wanted tracks are in each state, likewise
 --   checked   how many files have each verdict (Verdict), likewise;
 --             all 0 where nothing is verified
+--   work      how far each of the slower jobs has got, by `jobs`:
+--             how many sounds there are, and how many of them are
+--             fingerprinted, asked of AcoustID and measured for level;
+--             how many albums and recordings the tags name and how
+--             many of each MusicBrainz has been asked about; how many
+--             suspects are suspect by their sound and how many only by
+--             their length; and what became of new music (Shelve)
 --   pace      the percent of the machine the catalog may use now; 0
 --             while it rests (outside its hours, or the machine is in
 --             use and its steady share is 0)
@@ -51,6 +59,7 @@ data Report = Report
   , sound :: ![(ByteString, Int)]
   , wanted :: ![(ByteString, Int)]
   , checked :: ![(ByteString, Int)]
+  , work :: ![(ByteString, Int)]
   , pace :: !Int
   , lastPass :: !(Maybe Integer)
   , written :: !Integer
@@ -69,6 +78,18 @@ sounds = [ "waiting", "analysed", "outdated", "failed" ]
 -- | Every state a wanted track can be in.
 wants :: [ByteString]
 wants = [ "wanted", "asked", "arrived", "failed" ]
+
+-- | Every count of work done, in the order they are reported.
+-- The label is `what` and not `job`: Prometheus puts a label called
+-- job on everything it collects, and a series that brings its own has
+-- it renamed to exported_job on the way in.
+jobs :: [ByteString]
+jobs =
+  [ "sounds", "fingerprinted", "fingerprint_failed", "acoustid_asked", "levels_measured", "levels_failed"
+  , "albums_tagged", "albums_asked", "albums_known", "recordings_tagged", "recordings_asked"
+  , "suspect_by_sound", "suspect_by_length"
+  , "new_shelved", "new_duplicate", "new_held", "new_failed"
+  ]
 
 -- | The report as Prometheus text. Every stage and every state is
 -- always there, with 0 for one that has no rows, so a series does not
@@ -92,6 +113,10 @@ render r =
          , "# TYPE nixtune_catalog_verdict gauge"
          ]
       <> [ "nixtune_catalog_verdict{verdict=\"" <> s <> "\"} " <> count s (checked r) | s <- verdicts ]
+      <> [ "# HELP nixtune_catalog_work How far each of the catalog's slower jobs has got: sounds there are, and how many are fingerprinted, asked of AcoustID and measured for level; albums and recordings in the tags and how many MusicBrainz was asked about; suspects by sound and by length; what became of new music."
+         , "# TYPE nixtune_catalog_work gauge"
+         ]
+      <> [ "nixtune_catalog_work{what=\"" <> s <> "\"} " <> count s (work r) | s <- jobs ]
       <> [ "# HELP nixtune_catalog_pace_percent The share of the machine the catalog may use now. 0 while it rests."
          , "# TYPE nixtune_catalog_pace_percent gauge"
          , "nixtune_catalog_pace_percent " <> number (toInteger (pace r))

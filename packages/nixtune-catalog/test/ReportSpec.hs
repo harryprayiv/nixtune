@@ -13,6 +13,7 @@ report =
     , sound = [ ("analysed", 1200), ("waiting", 68000) ]
     , wanted = [ ("arrived", 2) ]
     , checked = [ ("verified", 61000), ("suspect", 3100) ]
+    , work = [ ("sounds", 80696), ("levels_measured", 4200) ]
     , pace = 5
     , lastPass = Just 1796140800
     , written = 1796144400
@@ -27,6 +28,11 @@ spec = describe "the status file" $ do
     map (\s -> value ("nixtune_catalog_sound{state=\"" <> s <> "\"}")) sounds `shouldBe` [ [ "68000" ], [ "1200" ], [ "0" ], [ "0" ] ]
     map (\s -> value ("nixtune_catalog_wanted{state=\"" <> s <> "\"}")) wants `shouldBe` [ [ "0" ], [ "0" ], [ "2" ], [ "0" ] ]
     map (\s -> value ("nixtune_catalog_verdict{verdict=\"" <> s <> "\"}")) [ "verified", "plausible", "suspect", "unchecked", "untagged" ] `shouldBe` [ [ "61000" ], [ "0" ], [ "3100" ], [ "0" ], [ "0" ] ]
+  it "says how far each slower job has got, with 0 for one that has not begun" $ do
+    value "nixtune_catalog_work{what=\"sounds\"}" `shouldBe` [ "80696" ]
+    value "nixtune_catalog_work{what=\"levels_measured\"}" `shouldBe` [ "4200" ]
+    value "nixtune_catalog_work{what=\"new_held\"}" `shouldBe` [ "0" ]
+    length [ () | l <- ls, "nixtune_catalog_work{" `B.isPrefixOf` l ] `shouldBe` length jobs
   it "says the pace, the last whole pass and when it was written" $ do
     value "nixtune_catalog_pace_percent" `shouldBe` [ "5" ]
     value "nixtune_catalog_last_pass_timestamp_seconds" `shouldBe` [ "1796140800" ]

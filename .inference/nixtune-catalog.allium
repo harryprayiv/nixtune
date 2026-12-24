@@ -1418,6 +1418,23 @@ rule ShelveBudget {
     -- next pass copies it. 244 tests pass.
 }
 
+rule StatusWork {
+    -- Added 2026-12-24. The owner: "I am also badly in need of some
+    -- kind of dashboard on blade that allows me to see the progress."
+    -- The status file had no count for levels, fingerprints, AcoustID,
+    -- albums or new music.
+    ensures: the status file also has nixtune_catalog_work{what=W} for W in
+        sounds, fingerprinted, fingerprint_failed, acoustid_asked, levels_measured, levels_failed,
+        albums_tagged, albums_asked, albums_known, recordings_tagged, recordings_asked,
+        suspect_by_sound, suspect_by_length, new_shelved, new_duplicate, new_held, new_failed
+    ensures: every one is always there, 0 where there is nothing
+    -- The label is `what`: Prometheus renames a collected series' own
+    -- `job` label to exported_job.
+    -- Tried: 245 tests pass; the real program wrote all seventeen for
+    -- the test library (sounds 3, recordings_tagged 3, new_shelved 3,
+    -- new_held 1).
+}
+
 rule RemoveRenamed {
     -- Added 2026-12-24, later the same day. Asked whether the copy in
     -- Renamed should be kept, the owner: "No. The point is to make sure

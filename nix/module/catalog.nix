@@ -223,6 +223,16 @@
 #   nixtune_catalog_verdict{verdict="..."}   files that are verified,
 #                                            plausible, suspect, unchecked,
 #                                            untagged
+#   nixtune_catalog_work{what="..."}          how far the slower jobs have got:
+#                                            sounds (how many there are),
+#                                            fingerprinted, fingerprint_failed,
+#                                            acoustid_asked, levels_measured,
+#                                            levels_failed, albums_tagged,
+#                                            albums_asked, albums_known,
+#                                            recordings_tagged, recordings_asked,
+#                                            suspect_by_sound, suspect_by_length,
+#                                            new_shelved, new_duplicate,
+#                                            new_held, new_failed
 #   nixtune_catalog_pace_percent             its share now; 0 while resting
 #   nixtune_catalog_last_pass_timestamp_seconds   when a whole pass last ended
 #   nixtune_catalog_written_timestamp_seconds     when the file was written

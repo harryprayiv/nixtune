@@ -359,7 +359,7 @@ newStatus s db = do
         [ [ Just v ] ] -> fst <$> B.readInteger v
         _ -> Nothing
   let waiting = const (unheard s) <$> extractorPath s
-  (\held -> Status (statusFile s) held waiting) <$> newMVar (Report [] [] [] [] 0 finished 0)
+  (\held -> Status (statusFile s) held waiting) <$> newMVar (Report [] [] [] [] [] 0 finished 0)
 
 -- | Change what is reported and write the file.
 publish :: Status -> (Report -> Report) -> IO ()
@@ -398,7 +398,24 @@ recount st db = forM_ (sPath st) $ \_ -> do
   let pairs rs = [ (k, fromInteger n) | [ Just k, Just v ] <- rs, Just (n, _) <- [ B.readInteger v ] ]
       still = [ ("waiting", fromInteger n) | [ Just v ] <- waiting, Just (n, _) <- [ B.readInteger v ] ]
   byVerdict <- Verify.counts db
-  publish st (\r -> r { files = pairs byStage, sound = pairs bySound <> still, wanted = pairs byState, checked = byVerdict })
+  -- One row of numbers, in the order of the names beside it.
+  done <-
+    rows
+      db
+      "select (select count(distinct t.audio_id) from tracks t join files f on f.path = t.path where f.stage = 'probed'),\
+      \ (select count(*) from prints where state = 'printed'), (select count(*) from prints where state = 'failed'),\
+      \ (select count(*) from asked where state = 'answered'),\
+      \ (select count(*) from levels where state = 'measured'), (select count(*) from levels where state = 'failed'),\
+      \ (select count(distinct mb_release_group) from tracks where mb_release_group is not null),\
+      \ (select count(*) from albums), (select count(*) from albums where state = 'known'),\
+      \ (select count(distinct mb_recording) from tracks where mb_recording is not null), (select count(*) from recordings),\
+      \ (select count(*) from verdicts where verdict = 'suspect' and by_sound), (select count(*) from verdicts where verdict = 'suspect' and not by_sound),\
+      \ (select count(*) from shelved where state = 'shelved'), (select count(*) from shelved where state = 'duplicate'),\
+      \ (select count(*) from shelved where state = 'held'), (select count(*) from shelved where state = 'failed')"
+  let worked = case done of
+        [ r ] -> [ (name, fromInteger n) | (name, Just v) <- zip Report.jobs r, Just (n, _) <- [ B.readInteger v ] ]
+        _ -> []
+  publish st (\r -> r { files = pairs byStage, sound = pairs bySound <> still, wanted = pairs byState, checked = byVerdict, work = worked })
 
 -- | A whole pass has finished. The time is written to the database as
 -- well as to the file.
