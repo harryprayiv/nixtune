@@ -16,6 +16,7 @@ import SettingsSpec qualified
 import ShelveSpec qualified
 import SoundSpec qualified
 import Test.Hspec (hspec)
+import TidySpec qualified
 import VerdictSpec qualified
 import WalkSpec qualified
 
@@ -38,3 +39,4 @@ main = hspec $ do
   VerdictSpec.spec
   NameSpec.spec
   ShelveSpec.spec
+  TidySpec.spec

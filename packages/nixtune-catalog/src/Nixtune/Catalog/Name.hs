@@ -69,6 +69,8 @@ module Nixtune.Catalog.Name
   , shelfName
   , Fit (..)
   , fit
+  , belongs
+  , marked
   , totalDiscsFrom
   ) where
 
@@ -273,3 +275,31 @@ fit t rel = case split file of
     dirs = init pieces
     file = last pieces
     whole n = T.intercalate "/" (nDirs n <> [ nFile n ])
+
+-- | Where a file already in the library belongs by its tags: the name
+-- its tags give it, with the checksum its own name carries. Nothing
+-- for a file that is where it belongs, that cannot be named, or that
+-- music.sh did not name. With it comes the name without the checksum,
+-- which is what `marked` is asked about.
+belongs :: Tagged -> Text -> Maybe (Text, Text)
+belongs t rel = case fit t rel of
+  OtherFolder e -> there e
+  OtherName e -> there e
+  _ -> Nothing
+  where
+    there e = do
+      (mine, _) <- split rel
+      (stem, ext) <- split e
+      Just (stem <> T.takeEnd 10 mine <> "." <> ext, e)
+
+-- | The mark on a file's folder, when the folder is the one its tags
+-- give with " [mark]" after it and nothing else about its place
+-- differs: "HQ" for ".../Album (1990) [HQ]/..." against
+-- ".../Album (1990)/...".
+marked :: Text -> Text -> Maybe Text
+marked rel e =
+  let is' = T.splitOn "/" rel
+      gives = T.splitOn "/" e
+   in if length is' == length gives && length is' >= 2 && init (init is') == init (init gives)
+        then T.stripPrefix (last (init gives) <> " [") (last (init is')) >>= T.stripSuffix "]"
+        else Nothing

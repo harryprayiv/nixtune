@@ -75,6 +75,10 @@ module Nixtune.Catalog.Shelve
   , ready
   , fateWord
   , cacheLines
+  , (</>)
+  , folderOf
+  , nameOf
+  , tryIO
   ) where
 
 import Control.Exception (IOException, try)

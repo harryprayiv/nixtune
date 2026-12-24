@@ -1435,6 +1435,73 @@ rule StatusWork {
     -- new_held 1).
 }
 
+-- ---------------------------------------------------------------------
+-- Tidying the library (added 2026-12-24)
+--
+-- `names` on blade: 18,314 files are in the folder their tags give with
+-- " [HQ]" after it, every one a FLAC, and 10,587 FLACs are not, with the
+-- same spread of bit depths and rates on both sides. The owner: he made
+-- those folders by hand when Kodi refused FLAC and to tell lossless
+-- from the rest for a car's USB stick; "we now have a database of the
+-- files and all of that metadata sits there so the HQ thing is sort of
+-- obsolete. I would definitely like to clean up the library in a safe
+-- way." A lossy mirror and a transcoding server were offered and
+-- declined: "I don't think we need transcoding or mirroring for now."
+-- Tidy.hs; Catalog.tidy, untidy, relist.
+-- ---------------------------------------------------------------------
+
+rule TidyPlan {
+    when: `nixtune-catalog tidy [--all] [--limit N]`
+    let belongs(f) = NameFromTags(f's catalogued tags) with the checksum f's own name carries
+    let wanted = probed files f where belongs(f) != f's path
+                 and (--all, or f's folder is the folder of belongs(f) with " [mark]" after it and nothing else differs)
+    ensures: a move f -> belongs(f) is planned for f in wanted unless
+        another file of the catalog is at belongs(f), or
+        another file in wanted has the same belongs
+    ensures: prints the count to move, each file left and why, the first N moves; changes nothing
+}
+
+rule TidyApply {
+    when: `nixtune-catalog tidy --apply [--log FILE] [--playlists DIR]`
+    requires: the shelving lock is free, music.sh's lock is not there, the root can be written to
+    ensures: for each planned move, in order:
+        nothing if the file is not there or anything is at its new path (checked on the disk, then)
+        else the line "old <tab> new" is in the log (default: root/.tidy_log) BEFORE rename(old, new)
+    invariant: no file is copied; no audio file is deleted; no file is written over
+    ensures: a moved file's line in its old folder's .checksums is taken out and put in the new folder's under its new name
+    ensures: a folder that gave up every audio file to one folder gives it its other files too, where no such name is there; those are logged moves
+    ensures: a .checksums with no line left, and a folder with nothing left, are removed
+    ensures: with --playlists, each .m3u/.m3u8 line that is a moved file's old path under the root is its new one;
+             the playlist is first copied to NAME.before-tidy, once
+}
+
+rule Untidy {
+    when: `nixtune-catalog untidy --log FILE --apply [--playlists DIR]`
+    ensures: every logged move whose new path is a file and whose old path is free is renamed back, the last first
+    ensures: .checksums lines go back with them; playlists are rewritten the other way
+    ensures: a second run does nothing
+}
+
+rule Relist {
+    when: `nixtune-catalog relist --log FILE --playlists DIR [--apply]`
+    ensures: the playlists in DIR are rewritten for the log's moves, as TidyApply would have
+}
+
+-- TRIED 2026-12-24 (workspace): 255 tests pass, no warnings from
+--   nothing. In real directories: two files moved out of an [HQ] folder
+--   into an existing folder with their .checksums lines and the cover,
+--   the [HQ] folder gone; the log's three moves undone to a tree equal
+--   to the first, file for file and line for line; a second undo did
+--   nothing; a file not moved onto one that appeared after the plan.
+--   The real program against PostgreSQL: dry run, apply, untidy, with
+--   a playlist rewritten and put back byte for byte.
+--   FOUND WHILE TRYING: the first untidy left the playlist as it was.
+--   It worked out the root as what a move's two paths share, which for
+--   one album is the artist's folder too. The log now names its root.
+-- NOT TRIED: the NAS. Whether the catalog's account may rename there
+--   is not known; --apply tries to write in the root first and stops if
+--   it cannot. 18,314 renames over NFS have not been timed.
+
 rule RemoveRenamed {
     -- Added 2026-12-24, later the same day. Asked whether the copy in
     -- Renamed should be kept, the owner: "No. The point is to make sure

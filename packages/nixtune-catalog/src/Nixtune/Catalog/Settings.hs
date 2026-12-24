@@ -48,6 +48,15 @@ data Settings = Settings
   -- ^ say what putting new music away would do, and write nothing
   , settleSeconds :: !Int
   -- ^ how long a new file has to have been left alone
+  , applyIt :: !Bool
+  -- ^ `tidy` and `untidy` do what they say; without it they only say
+  , everything :: !Bool
+  -- ^ `tidy` moves every file that is not where its tags put it, not
+  -- only those in a folder with a mark in square brackets
+  , logFile :: !(Maybe FilePath)
+  -- ^ where `tidy` writes its moves and `untidy` reads them
+  , playlistDir :: !(Maybe FilePath)
+  -- ^ a directory of saved playlists to rewrite with the moves
   , removeRenamed :: !Bool
   -- ^ remove a file from the renamed directory once the library holds
   -- the same bytes
@@ -76,6 +85,9 @@ data Command
   | Keys !Settings !String
   | Shelved !Settings
   | Names !Settings
+  | Tidy !Settings
+  | Untidy !Settings
+  | Relist !Settings
   deriving stock (Eq, Show)
 
 defaults :: Settings
@@ -106,6 +118,10 @@ defaults =
     , dryRun = False
     , settleSeconds = 120
     , removeRenamed = False
+    , applyIt = False
+    , everything = False
+    , logFile = Nothing
+    , playlistDir = Nothing
     , once = False
     }
 
@@ -125,6 +141,9 @@ usage =
     , "nixtune-catalog albums WORD [--limit N] [--database URI]    say what is known of the albums with WORD in their name: first release, its track count, the extras here"
     , "nixtune-catalog shelved [--limit N] [--database URI]        list the new files that were not put into the library, and why"
     , "nixtune-catalog names [--limit N] [--database URI]          name every file in the catalog from its tags and count how many are called that in the library; writes nothing"
+    , "nixtune-catalog tidy [--apply] [--all] [--log FILE] [--playlists DIR] [--limit N]   say which files are not in the folder their tags give, and with --apply rename them there; nothing is copied or deleted"
+    , "nixtune-catalog untidy --log FILE [--apply] [--playlists DIR]                       put back what a tidy moved, from its log"
+    , "nixtune-catalog relist --log FILE --playlists DIR [--apply]                         rewrite saved playlists for the moves in a tidy's log, where that was not done when it ran"
     , "nixtune-catalog want --title T [--artist A] [--album B] [--isrc I] [--recording MBID] [--source S] [--ref R] [--note N]"
     , ""
     , "options:"
@@ -148,6 +167,10 @@ usage =
     , "  --shelve-renamed DIR  where it is moved to under that name"
     , "  --shelve-library DIR  the library it is then copied into, with its checksum in its name; list it as a --root too"
     , "  --dry-run             say what putting new music away would do, and write nothing"
+    , "  --apply               tidy, untidy: do it. Without this they only say what they would do"
+    , "  --all                 tidy: every file that is not where its tags put it, not only those in a folder marked [HQ] or the like"
+    , "  --log FILE            tidy: where the moves are written (the library's root, .tidy_log); untidy: the log to undo"
+    , "  --playlists DIR       tidy, untidy: a directory of saved playlists (.m3u) to rewrite with the moves"
     , "  --remove-renamed      remove a file from the renamed directory once the library holds it, byte for byte"
     , "  --settle-seconds N    a new file changed less than this long ago is left for the next pass (120)"
     , "  --fetch-command PATH  a program run once for each wanted track"
@@ -201,6 +224,15 @@ parse = \case
   ("copies" : _) -> Left "copies takes part of a track's title first: nixtune-catalog copies Blackened"
   ("shelved" : rest) -> Shelved <$> settings defaults rest
   ("names" : rest) -> Names <$> settings defaults rest
+  ("tidy" : rest) -> Tidy <$> settings defaults rest
+  ("untidy" : rest) -> do
+    s <- settings defaults rest
+    maybe (Left "untidy needs --log, the log a tidy wrote") (const (Right (Untidy s))) (logFile s)
+  ("relist" : rest) -> do
+    s <- settings defaults rest
+    case (logFile s, playlistDir s) of
+      (Just _, Just _) -> Right (Relist s)
+      _ -> Left "relist needs --log, the log a tidy wrote, and --playlists, the directory of saved playlists"
   ("want" : rest) -> do
     (s, w) <- wish defaults (Wish Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing) rest
     case (wTitle w, wRecording w, wIsrc w) of
@@ -218,6 +250,8 @@ settings s = \case
   [] -> Right s { roots = reverse (roots s) }
   ("--once" : r) -> settings s { once = True } r
   ("--dry-run" : r) -> settings s { dryRun = True } r
+  ("--apply" : r) -> settings s { applyIt = True } r
+  ("--all" : r) -> settings s { everything = True } r
   ("--remove-renamed" : r) -> settings s { removeRenamed = True } r
   (flag : v : r) -> do
     next <- one s flag v
@@ -257,6 +291,8 @@ one s flag v =
         "--shelve-renamed" -> if take 1 v == "/" then Right s { shelveRenamed = Just v } else Left "--shelve-renamed takes an absolute path"
         "--shelve-library" -> if take 1 v == "/" then Right s { shelveLibrary = Just v } else Left "--shelve-library takes an absolute path"
         "--settle-seconds" -> (\n -> s { settleSeconds = n }) <$> number flag v 0 86400
+        "--log" -> if take 1 v == "/" then Right s { logFile = Just v } else Left "--log takes an absolute path"
+        "--playlists" -> if take 1 v == "/" then Right s { playlistDir = Just v } else Left "--playlists takes an absolute path"
         "--limit" -> (\n -> s { listed = n }) <$> number flag v 1 1000000
         "--psql" -> Right s { psqlPath = v }
         "--ffprobe" -> Right s { ffprobePath = v }

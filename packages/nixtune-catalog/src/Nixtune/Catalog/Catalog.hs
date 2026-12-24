@@ -66,6 +66,9 @@ module Nixtune.Catalog.Catalog
   , hear
   , shelved
   , names
+  , tidy
+  , untidy
+  , relist
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -91,7 +94,9 @@ import Nixtune.Catalog.Psql qualified as Psql
 import Nixtune.Catalog.Report (Report (..))
 import Nixtune.Catalog.Report qualified as Report
 import Nixtune.Catalog.Schema (schema)
-import Nixtune.Catalog.Name (Fit (..), Tagged (..), fit, totalDiscsFrom)
+import Nixtune.Catalog.Name (Fit (..), Tagged (..), fit, marked, totalDiscsFrom)
+import Nixtune.Catalog.Tidy (Move (..))
+import Nixtune.Catalog.Tidy qualified as Tidy
 import Nixtune.Catalog.Settings (Settings (..), Wish (..))
 import Nixtune.Catalog.Shelve (Does (..), Fate (..), Note (..), Places (..), Tally (..), fateWord, shelve)
 import Nixtune.Catalog.Json qualified as Json
@@ -101,10 +106,10 @@ import Nixtune.Catalog.Verify (Bench (..), Hands (..))
 import Nixtune.Catalog.Verify qualified as Verify
 import Nixtune.Catalog.Walk (Found (..), nameCrc, relativeTo, walk)
 import Numeric (showFFloat)
-import System.Directory (doesDirectoryExist, doesFileExist)
+import System.Directory (doesDirectoryExist, doesFileExist, removeFile)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..), exitFailure)
-import System.IO (hFlush, hPutStrLn, stderr, stdout)
+import System.IO (IOMode (AppendMode), hFlush, hPutStrLn, stderr, stdout, withFile)
 import System.Process (CreateProcess (..), proc, waitForProcess, withCreateProcess)
 
 say :: String -> IO ()
@@ -966,14 +971,6 @@ names s = do
                   }
         ]
       count p = length (filter (\(_, f, _) -> p f) fits)
-      -- A folder that is the one the tags give with " [something]"
-      -- after it, and the something.
-      marked rel e =
-        let is' = T.splitOn "/" rel
-            gives = T.splitOn "/" e
-         in if length is' == length gives && length is' >= 2 && init (init is') == init (init gives)
-              then T.stripPrefix (last (init gives) <> " [") (last (init is')) >>= T.stripSuffix "]"
-              else Nothing
       formats rows' = M.toList (M.fromListWith (+) [ (f, 1 :: Int) | f <- rows' ])
       other = \case
         OtherFolder e -> Just e
@@ -1000,6 +997,134 @@ names s = do
   unless (null differing) (say ("the first " <> show (min (listed s) (length differing)) <> " of those, each as it is and then as its tags give it, without the checksum:"))
   forM_ (take (listed s) differing) $ \(rel, e) -> say ("  is    " <> T.unpack rel <> "\n  tags  " <> T.unpack e)
   Psql.close db
+
+-- | Every file the catalog has read, as its root, its path under it
+-- and the tags a name is made from.
+taggedFiles :: Db -> IO [(ByteString, T.Text, Tagged)]
+taggedFiles db = do
+  all' <-
+    rows
+      db
+      "select f.root, f.rel, t.album_artist, t.artist, t.album, t.title, t.date, t.mb_recording, t.track, t.disc,\
+      \ (select g.value from tags g where g.path = t.path and g.key in ('totaldiscs', 'disctotal') order by g.key desc limit 1),\
+      \ (select g.value from tags g where g.path = t.path and g.key in ('disc', 'discnumber') order by g.key limit 1)\
+      \ from tracks t join files f on f.path = t.path where f.stage = 'probed' order by f.rel"
+  let number v = v >>= \b -> case reads (B.unpack b) of
+        [ (n, "") ] -> Just (n :: Int)
+        _ -> Nothing
+      utf v = v >>= either (const Nothing) Just . decodeUtf8'
+  pure
+    [ ( root
+      , rel'
+      , Tagged
+          { tAlbumArtist = utf albumArtist'
+          , tArtist = utf artist'
+          , tAlbum = utf album'
+          , tTitle = utf title'
+          , tDate = utf date'
+          , tRecording = utf recording
+          , tTrack = number track'
+          , tDisc = number disc'
+          , tTotalDiscs = totalDiscsFrom total discTag
+          , tExt = T.takeWhileEnd (/= '.') rel'
+          }
+      )
+    | [ Just root, Just rel, albumArtist', artist', album', title', date', recording, track', disc', total, discTag ] <- all'
+    , Right rel' <- [ decodeUtf8' rel ]
+    ]
+
+-- | Hold the lock the putting away of new music holds, so the service
+-- does not copy into a folder while it is being renamed, and refuse
+-- while music.sh's own lock is there. The answer is why not.
+aloneIn :: Db -> FilePath -> IO (Maybe String)
+aloneIn db root = do
+  got <- rows db ("select pg_try_advisory_lock(" <> shelveLock <> ")")
+  locked <- doesFileExist (root <> "/.dedupe.lock")
+  pure $
+    if got /= [ [ Just "t" ] ]
+      then Just "the catalog is putting new music away just now; try again in a few minutes"
+      else if locked then Just ("music.sh's lock, " <> root <> "/.dedupe.lock, is there") else Nothing
+
+-- | Say which files are not in the folder their tags give, and with
+-- --apply rename them there (Tidy).
+tidy :: Settings -> IO ()
+tidy s = do
+  db <- Psql.open (psqlPath s) (database s)
+  mapM_ (exec db) schema
+  files' <- taggedFiles db
+  let roots' = M.toList (M.fromListWith (flip (<>)) [ (root, [ (rel, t) ]) | (root, rel, t) <- files' ])
+  when (null roots') (say "the catalog has no files")
+  forM_ roots' $ \(rootB, under) -> do
+    let root = untext rootB
+        (moves, refused) = Tidy.plan (everything s) under
+        whole m = Move (T.pack root <> "/" <> mFrom m) (T.pack root <> "/" <> mTo m)
+        folders = length (M.toList (M.fromListWith (\_ a -> a) [ (T.dropWhileEnd (/= '/') (mFrom m), ()) | m <- moves ]))
+        logPath = fromMaybe (root <> "/.tidy_log") (logFile s)
+    say (root <> ": " <> show (length under) <> " files in the catalog")
+    say (show (length moves) <> " to move, out of " <> show folders <> " folders" <> (if everything s then "" else " (only folders with a mark in square brackets after the name their tags give; --all takes every file that is not where its tags put it)"))
+    say (show (length refused) <> " left where they are because the move is not safe")
+    forM_ (take (listed s) refused) $ \(rel, why) -> say ("  left  " <> T.unpack rel <> "\n        " <> why)
+    unless (applyIt s) $ do
+      say ("the first " <> show (min (listed s) (length moves)) <> " moves:")
+      forM_ (take (listed s) moves) $ \m -> say ("  from  " <> T.unpack (mFrom m) <> "\n  to    " <> T.unpack (mTo m))
+    forM_ (playlistDir s) $ \dir -> do
+      lists <- Tidy.playlists False dir moves
+      say (show (length lists) <> " playlists in " <> dir <> " have lines that " <> (if applyIt s then "are rewritten" else "would be rewritten") <> ":")
+      forM_ lists $ \(name, n) -> say ("  " <> show n <> " lines  " <> name)
+    if not (applyIt s)
+      then say "NOTHING WAS CHANGED. Run it again with --apply to make the moves."
+      else do
+        busy <- aloneIn db root
+        writable <- try (B.writeFile (root <> "/.nixtune-tidy-writable") "" >> removeFile (root <> "/.nixtune-tidy-writable"))
+        case (busy, writable) of
+          (Just why, _) -> say ("NOTHING WAS CHANGED: " <> why)
+          (_, Left (e :: IOException)) -> say ("NOTHING WAS CHANGED: this account cannot write in " <> root <> ": " <> show e)
+          (Nothing, Right ()) -> do
+            (done, failed) <- withFile logPath AppendMode (\h -> B.hPutStr h (text ("root=" <> root <> "\n")) >> Tidy.apply (Just h) (map whole moves))
+            say (show done <> " files moved. Every move is in " <> logPath)
+            say (show (length failed) <> " could not be moved and are where they were")
+            forM_ (take (listed s) failed) $ \(m, why) -> say ("  " <> T.unpack (mFrom m) <> "\n        " <> why)
+            forM_ (playlistDir s) (\dir -> void (Tidy.playlists True dir [ m | m <- moves, whole m `notElem` map fst failed ]))
+            say ("to put everything back: nixtune-catalog untidy --log " <> logPath <> " --apply")
+            say "the catalog finds the files under their new names on its next walk and reads them again; what it knows of their sound is kept"
+  Psql.close db
+
+-- | Put back what a tidy moved, from its log.
+untidy :: Settings -> IO ()
+untidy s = forM_ (logFile s) $ \path -> do
+  logged <- Tidy.readLog path
+  case logged of
+    Left e -> say ("the log could not be read: " <> e)
+    Right moves -> do
+      say (show (length moves) <> " moves in " <> path)
+      if not (applyIt s)
+        then say "NOTHING WAS CHANGED. Run it again with --apply to put back every file that is at its new place and not at its old one."
+        else do
+          (done, failed) <- Tidy.undo moves
+          say (show done <> " files put back")
+          say (show (length failed) <> " could not be put back")
+          forM_ (take (listed s) failed) $ \(m, why) -> say ("  " <> T.unpack (mFrom m) <> "\n        " <> why)
+          forM_ (playlistDir s) $ \dir -> do
+            -- A playlist names a file by its path under the library's
+            -- root, and the log holds whole paths and names the root.
+            roots' <- Tidy.logRoots path
+            let back = [ Move (mTo m) (mFrom m) | Just m <- map (Tidy.under roots') moves ]
+            lists <- Tidy.playlists True dir back
+            say (show (length lists) <> " playlists rewritten")
+
+-- | Rewrite saved playlists for the moves in a tidy's log. For a
+-- directory of playlists that was not at hand when the tidy ran.
+relist :: Settings -> IO ()
+relist s = forM_ ((,) <$> logFile s <*> playlistDir s) $ \(path, dir) -> do
+  logged <- Tidy.readLog path
+  roots' <- Tidy.logRoots path
+  case logged of
+    Left e -> say ("the log could not be read: " <> e)
+    Right moves -> do
+      lists <- Tidy.playlists (applyIt s) dir [ m | Just m <- map (Tidy.under roots') moves ]
+      say (show (length lists) <> " playlists in " <> dir <> " have lines that " <> (if applyIt s then "were rewritten; each is kept as it was beside it, ending .before-tidy" else "would be rewritten") <> ":")
+      forM_ lists $ \(name, n) -> say ("  " <> show n <> " lines  " <> name)
+      unless (applyIt s) (say "NOTHING WAS CHANGED. Run it again with --apply.")
 
 -- | Add one wanted track.
 want :: Settings -> Wish -> IO ()

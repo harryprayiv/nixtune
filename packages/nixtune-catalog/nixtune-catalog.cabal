@@ -1,6 +1,6 @@
 cabal-version:      3.0
 name:               nixtune-catalog
-version:            0.2.0.0
+version:            0.1.0.0
 synopsis:           The nixtune catalog: the music library as a PostgreSQL database
 description:
   One process on whichever machine is given the job. It walks the music
@@ -52,6 +52,7 @@ library
     Nixtune.Catalog.Settings
     Nixtune.Catalog.Shelve
     Nixtune.Catalog.Sound
+    Nixtune.Catalog.Tidy
     Nixtune.Catalog.Verdict
     Nixtune.Catalog.Verify
     Nixtune.Catalog.Walk
@@ -100,6 +101,7 @@ test-suite catalog-tests
     SettingsSpec
     ShelveSpec
     SoundSpec
+    TidySpec
     VerdictSpec
     WalkSpec
   ghc-options:      -threaded
