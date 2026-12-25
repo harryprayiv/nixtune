@@ -38,7 +38,8 @@
 --            above on every pass, so it never holds anything they do
 --            not.
 --   shelved  what became of each new file that was to be put into the
---            library (Shelve): shelved, a duplicate, held in the queue
+--            library (Shelve): shelved, a duplicate, the same sound as
+--            a library file under other bytes, held in the queue
 --            for want of tags, or failed, and why.
 --   meta     the schema's version and the walk counter.
 module Nixtune.Catalog.Schema
@@ -237,6 +238,9 @@ schema =
     \ crc text,\
     \ at timestamptz not null default now())"
   , "create index if not exists shelved_state on shelved (state)"
+  -- same_sound was added to the states after the table was first made.
+  , "alter table shelved drop constraint if exists shelved_state_check"
+  , "alter table shelved add constraint shelved_state_check check (state in ('shelved', 'duplicate', 'same_sound', 'held', 'failed'))"
   ]
 -- | The table of albums a page is waiting to hear about. By itself as
 -- well as in `schema`, because the api writes to it and may be started

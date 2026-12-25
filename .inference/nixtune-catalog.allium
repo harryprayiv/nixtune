@@ -1523,6 +1523,42 @@ rule Relist {
 --   is not known; --apply tries to write in the root first and stops if
 --   it cannot. 18,314 renames over NFS have not been timed.
 
+rule SameSound {
+    -- 2026-12-24. With the library tidied, the dry run on blade said
+    -- going live would copy 1,204 files from Renamed into Music, with
+    -- 1,803 more not yet read. Many were one track several times over:
+    -- "Variatio 1 ~fdfeb450.flac", "~fdfeb450 (1).flac" and "(2).flac",
+    -- each with its own whole-file checksum, each a separate file to
+    -- music.sh, which is how the library came to hold three copies of
+    -- every track of some albums. Offered the choice, the owner: "we
+    -- should absolutely shore up the odd anomalies I introduced in my
+    -- music.sh script. skipping by audio".
+    when: Shelve is about to copy f (its copy is not there and its checksum is not in the folder's .checksums)
+    requires: not config.by_checksum_only
+    let audio = Probe's audio id of f      -- a hash of the encoded sound; no tag touches it
+    ensures: if a probed file of the catalog has that audio id, or this run has already copied one:
+        f is not copied; Shelved(f) = same_sound, with where the sound is; f stays in config.shelve_renamed
+    ensures: RemoveRenamed never removes such an f (it is not the same bytes)
+    ensures: a file found the same on an earlier pass is not read again while that library file is there
+    ensures: reading f for its audio id counts against ShelveBudget unless this run brought f in
+    ensures: a file that cannot be read for its audio id is copied or not by its checksum, as before
+    ensures: nixtune_catalog_work{what="new_same_sound"} counts them
+    -- The library's copy keeps its tags; a renamed copy with corrected
+    -- tags does not replace it. Two rips of one recording, or a FLAC and
+    -- an MP3 of it, are two sounds and both go in, as before.
+    -- Tried: 262 tests pass, no warnings from nothing. The real program:
+    -- a library FLAC copied with ffmpeg -c copy and one tag added, so the
+    -- bytes differ and the sound does not, put in the renamed directory
+    -- beside two older saves of it: three SAME SOUND lines, nothing
+    -- copied, a second pass silent and reading nothing, `shelved`
+    -- listing the three with the library path; with --by-checksum-only
+    -- the same files were to be copied.
+    -- ALSO LEARNED: the 192 files in his queue are untagged ("it has no
+    -- MusicBrainz recording id in its tags": a Goldberg Variations box).
+    -- Nothing here can name them. Naming a file from its fingerprint is
+    -- the piece not built.
+}
+
 rule RemoveRenamed {
     -- Added 2026-12-24, later the same day. Asked whether the copy in
     -- Renamed should be kept, the owner: "No. The point is to make sure

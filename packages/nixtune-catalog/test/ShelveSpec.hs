@@ -6,6 +6,7 @@ import Data.ByteString.Lazy.Char8 qualified as BL
 import Data.Either (isLeft)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (sort)
+import Data.Map.Strict qualified as M
 import Nixtune.Catalog.Crc (crc32, crcOfFile, hex)
 import Nixtune.Catalog.Probe (Facts, factsFrom)
 import Nixtune.Catalog.Shelve
@@ -50,7 +51,7 @@ withPlaces label act = do
   pure r
 
 does :: Bool -> Does
-does dry = Does (pure ()) (const (pure ())) (pure . tagsFor) dry 0 False 600
+does dry = Does (pure ()) (const (pure ())) (pure . tagsFor) dry 0 False Nothing M.empty 600
 
 -- | Every file under a directory, as paths below it.
 tree :: FilePath -> IO [FilePath]
@@ -180,6 +181,49 @@ spec = describe "putting new music away" $ do
     Right (later, _) <- shelve (does False) p
     (tCopied later, tWaiting later) `shouldBe` (1, 0)
     doesFileExist (pLibrary p <> "/A/B (2001)/02 [A_B] D ~0123abce_~352441c2.flac") `shouldReturn` True
+  describe "the same sound under other bytes" $ do
+    -- A probe whose audio id is what the file holds up to its first
+    -- "|": "sound|tags one" and "sound|tags two" are one sound saved
+    -- twice with its tags rewritten.
+    let hearing file = do
+          bytes <- B.readFile file
+          pure (Right (factsFrom (B.takeWhile (/= '|') bytes) Nothing []))
+        bySound known = (does False) { dProbe = hearing, dSameSound = Just (\a -> pure (lookup a known)) }
+        put p name bytes = do
+          createDirectoryIfMissing True (pRenamed p <> "/A/B (2001)")
+          B.writeFile (pRenamed p <> "/A/B (2001)/" <> name) bytes
+    it "does not copy a file whose sound the library has, says where it is, and leaves the file" $ withPlaces "sound" $ \p -> do
+      put p "01 [A_B] C ~0123abcd.flac" "sound|tags two"
+      Right (t, notes) <- shelve (bySound [ ("sound", "/library/A/B (2001)/01 [A_B] C ~0123abcd_~11111111.flac") ]) p
+      (tCopied t, tSameSound t) `shouldBe` (0, 1)
+      map (\n -> (nFate n, nReason n, nAs n)) notes
+        `shouldBe` [ (SameSound, "its sound is already in the library as /library/A/B (2001)/01 [A_B] C ~0123abcd_~11111111.flac", Just "/library/A/B (2001)/01 [A_B] C ~0123abcd_~11111111.flac") ]
+      tree (pLibrary p) `shouldReturn` []
+      doesFileExist (pRenamed p <> "/A/B (2001)/01 [A_B] C ~0123abcd.flac") `shouldReturn` True
+    it "copies one of three saves of a sound the library does not have, and not the other two" $ withPlaces "thrice" $ \p -> do
+      put p "01 [A_B] C ~0123abcd.flac" "sound|tags one"
+      put p "01 [A_B] C ~0123abcd (1).flac" "sound|tags two"
+      put p "01 [A_B] C ~0123abcd (2).flac" "sound|tags three"
+      put p "02 [A_B] D ~0123abce.flac" "another|tags"
+      Right (t, _) <- shelve (bySound []) p
+      (tCopied t, tSameSound t) `shouldBe` (2, 2)
+      (length . filter (/= ".sync_log") . filter ((/= ".checksums") . reverse . take 10 . reverse) <$> tree (pLibrary p)) `shouldReturn` 2
+    it "copies all three when told to go by checksum alone, as music.sh did" $ withPlaces "checksum" $ \p -> do
+      put p "01 [A_B] C ~0123abcd.flac" "sound|tags one"
+      put p "01 [A_B] C ~0123abcd (1).flac" "sound|tags two"
+      Right (t, _) <- shelve (bySound []) { dSameSound = Nothing } p
+      (tCopied t, tSameSound t) `shouldBe` (2, 0)
+    it "never removes a renamed file for holding the same sound, only for holding the same bytes" $ withPlaces "keeps" $ \p -> do
+      put p "01 [A_B] C ~0123abcd.flac" "sound|tags two"
+      Right (t, _) <- shelve (bySound [ ("sound", pLibrary p <> "/elsewhere.flac") ]) { dRemove = True } p
+      (tSameSound t, tRemoved t) `shouldBe` (1, 0)
+      doesFileExist (pRenamed p <> "/A/B (2001)/01 [A_B] C ~0123abcd.flac") `shouldReturn` True
+    it "does not read a file again that was found the same on an earlier pass, while the library's file is there" $ withPlaces "settled" $ \p -> do
+      put p "01 [A_B] C ~0123abcd.flac" "sound|tags two"
+      B.writeFile (pLibrary p <> "/there.flac") "sound|tags one"
+      let unread = (bySound []) { dProbe = \_ -> pure (Left "this file was not to be read"), dAlready = M.fromList [ (pRenamed p <> "/A/B (2001)/01 [A_B] C ~0123abcd.flac", pLibrary p <> "/there.flac") ] }
+      Right (t, _) <- shelve unread p
+      (tCopied t, tSameSound t) `shouldBe` (0, 1)
   it "leaves alone a file that was changed too lately" $ withPlaces "settle" $ \p -> do
     B.writeFile (pQueue p <> "/Daydreamer.mp3") "123456789"
     Right (t, _) <- shelve (does False) { dSettle = 3600 } p

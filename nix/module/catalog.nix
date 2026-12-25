@@ -165,7 +165,11 @@
 #      under a temporary name, read back, its checksum compared, and
 #      only then given its name. A file already there is passed over; a
 #      file whose checksum that library folder already holds under
-#      another name is a duplicate and is not copied. Each folder keeps
+#      another name is a duplicate and is not copied. Nor is a file
+#      whose audio the library already holds under other bytes, the
+#      same sound with its tags written differently, unless
+#      shelving.byChecksumOnly is set: it is told once, with where its
+#      sound is, and left in shelving.renamed. Each folder keeps
 #      its checksums in a file called .checksums, and the library keeps
 #      a line for every copy in .sync_log at its root.
 #
@@ -232,7 +236,8 @@
 #                                            recordings_tagged, recordings_asked,
 #                                            suspect_by_sound, suspect_by_length,
 #                                            new_shelved, new_duplicate,
-#                                            new_held, new_failed
+#                                            new_held, new_failed,
+#                                            new_same_sound
 #   nixtune_catalog_pace_percent             its share now; 0 while resting
 #   nixtune_catalog_last_pass_timestamp_seconds   when a whole pass last ended
 #   nixtune_catalog_written_timestamp_seconds     when the file was written
@@ -386,6 +391,7 @@ let
     ]
     ++ lib.optionals cfg.shelving.dryRun [ "--dry-run" ]
     ++ lib.optionals cfg.shelving.removeRenamed [ "--remove-renamed" ]
+    ++ lib.optionals cfg.shelving.byChecksumOnly [ "--by-checksum-only" ]
   )
   ++ lib.optionals (cfg.fetch.command != null) [
     "--fetch-command"
@@ -678,6 +684,18 @@ in
         description = ''
           Say in the journal what would be moved and copied, once after
           each start of the service, and write nothing at all.
+        '';
+      };
+      byChecksumOnly = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Copy a new file into the library even when the library already
+          holds the same sound under other bytes: the same audio with
+          its tags written differently. That was music.sh's rule, and it
+          is how one track comes to be in a library three times. Left
+          off, such a file is not copied; `nixtune-catalog shelved`
+          lists it with where its sound already is.
         '';
       };
       removeRenamed = lib.mkOption {

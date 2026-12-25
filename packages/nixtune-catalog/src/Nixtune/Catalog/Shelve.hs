@@ -58,6 +58,21 @@
 -- the folder's `.checksums` names for that checksum. A file that
 -- differs, or whose twin cannot be read, stays.
 --
+-- THE SAME SOUND UNDER OTHER BYTES. music.sh told two files apart by
+-- the checksum of the whole file, which changes with every edit of a
+-- tag. A track saved three times with its tags rewritten in between
+-- was three files to it, and all three went into the library: the
+-- owner's has albums with every track three times over, and on
+-- 2026-12-24 a dry run found 1,204 more such copies about to go in.
+-- So before a file is copied its audio is identified the way the
+-- catalog identifies every file (Probe: a hash of the encoded sound,
+-- which no tag touches), and when the library already holds that
+-- sound the file is not copied (`dSameSound`). It is told once, with
+-- where the sound is, and it stays in the renamed directory: it is not
+-- the same bytes, so `dRemove` never takes it. The library's copy
+-- keeps its own tags. Two rips of one recording, or a FLAC and an MP3
+-- of it, are different sounds and are both copied, as before.
+--
 -- THE BUDGET. Reading whole files that this run did not bring in
 -- itself, to take a checksum the folder's `.checksums` does not have
 -- or to compare a file with its copy, is done for `dBudget` seconds a
@@ -98,7 +113,7 @@ import Data.Time.Format (defaultTimeLocale, formatTime)
 import Data.Time.LocalTime (getZonedTime)
 import Nixtune.Catalog.Crc (crcOfFile)
 import Nixtune.Catalog.Name (Named (..), inPattern, named, shelfName, taggedFrom)
-import Nixtune.Catalog.Probe (Facts)
+import Nixtune.Catalog.Probe (Facts (..))
 import Nixtune.Catalog.Walk (Found (..), walk)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, doesPathExist, listDirectory, removeFile, renameFile)
 
@@ -127,18 +142,27 @@ data Does = Does
   , dRemove :: !Bool
   -- ^ remove a file from the renamed directory once the library holds
   -- the same bytes
+  , dSameSound :: !(Maybe (BS.ByteString -> IO (Maybe FilePath)))
+  -- ^ where in the library a sound already is, by its audio id; with
+  -- nothing here files are told apart by checksum alone, as music.sh
+  -- told them
+  , dAlready :: !(M.Map FilePath FilePath)
+  -- ^ renamed files found on an earlier pass to hold a sound the
+  -- library has, with where; they are not read again while that file
+  -- is there
   , dBudget :: !Integer
   -- ^ seconds a pass may spend reading whole files it did not bring in
   -- itself
   }
 
-data Fate = Shelved | Duplicate | Held | Failed
+data Fate = Shelved | Duplicate | SameSound | Held | Failed
   deriving stock (Eq, Ord, Show)
 
 fateWord :: Fate -> String
 fateWord = \case
   Shelved -> "shelved"
   Duplicate -> "duplicate"
+  SameSound -> "same_sound"
   Held -> "held"
   Failed -> "failed"
 
@@ -173,6 +197,8 @@ data Tally = Tally
   , tRemoved :: !Int
   -- ^ removed from the renamed directory, the library holding the same
   -- bytes
+  , tSameSound :: !Int
+  -- ^ not copied, the library holding the same sound under other bytes
   , tWaiting :: !Int
   -- ^ in the renamed directory with no checksum yet, and not reached
   -- within this pass's budget
@@ -262,7 +288,7 @@ shelve does p = do
   case can of
     Left why -> pure (Left why)
     Right () -> do
-      tally <- newIORef (Tally 0 0 0 0 0 0 0 0 0 0)
+      tally <- newIORef (Tally 0 0 0 0 0 0 0 0 0 0 0)
       notes <- newIORef []
       cameFrom <- newIORef M.empty
       takeIn does p tally notes cameFrom
@@ -357,9 +383,30 @@ move from dir to = do
 putAway :: Does -> Places -> IORef Tally -> IORef [Note] -> M.Map FilePath FilePath -> IO ()
 putAway does p tally notes origins = do
   began <- seconds
-  void (walk (encodeUtf8 (T.pack (pRenamed p))) (dPause does) (visit (began + dBudget does)))
+  heard <- newIORef M.empty
+  void (walk (encodeUtf8 (T.pack (pRenamed p))) (dPause does) (visit heard (began + dBudget does)))
   where
     count f = modifyIORef' tally f
+    -- Whether the library has a file's sound already: where, or the
+    -- sound's id for a new one, or that there was no time to read it.
+    sounding heard stopAt path = case dSameSound does of
+      Nothing -> pure (Right Nothing)
+      Just known -> do
+        before <- maybe (pure False) doesFileExist (M.lookup path (dAlready does))
+        t <- seconds
+        case M.lookup path (dAlready does) of
+          Just there | before -> pure (Left (Just there))
+          _ | t >= stopAt, M.notMember path origins -> pure (Left Nothing)
+          _ -> do
+            facts <- dProbe does path
+            case facts of
+              -- A file that cannot be read for its sound is told apart
+              -- by its checksum, as it always was.
+              Left _ -> pure (Right Nothing)
+              Right fs -> do
+                mine <- M.lookup (audioId fs) <$> readIORef heard
+                theirs <- maybe (known (audioId fs)) (pure . Just) mine
+                pure (maybe (Right (Just (audioId fs))) (Left . Just) theirs)
     -- Remove a renamed file the library holds byte for byte. `mine`
     -- is whether this run made the library's copy.
     settle stopAt mine path twin = when (dRemove does) $ do
@@ -375,8 +422,8 @@ putAway does p tally notes origins = do
               case gone of
                 Right () -> count (\x -> x { tRemoved = tRemoved x + 1 })
                 Left e -> dSay does ("shelve: " <> path <> " is in the library byte for byte and could not be removed: " <> e)
-    visit _ [] = pure ()
-    visit stopAt files@(first : _) = do
+    visit _ _ [] = pure ()
+    visit heard stopAt files@(first : _) = do
       let dir = folderOf (T.unpack (decodeUtf8With lenientDecode (fPath first)))
           rel = below (pRenamed p) dir
           relDir = if dir == pRenamed p || rel == dir then "" else rel
@@ -422,11 +469,19 @@ putAway does p tally notes origins = do
                             note notes (Note path (M.lookup path origins) Duplicate ("a file with its checksum, " <> c <> ", is already in " <> destDir) Nothing (Just c))
                             forM_ (M.lookup (T.pack c) crcs) (\twin -> settle stopAt False path (destDir </> T.unpack twin))
                           else do
-                            let taken = do
+                           sound <- sounding heard stopAt path
+                           case sound of
+                            Left Nothing -> count (\x -> x { tWaiting = tWaiting x + 1 })
+                            Left (Just there) -> do
+                              count (\x -> x { tSameSound = tSameSound x + 1 })
+                              note notes (Note path (M.lookup path origins) SameSound ("its sound is already in the library as " <> there) (Just there) (Just c))
+                            Right audio -> do
+                             let taken = do
                                   modifyIORef' shelvedNames (S.insert new)
                                   modifyIORef' shelvedCrcs (M.insert (T.pack c) (T.pack new))
+                                  forM_ audio (\a -> modifyIORef' heard (M.insert a dest))
                                   count (\x -> x { tCopied = tCopied x + 1 })
-                            if dDry does
+                             if dDry does
                               then dSay does ("shelve: [WOULD COPY] " <> below (pRenamed p) path <> " -> " <> (relDir </> new)) >> taken >> settle stopAt True path dest
                               else do
                                 dPause does

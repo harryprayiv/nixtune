@@ -78,6 +78,7 @@ import Control.Exception (IOException, try)
 import Control.Monad (forM, forM_, unless, void, when)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as B
+import Data.Char (isHexDigit)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as M
 import Data.Maybe (fromMaybe)
@@ -416,7 +417,8 @@ recount st db = forM_ (sPath st) $ \_ -> do
       \ (select count(distinct mb_recording) from tracks where mb_recording is not null), (select count(*) from recordings),\
       \ (select count(*) from verdicts where verdict = 'suspect' and by_sound), (select count(*) from verdicts where verdict = 'suspect' and not by_sound),\
       \ (select count(*) from shelved where state = 'shelved'), (select count(*) from shelved where state = 'duplicate'),\
-      \ (select count(*) from shelved where state = 'held'), (select count(*) from shelved where state = 'failed')"
+      \ (select count(*) from shelved where state = 'held'), (select count(*) from shelved where state = 'failed'),\
+      \ (select count(*) from shelved where state = 'same_sound')"
   let worked = case done of
         [ r ] -> [ (name, fromInteger n) | (name, Just v) <- zip Report.jobs r, Just (n, _) <- [ B.readInteger v ] ]
         _ -> []
@@ -843,7 +845,19 @@ shelveAll s pacer db drySaid = forM_ (places s) $ \p -> do
     then say "shelve: another catalog is putting new music away just now, so this pass does not"
     else do
       quiet <- readIORef drySaid
+      -- The renamed files already known to hold a sound the library
+      -- has, so they are not read again.
+      settled <- rows db "select path, shelved_as from shelved where state = 'same_sound' and shelved_as is not null"
       let tools = Tools (ffprobePath s) (ffmpegPath s)
+          -- Where the library has a sound. An id is hex, and anything
+          -- else is not asked about.
+          soundAt audio
+            | B.null audio || not (B.all isHexDigit audio) = pure Nothing
+            | otherwise = do
+                r <- rows db ("select f.path from tracks t join files f on f.path = t.path where t.audio_id = '" <> audio <> "' and f.stage = 'probed' order by f.path limit 1")
+                pure $ case r of
+                  [ [ Just path ] ] -> Just (untext path)
+                  _ -> Nothing
           does =
             Does
               { dPause = void (allowed pacer)
@@ -852,6 +866,8 @@ shelveAll s pacer db drySaid = forM_ (places s) $ \p -> do
               , dDry = dryRun s
               , dSettle = fromIntegral (settleSeconds s)
               , dRemove = removeRenamed s
+              , dSameSound = if byChecksumOnly s then Nothing else Just soundAt
+              , dAlready = M.fromList [ (untext path, untext there) | [ Just path, Just there ] <- settled ]
               , dBudget = 600
               }
       done <- shelve does p
@@ -863,6 +879,7 @@ shelveAll s pacer db drySaid = forM_ (places s) $ \p -> do
           let line n = case nFate n of
                 Shelved -> "shelve: [COPY] " <> nPath n <> " -> " <> fromMaybe "" (nAs n)
                 Duplicate -> "shelve: [SKIP DUP] " <> nPath n <> ": " <> nReason n
+                SameSound -> "shelve: [SAME SOUND] " <> nPath n <> ": " <> nReason n
                 Held -> "shelve: left in the queue: " <> nPath n <> ": " <> nReason n
                 Failed -> "shelve: FAILED " <> nPath n <> ": " <> nReason n
               most = 60
@@ -880,6 +897,8 @@ shelveAll s pacer db drySaid = forM_ (places s) $ \p -> do
                   <> " into the library; "
                   <> show (tDuplicate t)
                   <> " duplicates, "
+                  <> show (tSameSound t)
+                  <> " not copied because the library has the same sound under other bytes, "
                   <> show (tHeld t)
                   <> " left in the queue, "
                   <> show (tFailed t)

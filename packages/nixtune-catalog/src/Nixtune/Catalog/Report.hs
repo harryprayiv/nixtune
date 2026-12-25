@@ -88,7 +88,7 @@ jobs =
   [ "sounds", "fingerprinted", "fingerprint_failed", "acoustid_asked", "levels_measured", "levels_failed"
   , "albums_tagged", "albums_asked", "albums_known", "recordings_tagged", "recordings_asked"
   , "suspect_by_sound", "suspect_by_length"
-  , "new_shelved", "new_duplicate", "new_held", "new_failed"
+  , "new_shelved", "new_duplicate", "new_held", "new_failed", "new_same_sound"
   ]
 
 -- | The report as Prometheus text. Every stage and every state is

@@ -56,6 +56,7 @@ hp.mkDerivation {
   testHaskellDepends = with hp; [
     base
     bytestring
+    containers
     directory
     hspec
     QuickCheck

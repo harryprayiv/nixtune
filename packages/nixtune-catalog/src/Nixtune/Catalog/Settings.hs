@@ -60,6 +60,9 @@ data Settings = Settings
   -- ^ where `tidy` writes its moves and `untidy` reads them
   , playlistDir :: !(Maybe FilePath)
   -- ^ a directory of saved playlists to rewrite with the moves
+  , byChecksumOnly :: !Bool
+  -- ^ put a new file in the library even when the library holds the
+  -- same sound under other bytes, as music.sh did
   , removeRenamed :: !Bool
   -- ^ remove a file from the renamed directory once the library holds
   -- the same bytes
@@ -121,6 +124,7 @@ defaults =
     , dryRun = False
     , settleSeconds = 120
     , removeRenamed = False
+    , byChecksumOnly = False
     , applyIt = False
     , everything = False
     , logFile = Nothing
@@ -176,6 +180,7 @@ usage =
     , "  --strip-mark WORD     tidy: also move a file its tags have no move for out of a folder ending \" [WORD]\" into the same folder without it"
     , "  --log FILE            tidy: where the moves are written (the library's root, .tidy_log); untidy: the log to undo"
     , "  --playlists DIR       tidy, untidy: a directory of saved playlists (.m3u) to rewrite with the moves"
+    , "  --by-checksum-only    copy a new file into the library even when the library already holds the same sound under other bytes (music.sh's rule); without this such a file is not copied"
     , "  --remove-renamed      remove a file from the renamed directory once the library holds it, byte for byte"
     , "  --settle-seconds N    a new file changed less than this long ago is left for the next pass (120)"
     , "  --fetch-command PATH  a program run once for each wanted track"
@@ -258,6 +263,7 @@ settings s = \case
   ("--apply" : r) -> settings s { applyIt = True } r
   ("--all" : r) -> settings s { everything = True } r
   ("--remove-renamed" : r) -> settings s { removeRenamed = True } r
+  ("--by-checksum-only" : r) -> settings s { byChecksumOnly = True } r
   (flag : v : r) -> do
     next <- one s flag v
     settings next r
