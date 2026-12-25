@@ -70,8 +70,17 @@
 -- sound the file is not copied (`dSameSound`). It is told once, with
 -- where the sound is, and it stays in the renamed directory: it is not
 -- the same bytes, so `dRemove` never takes it. The library's copy
--- keeps its own tags. Two rips of one recording, or a FLAC and an MP3
--- of it, are different sounds and are both copied, as before.
+-- keeps its own tags.
+--
+-- AND THE SAME AUDIO ENCODED AGAIN. On blade that caught 66 of the
+-- first 795 files read, and the owner's three saves of one track were
+-- still all to be copied: they are three encodings, different packets
+-- and so different audio ids, of what may be one piece of audio. A
+-- FLAC says what its decoded audio is in its first bytes (Flac), so a
+-- FLAC is also not copied when the library, or this run, already has
+-- a FLAC of the same decoded audio. A 16 bit and a 24 bit release of
+-- a recording are different audio and are both copied; so are a FLAC
+-- and an MP3 of it, and two different rips.
 --
 -- THE BUDGET. Reading whole files that this run did not bring in
 -- itself, to take a checksum the folder's `.checksums` does not have
@@ -112,6 +121,7 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Time.Format (defaultTimeLocale, formatTime)
 import Data.Time.LocalTime (getZonedTime)
 import Nixtune.Catalog.Crc (crcOfFile)
+import Nixtune.Catalog.Flac (pcmKey)
 import Nixtune.Catalog.Name (Named (..), inPattern, named, shelfName, taggedFrom)
 import Nixtune.Catalog.Probe (Facts (..))
 import Nixtune.Catalog.Walk (Found (..), walk)
@@ -142,10 +152,12 @@ data Does = Does
   , dRemove :: !Bool
   -- ^ remove a file from the renamed directory once the library holds
   -- the same bytes
-  , dSameSound :: !(Maybe (BS.ByteString -> IO (Maybe FilePath)))
-  -- ^ where in the library a sound already is, by its audio id; with
-  -- nothing here files are told apart by checksum alone, as music.sh
-  -- told them
+  , dSameSound :: !(Maybe (Facts -> Maybe BS.ByteString -> IO (Maybe (FilePath, Bool))))
+  -- ^ where in the library a file's sound already is, from what a
+  -- probe read of it and the key of its decoded audio (Flac), and
+  -- whether it is the decoded audio and not the encoded sound that is
+  -- the same; with nothing here files are told apart by checksum
+  -- alone, as music.sh told them
   , dAlready :: !(M.Map FilePath FilePath)
   -- ^ renamed files found on an earlier pass to hold a sound the
   -- library has, with where; they are not read again while that file
@@ -390,23 +402,29 @@ putAway does p tally notes origins = do
     -- Whether the library has a file's sound already: where, or the
     -- sound's id for a new one, or that there was no time to read it.
     sounding heard stopAt path = case dSameSound does of
-      Nothing -> pure (Right Nothing)
+      Nothing -> pure (Right [])
       Just known -> do
         before <- maybe (pure False) doesFileExist (M.lookup path (dAlready does))
         t <- seconds
         case M.lookup path (dAlready does) of
-          Just there | before -> pure (Left (Just there))
+          Just there | before -> pure (Left (Just (there, False)))
           _ | t >= stopAt, M.notMember path origins -> pure (Left Nothing)
           _ -> do
             facts <- dProbe does path
             case facts of
               -- A file that cannot be read for its sound is told apart
               -- by its checksum, as it always was.
-              Left _ -> pure (Right Nothing)
+              Left _ -> pure (Right [])
               Right fs -> do
-                mine <- M.lookup (audioId fs) <$> readIORef heard
-                theirs <- maybe (known (audioId fs)) (pure . Just) mine
-                pure (maybe (Right (Just (audioId fs))) (Left . Just) theirs)
+                pcm <- pcmKey path
+                so <- readIORef heard
+                let keys = audioId fs : [ "pcm:" <> k | Just k <- [ pcm ] ]
+                    mine = case (M.lookup (audioId fs) so, pcm >>= \k -> M.lookup ("pcm:" <> k) so) of
+                      (Just there, _) -> Just (there, False)
+                      (_, Just there) -> Just (there, True)
+                      _ -> Nothing
+                theirs <- maybe (known fs pcm) (pure . Just) mine
+                pure (maybe (Right keys) (Left . Just) theirs)
     -- Remove a renamed file the library holds byte for byte. `mine`
     -- is whether this run made the library's copy.
     settle stopAt mine path twin = when (dRemove does) $ do
@@ -472,9 +490,9 @@ putAway does p tally notes origins = do
                            sound <- sounding heard stopAt path
                            case sound of
                             Left Nothing -> count (\x -> x { tWaiting = tWaiting x + 1 })
-                            Left (Just there) -> do
+                            Left (Just (there, decoded)) -> do
                               count (\x -> x { tSameSound = tSameSound x + 1 })
-                              note notes (Note path (M.lookup path origins) SameSound ("its sound is already in the library as " <> there) (Just there) (Just c))
+                              note notes (Note path (M.lookup path origins) SameSound ((if decoded then "the same audio, encoded differently, is already in the library as " else "its sound is already in the library as ") <> there) (Just there) (Just c))
                             Right audio -> do
                              let taken = do
                                   modifyIORef' shelvedNames (S.insert new)

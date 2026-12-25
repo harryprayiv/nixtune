@@ -4,6 +4,7 @@ import AnalyseSpec qualified
 import ApiSpec qualified
 import AskSpec qualified
 import JsonSpec qualified
+import FlacSpec qualified
 import MachineSpec qualified
 import NameSpec qualified
 import PaceSpec qualified
@@ -39,4 +40,5 @@ main = hspec $ do
   VerdictSpec.spec
   NameSpec.spec
   ShelveSpec.spec
+  FlacSpec.spec
   TidySpec.spec

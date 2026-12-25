@@ -1559,6 +1559,39 @@ rule SameSound {
     -- the piece not built.
 }
 
+rule SameAudioEncodedAgain {
+    -- 2026-12-24, late. SameSound on blade, dry: of the first 795 files
+    -- read in Renamed, 66 were the same sound as a library file and 729
+    -- were still to be copied. For the album looked at (Aya Hamada,
+    -- Goldberg Variations): the library has none of it, so it is new
+    -- music; and for several tracks both "name.flac" and "name (1).flac"
+    -- were still to be copied, so those saves are not one encoded sound.
+    -- What the first guess here said, that most of the 1,204 were
+    -- repeats of what the library had, was wrong.
+    -- Also wrong: the journal's 60 lines a pass were all taken by the
+    -- 192 files left in the queue, so no SAME SOUND line was printed.
+    let key(f) = for a FLAC, STREAMINFO's sample rate, channels, bits, count of samples and MD5 of the decoded audio
+                 -- Flac.hs: one read of the file's first bytes, past any ID3v2 tag; nothing when the MD5 is zeros
+    ensures: SameSound also holds for f when key(f) is the key of
+        a FLAC this run has already copied, or
+        a probed FLAC of the catalog with f's MusicBrainz recording id
+    ensures: its reason says the same audio, encoded differently, and where
+    ensures: each kind of outcome has 25 journal lines a pass of its own
+    -- A 16 bit and a 24 bit release of a recording have different keys
+    -- and are both copied. A library FLAC tagged as another recording
+    -- is not found; the key is not stored for the library, it is read
+    -- from the few files the recording id points at.
+    -- Tried: 268 tests pass, no warnings from nothing. The real program:
+    -- one sine wave encoded by ffmpeg at compression level 0 (117 KB)
+    -- taken in and copied to the library; the same wave at level 12
+    -- (58 KB) then put in Renamed: "the same audio, encoded differently,
+    -- is already in the library as ..."; a wave one hertz higher beside
+    -- it was copied.
+    -- NOT KNOWN: whether his repeated saves are one audio encoded again
+    -- or different audio (another source, another bit depth). The next
+    -- dry run on blade says.
+}
+
 rule RemoveRenamed {
     -- Added 2026-12-24, later the same day. Asked whether the copy in
     -- Renamed should be kept, the owner: "No. The point is to make sure

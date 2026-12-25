@@ -95,6 +95,7 @@ import Nixtune.Catalog.Psql qualified as Psql
 import Nixtune.Catalog.Report (Report (..))
 import Nixtune.Catalog.Report qualified as Report
 import Nixtune.Catalog.Schema (schema)
+import Nixtune.Catalog.Flac qualified as Flac
 import Nixtune.Catalog.Name (Fit (..), Tagged (..), fit, marked, totalDiscsFrom)
 import Nixtune.Catalog.Tidy (Move (..))
 import Nixtune.Catalog.Tidy qualified as Tidy
@@ -851,13 +852,23 @@ shelveAll s pacer db drySaid = forM_ (places s) $ \p -> do
       let tools = Tools (ffprobePath s) (ffmpegPath s)
           -- Where the library has a sound. An id is hex, and anything
           -- else is not asked about.
-          soundAt audio
-            | B.null audio || not (B.all isHexDigit audio) = pure Nothing
-            | otherwise = do
-                r <- rows db ("select f.path from tracks t join files f on f.path = t.path where t.audio_id = '" <> audio <> "' and f.stage = 'probed' order by f.path limit 1")
-                pure $ case r of
-                  [ [ Just path ] ] -> Just (untext path)
-                  _ -> Nothing
+          hex v = not (B.null v) && B.all (\c -> isHexDigit c || c == '-') v
+          soundAt facts pcm = do
+            same <-
+              if hex (audioId facts)
+                then rows db ("select f.path from tracks t join files f on f.path = t.path where t.audio_id = '" <> audioId facts <> "' and f.stage = 'probed' order by f.path limit 1")
+                else pure []
+            case (same, pcm, mbRecording facts) of
+              ([ [ Just path ] ], _, _) -> pure (Just (untext path, False))
+              -- The library's FLACs of the same recording, each asked
+              -- what its decoded audio is. A handful of small reads.
+              (_, Just key, Just recording) | hex recording -> do
+                others <- rows db ("select f.path from tracks t join files f on f.path = t.path where t.mb_recording = '" <> recording <> "' and t.codec = 'flac' and f.stage = 'probed' order by f.path limit 40")
+                matching <- forM [ untext path | [ Just path ] <- others ] (\path -> (\k -> [ path | k == Just key ]) <$> Flac.pcmKey path)
+                pure (case concat matching of
+                  path : _ -> Just (path, True)
+                  [] -> Nothing)
+              _ -> pure Nothing
           does =
             Does
               { dPause = void (allowed pacer)
@@ -882,10 +893,13 @@ shelveAll s pacer db drySaid = forM_ (places s) $ \p -> do
                 SameSound -> "shelve: [SAME SOUND] " <> nPath n <> ": " <> nReason n
                 Held -> "shelve: left in the queue: " <> nPath n <> ": " <> nReason n
                 Failed -> "shelve: FAILED " <> nPath n <> ": " <> nReason n
-              most = 60
+              most = 25
+          -- Each kind of outcome has its own allowance, so 192 files
+          -- left in the queue do not push everything else off the page.
+          let shown = concat [ take most [ n | n <- news, nFate n == fate ] | fate <- [ Failed, Shelved, SameSound, Duplicate, Held ] ]
           unless quiet $ do
-            mapM_ (say . line) (take most news)
-            when (length news > most) (say ("shelve: and " <> show (length news - most) <> " more; `nixtune-catalog shelved` lists what was not put away"))
+            mapM_ (say . line) shown
+            when (length news > length shown) (say ("shelve: and " <> show (length news - length shown) <> " more; `nixtune-catalog shelved` lists what was not put away"))
           when (dryRun s) (writeIORef drySaid True)
           when (tTaken t + tCopied t + tFailed t + tRemoved t > 0 || not (null news) || (dryRun s && not quiet)) $
             say

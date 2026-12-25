@@ -39,6 +39,7 @@ library
     Nixtune.Catalog.Catalog
     Nixtune.Catalog.Child
     Nixtune.Catalog.Crc
+    Nixtune.Catalog.Flac
     Nixtune.Catalog.Json
     Nixtune.Catalog.Machine
     Nixtune.Catalog.Name
@@ -90,6 +91,7 @@ test-suite catalog-tests
     ApiSpec
     AskSpec
     JsonSpec
+    FlacSpec
     MachineSpec
     NameSpec
     PaceSpec

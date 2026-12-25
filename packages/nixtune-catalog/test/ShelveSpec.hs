@@ -8,7 +8,7 @@ import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (sort)
 import Data.Map.Strict qualified as M
 import Nixtune.Catalog.Crc (crc32, crcOfFile, hex)
-import Nixtune.Catalog.Probe (Facts, factsFrom)
+import Nixtune.Catalog.Probe (Facts (..), factsFrom)
 import Nixtune.Catalog.Shelve
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getTemporaryDirectory, listDirectory, removePathForcibly)
 import System.Posix.Process (getProcessID)
@@ -188,7 +188,10 @@ spec = describe "putting new music away" $ do
     let hearing file = do
           bytes <- B.readFile file
           pure (Right (factsFrom (B.takeWhile (/= '|') bytes) Nothing []))
-        bySound known = (does False) { dProbe = hearing, dSameSound = Just (\a -> pure (lookup a known)) }
+        bySound known = (does False) { dProbe = hearing, dSameSound = Just (\fs _ -> pure ((\there -> (there, False)) <$> lookup (audioId fs) known)) }
+        -- A FLAC's first bytes, saying its decoded audio is `md5`
+        -- (sixteen bytes), and then whatever the encoder made of it.
+        flac md5 packets = "fLaC" <> B.pack [ '\x80', '\0', '\0', '\34' ] <> B.replicate 10 '\1' <> "\x0a\xc4\x42\xf0\0\1\0\0" <> md5 <> packets
         put p name bytes = do
           createDirectoryIfMissing True (pRenamed p <> "/A/B (2001)")
           B.writeFile (pRenamed p <> "/A/B (2001)/" <> name) bytes
@@ -208,6 +211,20 @@ spec = describe "putting new music away" $ do
       Right (t, _) <- shelve (bySound []) p
       (tCopied t, tSameSound t) `shouldBe` (2, 2)
       (length . filter (/= ".sync_log") . filter ((/= ".checksums") . reverse . take 10 . reverse) <$> tree (pLibrary p)) `shouldReturn` 2
+    it "copies one of two encodings of the same decoded audio, and both of two that differ" $ withPlaces "encodings" $ \p -> do
+      put p "01 [A_B] C ~0123abcd.flac" (flac "0123456789abcdef" "encoded one way|")
+      put p "01 [A_B] C ~0123abcd (1).flac" (flac "0123456789abcdef" "encoded another way|")
+      put p "02 [A_B] D ~0123abce.flac" (flac "fedcba9876543210" "the 24 bit release|")
+      let whole file = Right . (\bytes -> factsFrom bytes Nothing []) <$> B.readFile file
+      Right (t, notes) <- shelve (bySound []) { dProbe = whole } p
+      (tCopied t, tSameSound t) `shouldBe` (2, 1)
+      [ take 44 (nReason n) | n <- notes, nFate n == SameSound ] `shouldBe` [ "the same audio, encoded differently, is alre" ]
+    it "asks the library about a file's decoded audio as well as its sound" $ withPlaces "asked" $ \p -> do
+      put p "01 [A_B] C ~0123abcd.flac" (flac "0123456789abcdef" "encoded one way|")
+      asked <- newIORef []
+      Right (t, _) <- shelve (bySound []) { dSameSound = Just (\_ pcm -> modifyIORef' asked (pcm :) >> pure (Just ("/library/x.flac", True))) } p
+      (tCopied t, tSameSound t) `shouldBe` (0, 1)
+      readIORef asked `shouldReturn` [ Just "0ac442f00001000030313233343536373839616263646566" ]
     it "copies all three when told to go by checksum alone, as music.sh did" $ withPlaces "checksum" $ \p -> do
       put p "01 [A_B] C ~0123abcd.flac" "sound|tags one"
       put p "01 [A_B] C ~0123abcd (1).flac" "sound|tags two"
