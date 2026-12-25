@@ -113,6 +113,9 @@ data Bench = Bench
   -- ^ a contact was given, so MusicBrainz is asked
   , bKey :: !(Maybe ByteString)
   -- ^ the AcoustID key, so AcoustID is asked
+  , bUser :: !(Maybe ByteString)
+  -- ^ the key of the person asking, which AcoustID wants with every
+  -- lookup from 1 January 2027
   }
 
 -- | The catalog's pacing, as the stage needs it. Catalog owns the pace
@@ -165,8 +168,19 @@ bench s = do
            in if keyOk k
                 then (Just k, [ "verify: AcoustID is asked what each sound is" ])
                 else (Nothing, [ "verify: the AcoustID key file does not hold a key (letters and digits, up to 64), so AcoustID is not asked" ])
+  (user, userSaid) <- case acoustidUserKeyFile s of
+    Nothing -> pure (Nothing, [ "verify: no AcoustID user key file is set. AcoustID says it refuses lookups without one from 1 January 2027" | key /= Nothing ])
+    Just path -> do
+      r <- try (B.readFile path)
+      pure $ case r of
+        Left (e :: IOException) -> (Nothing, [ "verify: the AcoustID user key file cannot be read, so lookups go without it: " <> show e ])
+        Right bytes ->
+          let k = B.filter (not . isSpace) bytes
+           in if keyOk k
+                then (Just k, [ "verify: AcoustID lookups carry the user key" ])
+                else (Nothing, [ "verify: the AcoustID user key file does not hold a key (letters and digits, up to 64), so lookups go without it" ])
   let told = fromMaybe "no contact given" (contact s)
-      b = Bench (fpcalcPath s) (Curl (curlPath s) (agent told)) (contact s /= Nothing) key
+      b = Bench (fpcalcPath s) (Curl (curlPath s) (agent told)) (contact s /= Nothing) key user
       printSaid = case fpcalcPath s of
         Just p -> [ "verify: every sound is fingerprinted by " <> p ]
         Nothing -> [ "verify: no fpcalc is set, so nothing is fingerprinted and no sound is compared" ]
@@ -177,7 +191,7 @@ bench s = do
   pure $
     if fpcalcPath s == Nothing && contact s == Nothing
       then (Nothing, [])
-      else (Just b, printSaid <> brainzSaid <> keySaid)
+      else (Just b, printSaid <> brainzSaid <> keySaid <> userSaid)
 
 -- ---------------------------------------------------------------------
 -- Print
@@ -674,7 +688,7 @@ soundsWaiting db = do
 -- one.
 askOneSound :: Bench -> ByteString -> Db -> (ByteString, Int, ByteString) -> IO (Either String ())
 askOneSound b key db (audio, secs, letters) = do
-  answer <- askSound (bCurl b) key secs letters
+  answer <- askSound (bCurl b) key (bUser b) secs letters
   let real d = Just (B.pack (showFFloat (Just 4) d ""))
       lines' = case answer of
         Left _ -> []
@@ -882,7 +896,7 @@ check s file = do
               heard <- case bKey b of
                 Nothing -> pure (Unasked, False)
                 Just key -> do
-                  r <- askSound (bCurl b) key (seconds p) (compact p)
+                  r <- askSound (bCurl b) key (bUser b) (seconds p) (compact p)
                   case r of
                     Left why -> putStrLn why >> pure (Unasked, False)
                     Right ms -> do

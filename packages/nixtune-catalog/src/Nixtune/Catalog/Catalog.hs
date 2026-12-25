@@ -96,6 +96,8 @@ import Nixtune.Catalog.Report (Report (..))
 import Nixtune.Catalog.Report qualified as Report
 import Nixtune.Catalog.Schema (schema)
 import Nixtune.Catalog.Flac qualified as Flac
+import Nixtune.Catalog.Hear (Ears, checkFile, ears, placeFolder)
+import Nixtune.Catalog.Retag (retag)
 import Nixtune.Catalog.Name (Fit (..), Tagged (..), fit, marked, totalDiscsFrom)
 import Nixtune.Catalog.Tidy (Move (..))
 import Nixtune.Catalog.Tidy qualified as Tidy
@@ -226,8 +228,17 @@ serve s = do
   let hands = Hands (allowed pacer) (restFrom pacer) ((/= Closed) <$> look pacer) say
   recount board db
   drySaid <- newIORef False
+  -- What names new music from its sound, when there is all it takes.
+  hearing <- maybe (pure Nothing) ears verifying
+  forM_ (places s) $ \_ ->
+    say
+      ( case hearing of
+          Just _ -> "shelve: new music is named from its sound: fingerprinted, asked about at AcoustID, and placed on a release MusicBrainz has. The tags a file arrives with are a hint"
+          Nothing -> "shelve: new music is named from the tags it arrives with. To have it named from its sound, the catalog needs fpcalc, an AcoustID key and a contact for MusicBrainz (verify)"
+      )
+  started <- newIORef True
   let pass = do
-        shelveAll s pacer db drySaid
+        shelveAll s pacer db drySaid hearing started
         walkAll s pacer db
         recount board db
         probeAll s plan pacer board db
@@ -839,13 +850,22 @@ shelveLock = "8611122401"
 
 -- | Put new music away (Shelve), record what became of each file, and
 -- say what is new since the last pass.
-shelveAll :: Settings -> Pacer -> Db -> IORef Bool -> IO ()
-shelveAll s pacer db drySaid = forM_ (places s) $ \p -> do
+--
+-- A dry run is done once, on the first pass after the catalog starts.
+-- It keeps nothing, so every later pass would fingerprint and ask
+-- about the same files to say the same thing.
+shelveAll :: Settings -> Pacer -> Db -> IORef Bool -> Maybe Ears -> IORef Bool -> IO ()
+shelveAll s pacer db drySaid hearing started = forM_ (places s) $ \p -> do
   got <- rows db ("select pg_try_advisory_lock(" <> shelveLock <> ")")
+  quiet <- readIORef drySaid
   if got /= [ [ Just "t" ] ]
     then say "shelve: another catalog is putting new music away just now, so this pass does not"
-    else do
-      quiet <- readIORef drySaid
+    else if quiet then void (rows db ("select pg_advisory_unlock(" <> shelveLock <> ")")) else do
+      -- What was held on an earlier pass, and when. Forgotten on the
+      -- first pass after a start, so a restart tries it all again.
+      first <- readIORef started
+      writeIORef started False
+      before <- if first then pure [] else rows db "select path, floor(extract(epoch from at))::bigint, reason from shelved where state = 'held'"
       -- The renamed files already known to hold a sound the library
       -- has, so they are not read again.
       settled <- rows db "select path, shelved_as from shelved where state = 'same_sound' and shelved_as is not null"
@@ -880,6 +900,10 @@ shelveAll s pacer db drySaid = forM_ (places s) $ \p -> do
               , dSameSound = if byChecksumOnly s then Nothing else Just soundAt
               , dAlready = M.fromList [ (untext path, untext there) | [ Just path, Just there ] <- settled ]
               , dBudget = 600
+              , dIdentify = placeFolder <$> hearing
+              , dRetag = retag (ffmpegPath s)
+              , dCheck = checkFile <$> hearing
+              , dHeld = M.fromList [ (untext path, (maybe 0 fst (B.readInteger at), untext why)) | [ Just path, Just at, Just why ] <- before ]
               }
       done <- shelve does p
       void (rows db ("select pg_advisory_unlock(" <> shelveLock <> ")"))
@@ -891,8 +915,9 @@ shelveAll s pacer db drySaid = forM_ (places s) $ \p -> do
                 Shelved -> "shelve: [COPY] " <> nPath n <> " -> " <> fromMaybe "" (nAs n)
                 Duplicate -> "shelve: [SKIP DUP] " <> nPath n <> ": " <> nReason n
                 SameSound -> "shelve: [SAME SOUND] " <> nPath n <> ": " <> nReason n
-                Held -> "shelve: left in the queue: " <> nPath n <> ": " <> nReason n
+                Held -> "shelve: " <> (if queued n then "left in the queue: " else "HELD in the renamed directory, not copied: ") <> nPath n <> ": " <> nReason n
                 Failed -> "shelve: FAILED " <> nPath n <> ": " <> nReason n
+              queued n = text (pQueue p <> "/") `B.isPrefixOf` text (nPath n)
               most = 25
           -- Each kind of outcome has its own allowance, so 192 files
           -- left in the queue do not push everything else off the page.
@@ -901,12 +926,14 @@ shelveAll s pacer db drySaid = forM_ (places s) $ \p -> do
             mapM_ (say . line) shown
             when (length news > length shown) (say ("shelve: and " <> show (length news - length shown) <> " more; `nixtune-catalog shelved` lists what was not put away"))
           when (dryRun s) (writeIORef drySaid True)
-          when (tTaken t + tCopied t + tFailed t + tRemoved t > 0 || not (null news) || (dryRun s && not quiet)) $
+          when (tTaken t + tCopied t + tFailed t + tRemoved t + tLater t > 0 || not (null news) || (dryRun s && not quiet)) $
             say
               ( "shelve: "
                   <> (if dryRun s then "DRY RUN, nothing was written. Would have taken in " else "took in ")
                   <> show (tTaken t)
-                  <> " from the queue and copied "
+                  <> " from the queue ("
+                  <> show (tRetagged t)
+                  <> " with tags written from what their sound is) and copied "
                   <> show (tCopied t)
                   <> " into the library; "
                   <> show (tDuplicate t)
@@ -915,6 +942,8 @@ shelveAll s pacer db drySaid = forM_ (places s) $ \p -> do
                   <> " not copied because the library has the same sound under other bytes, "
                   <> show (tHeld t)
                   <> " left in the queue, "
+                  <> show (tDoubted t)
+                  <> " held in the renamed directory because their sound is not what their tags say, "
                   <> show (tFailed t)
                   <> " failed, "
                   <> show (tThere t)
@@ -923,6 +952,7 @@ shelveAll s pacer db drySaid = forM_ (places s) $ \p -> do
                   <> " under names that are not taken, "
                   <> show (tSettling t)
                   <> " changed too lately to touch"
+                  <> (if tLater t > 0 then ", " <> show (tLater t) <> " that could not be asked about and wait for the next pass" else "")
                   <> (if tWaiting t > 0 then ", " <> show (tWaiting t) <> " in the renamed directory still waiting for a checksum (ten minutes of reading a pass)" else "")
                   <> (if removeRenamed s then "; " <> show (tRemoved t) <> (if dryRun s then " would be compared with the library and removed from the renamed directory if the same" else " removed from the renamed directory, the library holding the same bytes") else "")
               )

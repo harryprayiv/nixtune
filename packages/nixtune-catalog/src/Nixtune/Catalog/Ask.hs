@@ -47,6 +47,12 @@ module Nixtune.Catalog.Ask
   , pressingsFrom
   , firstPressed
   , askAlbum
+  , Release (..)
+  , Medium (..)
+  , Slot (..)
+  , releasesUrl
+  , releasesFrom
+  , askReleases
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -117,9 +123,14 @@ soundAddress = "https://api.acoustid.org/v2/lookup"
 -- | The form a lookup posts. The key and the fingerprint are of
 -- characters a form carries as they are (Print.packed has seen to the
 -- fingerprint, `keyOk` in Verify to the key).
-soundForm :: ByteString -> Int -> ByteString -> ByteString
-soundForm key secs letters =
-  "client=" <> key <> "&meta=recordings+sources&duration=" <> B.pack (show secs) <> "&fingerprint=" <> letters
+--
+-- AcoustID's page on its web service says that from 1 January 2027 a
+-- lookup is refused (error 21, user_key_required) unless it also
+-- carries the key of the person asking, `user`, which is on that
+-- person's own page at acoustid.org. Until then it may be left out.
+soundForm :: ByteString -> Maybe ByteString -> Int -> ByteString -> ByteString
+soundForm key user secs letters =
+  "client=" <> key <> maybe "" ("&user=" <>) user <> "&meta=recordings+sources&duration=" <> B.pack (show secs) <> "&fingerprint=" <> letters
 
 -- | AcoustID's answer read. An answer that says it is an error is that
 -- error in its own words.
@@ -155,9 +166,9 @@ matchesFrom body = case Json.parse body of
 
 -- | Ask AcoustID what a sound is. The form, with the key in it, goes to
 -- curl's standard input.
-askSound :: Curl -> ByteString -> Int -> ByteString -> IO (Either String [Match])
-askSound curl key secs letters = do
-  out <- capture patience (cPath curl) [ "-sS", "--max-time", "30", "-A", cAgent curl, "--data-binary", "@-", soundAddress ] (soundForm key secs letters)
+askSound :: Curl -> ByteString -> Maybe ByteString -> Int -> ByteString -> IO (Either String [Match])
+askSound curl key user secs letters = do
+  out <- capture patience (cPath curl) [ "-sS", "--max-time", "30", "-A", cAgent curl, "--data-binary", "@-", soundAddress ] (soundForm key user secs letters)
   pure (out >>= matchesFrom)
 
 -- ---------------------------------------------------------------------
@@ -430,3 +441,158 @@ askRecording :: Curl -> String -> IO (Either String (Maybe Recording))
 askRecording curl address = do
   out <- capture patience (cPath curl) [ "-sS", "-L", "--max-redirs", "3", "--proto-redir", "=https", "--max-time", "30", "-A", cAgent curl, "-w", "\n%{http_code}", address ] ""
   pure (out >>= recordingFrom)
+
+-- ---------------------------------------------------------------------
+-- The releases a recording is on
+--
+-- What Picard looked up to name a file: every release that has the
+-- recording, each with its title, who it is by, when it came out, and
+-- every track of every disc with the recording that track is. One
+-- question answers for a whole album, since the other files of the
+-- album are other tracks of the same releases.
+
+-- | One track of a release.
+data Slot = Slot
+  { sPosition :: !Int
+  -- ^ where it is on its disc, counted from one
+  , sTrackId :: !ByteString
+  , sRecording :: !ByteString
+  , sTitle :: !ByteString
+  -- ^ as the release prints it, which is what Picard put in the title
+  , sArtist :: !ByteString
+  , sArtistIds :: ![ByteString]
+  }
+  deriving stock (Eq, Show)
+
+-- | One disc.
+data Medium = Medium
+  { mPosition :: !Int
+  , mCount :: !Int
+  -- ^ how many tracks it has
+  , mSlots :: ![Slot]
+  }
+  deriving stock (Eq, Show)
+
+data Release = Release
+  { relId :: !ByteString
+  , relTitle :: !ByteString
+  , relArtist :: !ByteString
+  , relArtistIds :: ![ByteString]
+  , relDate :: !ByteString
+  -- ^ "1969-09-26", "1969", or empty
+  , relOfficial :: !Bool
+  , relStatus :: !ByteString
+  , relGroup :: !ByteString
+  , relKind :: !ByteString
+  -- ^ "Album", "Single", "EP", or empty
+  , relKinds :: ![ByteString]
+  -- ^ "Compilation", "Live", "Soundtrack" and the like
+  , relMedia :: ![Medium]
+  }
+  deriving stock (Eq, Show)
+
+-- | Where the releases of a recording are asked for. MusicBrainz gives
+-- at most a hundred a page, and fewer when their tracks pass five
+-- hundred, so the next page starts after as many as have come.
+releasesUrl :: ByteString -> Int -> Maybe String
+releasesUrl ident from
+  | shaped ident =
+      Just ("https://musicbrainz.org/ws/2/release?recording=" <> B.unpack (B.map toLower ident) <> "&inc=artist-credits+release-groups+media+recordings&limit=100&offset=" <> show (max 0 from) <> "&fmt=json")
+  | otherwise = Nothing
+
+-- | An artist credit as it is printed, and the ids in it.
+credit :: Value -> (ByteString, [ByteString])
+credit v = case Json.at [ "artist-credit" ] v of
+  Just (Array cs) ->
+    ( B.concat [ maybe "" id (Json.at [ "name" ] c >>= Json.text) <> maybe "" id (Json.at [ "joinphrase" ] c >>= Json.text) | c <- cs ]
+    , mapMaybe (\c -> B.map toLower <$> (Json.at [ "artist", "id" ] c >>= Json.text)) cs
+    )
+  _ -> ("", [])
+
+-- | One page of a recording's releases read: how many there are in
+-- all, and the ones on this page. A recording MusicBrainz does not
+-- know is `Nothing`.
+releasesFrom :: ByteString -> Either String (Maybe (Int, [Release]))
+releasesFrom out = case numbered out of
+  (body, Just 200) -> case Json.parse body of
+    Nothing -> Left "MusicBrainz's answer is not JSON"
+    Just doc -> case Json.at [ "releases" ] doc of
+      Just (Array rs) -> Right (Just (maybe (length rs) round (Json.at [ "release-count" ] doc >>= Json.number), mapMaybe release rs))
+      _ -> Left "MusicBrainz's answer lists no releases"
+  (_, Just n)
+    | n == 404 || n == 400 -> Right Nothing
+    | n == 503 || n == 429 -> Left busy
+    | otherwise -> Left ("MusicBrainz answered " <> show n)
+  (_, Nothing) -> Left "MusicBrainz gave no answer"
+  where
+    int v = maybe (0 :: Int) round (v >>= Json.number)
+    str v = maybe "" id (v >>= Json.text)
+    release r = do
+      ident <- Json.at [ "id" ] r >>= Json.text
+      title <- Json.at [ "title" ] r >>= Json.text
+      let (by, ids) = credit r
+          media = case Json.at [ "media" ] r of
+            Just (Array ms) -> sortOn mPosition (map medium ms)
+            _ -> []
+          status = str (Json.at [ "status" ] r)
+      pure
+        Release
+          { relId = B.map toLower ident
+          , relTitle = title
+          , relArtist = by
+          , relArtistIds = ids
+          , relDate = str (Json.at [ "date" ] r)
+          , relOfficial = status == "Official"
+          , relStatus = status
+          , relGroup = B.map toLower (str (Json.at [ "release-group", "id" ] r))
+          , relKind = str (Json.at [ "release-group", "primary-type" ] r)
+          , relKinds = case Json.at [ "release-group", "secondary-types" ] r of
+              Just (Array ks) -> mapMaybe Json.text ks
+              _ -> []
+          , relMedia = media
+          }
+    medium m =
+      let slots = case Json.at [ "tracks" ] m of
+            Just (Array ts) -> sortOn sPosition (mapMaybe slot ts)
+            _ -> []
+       in Medium { mPosition = int (Json.at [ "position" ] m), mCount = max (length slots) (int (Json.at [ "track-count" ] m)), mSlots = slots }
+    slot t = do
+      ident <- Json.at [ "id" ] t >>= Json.text
+      recording <- Json.at [ "recording", "id" ] t >>= Json.text
+      let (by, ids) = credit t
+      pure
+        Slot
+          { sPosition = int (Json.at [ "position" ] t)
+          , sTrackId = B.map toLower ident
+          , sRecording = B.map toLower recording
+          , sTitle = str (Json.at [ "title" ] t)
+          , sArtist = by
+          , sArtistIds = ids
+          }
+
+-- | How many pages of a recording's releases are read. A recording on
+-- more releases than that is named from the ones read.
+releasePagesAtMost :: Int
+releasePagesAtMost = 8
+
+-- | Ask MusicBrainz for the releases a recording is on, a page after
+-- another with `pause` seconds between, each page asked again while
+-- there is no answer. `Nothing` is a recording it does not know.
+askReleases :: [Int] -> Double -> Curl -> ByteString -> IO (Either String (Maybe [Release]))
+askReleases waits pause curl ident = go (0 :: Int) []
+  where
+    go page sofar = case releasesUrl ident (length sofar) of
+      Nothing -> pure (Right Nothing)
+      Just address -> do
+        r <- again waits (page' address)
+        case r of
+          Left why -> pure (Left why)
+          Right Nothing -> pure (Right Nothing)
+          Right (Just (count, rs)) ->
+            let all' = sofar <> rs
+             in if null rs || length all' >= count || page + 1 >= releasePagesAtMost
+                  then pure (Right (Just all'))
+                  else threadDelay (round (pause * 1e6)) >> go (page + 1) all'
+    page' address = do
+      out <- capture patience (cPath curl) [ "-sS", "-L", "--max-redirs", "3", "--proto-redir", "=https", "--max-time", "60", "-A", cAgent curl, "-w", "\n%{http_code}", address ] ""
+      pure (out >>= releasesFrom)

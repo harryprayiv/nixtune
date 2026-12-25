@@ -5,6 +5,7 @@ import ApiSpec qualified
 import AskSpec qualified
 import JsonSpec qualified
 import FlacSpec qualified
+import IdentifySpec qualified
 import MachineSpec qualified
 import NameSpec qualified
 import PaceSpec qualified
@@ -13,6 +14,7 @@ import PrintSpec qualified
 import ProbeSpec qualified
 import PsqlSpec qualified
 import ReportSpec qualified
+import RetagSpec qualified
 import SettingsSpec qualified
 import ShelveSpec qualified
 import SoundSpec qualified
@@ -41,4 +43,6 @@ main = hspec $ do
   NameSpec.spec
   ShelveSpec.spec
   FlacSpec.spec
+  IdentifySpec.spec
+  RetagSpec.spec
   TidySpec.spec

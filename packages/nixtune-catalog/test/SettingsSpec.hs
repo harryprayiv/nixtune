@@ -33,6 +33,8 @@ spec = describe "the command line, for checking files against their tags" $ do
     fmap (\s -> (fpcalcPath s, contact s, acoustidKeyFile s)) (given [ "run", "--root", "/music" ]) `shouldBe` Just (Nothing, Nothing, Nothing)
   it "wants the key file by its whole path, and a contact on one line" $ do
     parse [ "run", "--root", "/music", "--acoustid-key-file", "key" ] `shouldSatisfy` isLeft
+    fmap acoustidUserKeyFile (given [ "run", "--root", "/music", "--acoustid-user-key-file", "/run/secrets/acoustid-user" ]) `shouldBe` Just (Just "/run/secrets/acoustid-user")
+    parse [ "run", "--root", "/music", "--acoustid-user-key-file", "key" ] `shouldSatisfy` isLeft
     parse [ "run", "--root", "/music", "--contact", "a\nb" ] `shouldSatisfy` isLeft
     parse [ "run", "--root", "/music", "--contact", "" ] `shouldSatisfy` isLeft
   it "takes a file first for check, and needs fpcalc" $ do

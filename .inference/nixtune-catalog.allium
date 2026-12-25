@@ -1361,8 +1361,142 @@ rule TakeIn {
                 -- a rename on one file system; across two, a copy read back and compared before f is removed
             else:
                 f stays; Shelved(f) = held with the reason
-    -- No tag is written and nothing is looked up. A file is named from
-    -- the tags it arrives with. Folders left empty in the queue stay.
+    -- Without rule NameFromSound's three settings no tag is written and
+    -- nothing is looked up: a file is named from the tags it arrives
+    -- with. Folders left empty in the queue stay.
+    -- Changed 2026-12-25: a folder is taken as a whole, and is left alone
+    -- while any file in it was changed in the last config.settle_seconds
+    -- (before, file by file).
+}
+
+rule NameFromSound {
+    -- 2026-12-25. The owner, after a day of this stage: "what the fuck
+    -- have we been doing all day if not replacing picard? I literally
+    -- asked you to fucking replace Picard". He was right. Until now
+    -- TakeIn named a file from its tags, and the tags were Picard's, so
+    -- Picard was still doing the identifying and the catalog only the
+    -- moving. Picard's renamed directory on 2026-12-24 held "Aya Hamada
+    -- / Bach Goldberg Variations (2023)" with up to four files for one
+    -- variation, of 13, 19, 18 and 35 MB: other players' recordings
+    -- filed under her album.
+    requires: config.fpcalc, config.acoustid_key_file and config.contact all set
+    when: TakeIn reads the files of one folder of config.shelve_queue
+    let heard(f) = AcoustID's matches for Fingerprint(f) at score >= 0.8
+    let candidates(f) = the recordings under heard(f)
+                        whose length is within 10 s of f's, and
+                        that at least a tenth as many sources name as name the commonest,
+                        the commonest first;
+                        only the recording f's tags name, when that is one of them
+    let releases = for each f in turn, unless a release already in hand has a candidate of f
+                   and has half of the folder's files or more:
+                   every release MusicBrainz has for candidates(f)[0], with every track of each
+                   -- /ws/2/release?recording=ID&inc=artist-credits+release-groups+media+recordings,
+                   -- 100 a page, 8 pages at most; kept for as long as the catalog runs
+    ensures: the folder's files are placed together (Identify.choose):
+        the release holding the most files is taken; among releases holding as many:
+            the one the files' own tags name; then, for two files or more, one the folder
+            fills completely, then the one whose track count is nearest the number of files;
+            then official, then Album < EP < Single < with secondary types < Compilation,
+            then the earliest date, then the id
+        each file on it gets the track that is its recording, a track to one file
+        the files left over are placed the same way among all the releases again
+    ensures: for a file f placed on track t of disc d of release r:
+        tags(f) = albumartist r.artist-credit, artist t.artist-credit (r's if none), album r.title,
+                  title t.title, date r.date, recording id t.recording, track t.position,
+                  disc d.position, total discs count of r.media
+        name = NameFromTags(tags(f))
+        if f's own tags already give tags(f) and name r: f is moved, as in TakeIn
+        else if f is FLAC, MP3, Ogg or Opus:
+            f is written out again by ffmpeg (-map 0 -c copy) with tags(f) and the ids of
+            r, its group, t and the artists, to "name.tmp" in config.shelve_renamed
+            that file is probed, and only if its audio id is f's, a FLAC's decoded-audio key is f's,
+            and its tags give name again, it is renamed to name and f is removed from the queue
+            otherwise it is removed, f stays as it was, and Shelved(f) = failed with which of the three
+        else: f stays; Shelved(f) = held: what its sound is, and that tags are not written to its kind
+    ensures: a file whose name is taken in config.shelve_renamed by a file of the same audio id stays;
+             Shelved(f) = held: "the renamed directory already has this sound"
+    ensures: a file with no candidate is named from its own tags, as in TakeIn, and the journal says
+             AcoustID does not know its sound; if its tags cannot name it, held with both reasons
+    ensures: a file with candidates that no release has: held, with what AcoustID calls it
+    ensures: a file that could not be fingerprinted or asked about is left for the next pass, and said
+    -- WHAT A REWRITTEN FILE LOSES (Retag.hs): a FLAC's seek table,
+    -- padding and application blocks; an MP3's UFID, PRIV and GEOB
+    -- frames. In an MP3 the recording id is the text frame "MusicBrainz
+    -- Track Id", not the UFID frame Picard writes: ffmpeg cannot write
+    -- UFID. Probe reads either; other software that looks only at UFID
+    -- will not see it. Only the first artist id is written.
+    -- An Ogg or Opus file with a cover picture cannot be rewritten
+    -- (ffmpeg refuses) and is reported failed with ffmpeg's words.
+    -- An MP4 is never rewritten.
+    -- OPEN: the preference among releases is a guess at what he wants.
+    -- A loose track goes to the earliest official album that has it,
+    -- not to a single. He has not been asked.
+    -- OPEN: MusicBrainz is asked from this stage every 1.5 s while
+    -- AskMusicBrainz asks from its own thread once a second. Together
+    -- that is over its limit of one a second; a 503 is waited out
+    -- and asked again (2, 4, 8, 16, 32 s). Not seen against the real
+    -- service.
+    -- Tried, 2026-12-25, GHC 9.4.7: 307 tests, 0 failures, no warnings.
+    -- The real program with real ffmpeg and ffprobe, a stand-in fpcalc
+    -- (a hash of the decoded audio as the fingerprint) and a stand-in
+    -- curl answering as AcoustID and MusicBrainz: a folder of an
+    -- untagged FLAC with a cover, a FLAC tagged as another recording and
+    -- an untagged MP3 was placed on the three-track album and not on the
+    -- five-track compilation that also had all three, with one question
+    -- to MusicBrainz; an untagged Opus file went to its single; a FLAC
+    -- nobody knew stayed in the queue. All four rewritten files passed
+    -- the read-back, the cover and a COMMENT tag survived, the wrong
+    -- recording id was replaced, and `names` then said 5 of 5 files are
+    -- called what their tags call them. A second run wrote nothing.
+    -- NOT TRIED: the real AcoustID or MusicBrainz (this workspace cannot
+    -- reach either; the shape of MusicBrainz's release JSON is from its
+    -- documentation and was not seen live), the real fpcalc, GHC 9.12.4,
+    -- any file on blade.
+}
+
+rule CheckBeforeCopy {
+    -- 2026-12-25. Asked on 2026-12-24 whether a file the verifier would
+    -- call suspect should be held instead of filed under its tags, the
+    -- owner: "Yes". What Picard left in Renamed is the case for it.
+    requires: NameFromSound's three settings
+    when: Shelve is about to copy f from config.shelve_renamed, and this run did not take f in itself
+    let given = the recordings under AcoustID's matches for f at score >= 0.8
+    ensures:
+        if f's tagged recording id is in given,
+           or a recording in given has f's title and artist,
+           or MusicBrainz says the tagged id now goes by an id in given:  f is copied
+        else if given is empty (AcoustID does not know the sound):
+            f is copied, unless other files in its folder have its name with " (N)" before the
+            extension; then Shelved(f) = held, in the renamed directory, and it is not copied
+        else: Shelved(f) = held: "its tags are wrong: its sound is ...", and it is not copied
+        if AcoustID or MusicBrainz could not be asked, or the pass's 600 s are spent: f waits
+    -- A held file moved back to the queue is named by NameFromSound.
+    -- Tried: in the run above, of two files Picard-named "Aria ~aaaaaaaa"
+    -- and "Aria ~aaaaaaaa (1)", the one AcoustID gave as the tagged
+    -- recording was copied and the other, given as Glenn Gould's, was
+    -- held with that said.
+}
+
+rule HeldIsRemembered {
+    -- 2026-12-25
+    when: TakeIn or Shelve meets a file with Shelved(f) = held from an earlier pass, not changed since
+    ensures: it is held for the same reason; it is not probed, fingerprinted or asked about
+    ensures: on the first pass after the catalog starts nothing is remembered, so a restart tries every held file again
+    -- Tried: the second run above asked AcoustID twice, for the two held files, it being a new start.
+}
+
+rule AcoustIDUserKey {
+    -- 2026-12-25. https://acoustid.org/webservice, read that day: a
+    -- lookup may carry the asker's own key, `user`, and from 1 January
+    -- 2027 one without it is refused with error 21, user_key_required.
+    -- The catalog sent only the application key.
+    ensures: with config.acoustid_user_key_file, every AcoustID lookup carries user=<that key>, in the form on curl's standard input
+    ensures: without it lookups go as before, and the journal says at start what AcoustID has announced
+    -- TheKeyIsNeverOnACommandLine holds for it too. Tried: the stand-in
+    -- curl above refused any form without both keys, and a test reads
+    -- curl's arguments for either.
+    -- NOT TRIED against AcoustID. Whether the announcement stands on
+    -- 1 January is not known here.
 }
 
 rule Shelve {
@@ -1639,6 +1773,10 @@ rule ShelveDryRun {
     requires: config.dry_run
     ensures: nothing is written anywhere, not a file, not a .checksums line, not a row
     ensures: the journal says each move and copy that would be made, on the first pass after a start, and the counts
+    ensures: the stage is not run again on the passes after that one
+    -- Changed 2026-12-25. Before, a dry run was done again on every pass
+    -- and said nothing. With NameFromSound that would be every queue
+    -- file fingerprinted and asked about every half hour for nothing.
 }
 
 rule ShelveSaid {

@@ -13,7 +13,9 @@ spec :: Spec
 spec = describe "asking the services" $ do
   describe "AcoustID" $ do
     it "posts the key, the length and the fingerprint, and asks for recordings and how often each was said" $
-      soundForm "abc123" 215 "AQADtEm_-x" `shouldBe` "client=abc123&meta=recordings+sources&duration=215&fingerprint=AQADtEm_-x"
+      soundForm "abc123" Nothing 215 "AQADtEm_-x" `shouldBe` "client=abc123&meta=recordings+sources&duration=215&fingerprint=AQADtEm_-x"
+    it "posts the asker's own key too when there is one, which AcoustID wants from 2027" $
+      soundForm "abc123" (Just "user9") 215 "AQAD" `shouldBe` "client=abc123&user=user9&meta=recordings+sources&duration=215&fingerprint=AQAD"
     it "reads the sounds that matched and the recordings linked to each" $
       matchesFrom
         "{\"status\":\"ok\",\"results\":[{\"id\":\"s1\",\"score\":0.97,\"recordings\":[\
@@ -120,15 +122,49 @@ spec = describe "asking the services" $ do
     it "asks nobody about what is not shaped like an id" $ \dir -> do
       script (dir <> "/curl") ("echo x >> " <> dir <> "/calls\n")
       askAlbum [ 0 ] 0 (Curl (dir <> "/curl") "x") "various" `shouldReturn` Right Nothing
+  describe "the releases a recording is on" $ do
+    let page =
+          "{\"release-count\":2,\"release-offset\":0,\"releases\":[{\"id\":\"AAAAAAAA-0000-0000-0000-00000000000A\",\"title\":\"Kind of Blue\",\"date\":\"1959-08-17\",\"status\":\"Official\",\"country\":\"US\",\
+          \\"artist-credit\":[{\"name\":\"Miles Davis\",\"joinphrase\":\" & \",\"artist\":{\"id\":\"ART1\",\"name\":\"Miles Davis\"}},{\"name\":\"John Coltrane\",\"joinphrase\":\"\",\"artist\":{\"id\":\"art2\"}}],\
+          \\"release-group\":{\"id\":\"GRP\",\"primary-type\":\"Album\",\"secondary-types\":[\"Live\"]},\
+          \\"media\":[{\"position\":2,\"format\":\"CD\",\"track-count\":1,\"tracks\":[]},{\"position\":1,\"format\":\"CD\",\"track-count\":2,\"track-offset\":0,\"tracks\":[\
+          \{\"id\":\"T2\",\"number\":\"A2\",\"position\":2,\"title\":\"Freddie Freeloader\",\"length\":586000,\"artist-credit\":[{\"name\":\"Miles Davis\",\"joinphrase\":\"\",\"artist\":{\"id\":\"art1\"}}],\"recording\":{\"id\":\"REC2\",\"title\":\"Freddie Freeloader (take 4)\"}},\
+          \{\"id\":\"t1\",\"number\":\"A1\",\"position\":1,\"title\":\"So What\",\"recording\":{\"id\":\"rec1\"}}]}]},\
+          \{\"id\":\"bare\",\"title\":\"Bare\"}]}\n200"
+    it "are asked for with every track of each, a hundred at a time, and only for something shaped like an id" $ do
+      releasesUrl "AAAAAAAA-0000-0000-0000-000000000001" 100 `shouldBe` Just "https://musicbrainz.org/ws/2/release?recording=aaaaaaaa-0000-0000-0000-000000000001&inc=artist-credits+release-groups+media+recordings&limit=100&offset=100&fmt=json"
+      releasesUrl "x&y" 0 `shouldBe` Nothing
+    it "are read with who each is by, when it came out, what kind it is, and every track in order" $
+      releasesFrom page
+        `shouldBe` Right
+          ( Just
+              ( 2
+              , [ Release "aaaaaaaa-0000-0000-0000-00000000000a" "Kind of Blue" "Miles Davis & John Coltrane" [ "art1", "art2" ] "1959-08-17" True "Official" "grp" "Album" [ "Live" ]
+                    [ Medium 1 2 [ Slot 1 "t1" "rec1" "So What" "" [], Slot 2 "t2" "rec2" "Freddie Freeloader" "Miles Davis" [ "art1" ] ]
+                    , Medium 2 1 []
+                    ]
+                , Release "bare" "Bare" "" [] "" False "" "" "" [] []
+                ]
+              )
+          )
+    it "are none for a recording MusicBrainz does not know, and a busy server is said to be busy" $ do
+      releasesFrom "{\"error\":\"Not Found\"}\n404" `shouldBe` Right Nothing
+      releasesFrom "\n503" `shouldBe` Left busy
   describe "through curl" $ around withDir $ do
+    it "reads the releases of a recording page after page, starting each after as many as have come" $ \dir -> do
+      script (dir <> "/curl") ("for a; do url=\"$a\"; done\necho \"$url\" >> " <> dir <> "/calls\ncase \"$url\" in *offset=0*) printf '%s\\n200' '{\"release-count\":3,\"releases\":[{\"id\":\"r1\",\"title\":\"One\"},{\"id\":\"r2\",\"title\":\"Two\"}]}';; *offset=2*) printf '%s\\n200' '{\"release-count\":3,\"releases\":[{\"id\":\"r3\",\"title\":\"Three\"}]}';; *) printf '%s\\n500' '{}';; esac\n")
+      r <- askReleases [ 0 ] 0 (Curl (dir <> "/curl") "x") "aaaaaaaa-0000-0000-0000-000000000001"
+      fmap (fmap (map relId)) r `shouldBe` Right (Just [ "r1", "r2", "r3" ])
+      length . B.lines <$> B.readFile (dir <> "/calls") `shouldReturn` 2
     it "gives the form to curl's input and never to its arguments" $ \dir -> do
       script (dir <> "/curl") ("echo \"$@\" > " <> dir <> "/args\ncat > " <> dir <> "/input\nprintf '%s' '{\"status\":\"ok\",\"results\":[]}'\n")
-      askSound (Curl (dir <> "/curl") (agent "someone@example.org")) "secretkey" 200 "AQAD" `shouldReturn` Right []
+      askSound (Curl (dir <> "/curl") (agent "someone@example.org")) "secretkey" (Just "userkey") 200 "AQAD" `shouldReturn` Right []
       args <- B.readFile (dir <> "/args")
       input <- B.readFile (dir <> "/input")
       ("secretkey" `B.isInfixOf` args) `shouldBe` False
+      ("userkey" `B.isInfixOf` args) `shouldBe` False
       ("nixtune-catalog/0.1.0 ( someone@example.org )" `B.isInfixOf` args) `shouldBe` True
-      input `shouldBe` "client=secretkey&meta=recordings+sources&duration=200&fingerprint=AQAD"
+      input `shouldBe` "client=secretkey&user=userkey&meta=recordings+sources&duration=200&fingerprint=AQAD"
     it "asks a busy MusicBrainz again, and takes the answer when it comes" $ \dir -> do
       script (dir <> "/curl") ("echo x >> " <> dir <> "/calls\nif [ $(wc -l < " <> dir <> "/calls) -lt 3 ]; then printf '%s\\n503' '{}'; else printf '%s\\n200' '{\"id\":\"aaaaaaaa-0000-0000-0000-000000000001\",\"length\":1000}'; fi\n")
       askRecordingAgain [ 0, 0, 0 ] (Curl (dir <> "/curl") "x") "https://musicbrainz.org/x" `shouldReturn` Right (Just (Recording "aaaaaaaa-0000-0000-0000-000000000001" (Just 1000) Nothing Nothing))

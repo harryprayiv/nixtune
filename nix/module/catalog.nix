@@ -135,6 +135,12 @@
 # input and is never on a command line, in the journal or in the
 # database.
 #
+# verify.acoustidUserKeyFile holds your own AcoustID user key, which is
+# on your page at acoustid.org when you are signed in. AcoustID's page
+# on its web service (https://acoustid.org/webservice) says a lookup
+# without one is refused from 1 January 2027, with error 21,
+# user_key_required. It is handled exactly as the application key is.
+#
 # Fingerprinting is about a second of one processor a recording, and is
 # done before the analysis in the time between two walks.
 #
@@ -156,9 +162,42 @@
 #        AlbumArtist/Album (Year)/NN [Artist_Album] Title ~uid.ext
 #      where uid is the first eight characters of its MusicBrainz
 #      recording id. packages/nixtune-catalog/src/Nixtune/Catalog/Name.hs
-#      has the whole rule. A file whose tags cannot name it (no
-#      recording id, no title, no artist) stays in the queue. No tag is
-#      written and nothing is looked up.
+#      has the whole rule. A file that cannot be named stays in the
+#      queue, and the reason is kept.
+#
+#      WHAT NAMES A FILE. When verify gives the catalog fpcalc, an
+#      AcoustID key and a contact (verify.enable, verify.acoustidKeyFile,
+#      verify.contact), a file is named from its sound and not from the
+#      tags it arrives with. This is the work MusicBrainz Picard did by
+#      hand until 2026-12-25. Each file is fingerprinted, AcoustID is
+#      asked what recordings that sound is, MusicBrainz is asked what
+#      releases those recordings are on, and the files of one folder are
+#      placed together: on the release that has the most of them, each
+#      on the track that is its recording
+#      (packages/nixtune-catalog/src/Nixtune/Catalog/Identify.hs). A
+#      recording or release id already in a file's tags is believed only
+#      when the sound agrees with it.
+#
+#      A file whose tags do not already say what it was placed as is
+#      written out again with the tags that do, by ffmpeg, as a copy of
+#      every stream with nothing decoded or encoded (Retag.hs says what
+#      a copy keeps and what it does not). The new file is written in
+#      shelving.renamed under a temporary name and read back, and the
+#      download is removed from the queue only when the new file's
+#      sound is the download's to the last packet and its tags give the
+#      name it was written under. Tags are written to FLAC, MP3, Ogg
+#      and Opus. A file of another kind is taken in only if its tags
+#      already agree with its sound, and is otherwise held with what it
+#      is said to be.
+#
+#      A file AcoustID does not know is named from its own tags if they
+#      can name it, and the journal says so. One that neither its sound
+#      nor its tags can name stays in the queue.
+#
+#      Without all three of those settings nothing is looked up and no
+#      tag is written: a file is named from the tags it arrives with,
+#      and one whose tags cannot name it (no recording id, no title, no
+#      artist) stays in the queue.
 #   2. Every file under shelving.renamed with such a name is copied into
 #      the same folder of shelving.library with the CRC-32 of the whole
 #      file added to its name (name ~uid_~crc.ext). The copy is written
@@ -172,6 +211,19 @@
 #      sound is, and left in shelving.renamed. Each folder keeps
 #      its checksums in a file called .checksums, and the library keeps
 #      a line for every copy in .sync_log at its root.
+#
+#      When files are named from their sound, a file in shelving.renamed
+#      that this run did not put there itself is asked about before it
+#      is copied. One whose sound AcoustID knows as other recordings
+#      than the one its tags name is held where it is: moved back to
+#      shelving.queue, it is named from its sound. One AcoustID does not
+#      know is copied on its tags, unless other files in its folder
+#      have its name with " (1)", " (2)" after it, and then it is held
+#      too.
+#
+# A file that was held is not fingerprinted and asked about again on
+# every pass. It is tried again when it changes, and all of them are
+# tried again when the service starts.
 #
 # Nothing in the library is ever deleted or written over. The files in
 # shelving.renamed are left there, unless shelving.removeRenamed is on:
@@ -196,7 +248,9 @@
 #                                 that; writes nothing
 #
 # shelving.dryRun says in the journal what would be done and writes
-# nothing, not even a checksum file.
+# nothing, not even a checksum file. It is done once, on the first pass
+# after the service starts: it keeps nothing, so a later pass would
+# fingerprint and ask about the same files to say the same thing.
 #
 # The catalog's account has to be able to write in all three
 # directories, and the file system they are on has to be mounted for
@@ -310,6 +364,7 @@ let
   # Where systemd puts the AcoustID key for the service to read
   # (LoadCredential, below).
   acoustidKey = "/run/credentials/nixtune-catalog.service/acoustid";
+  acoustidUserKey = "/run/credentials/nixtune-catalog.service/acoustid-user";
 
   # The three directories the service may write in when it puts new
   # music away, and none when it does not.
@@ -377,6 +432,10 @@ let
   ++ lib.optionals (cfg.verify.enable && cfg.verify.acoustidKeyFile != null) [
     "--acoustid-key-file"
     acoustidKey
+  ]
+  ++ lib.optionals (cfg.verify.enable && cfg.verify.acoustidUserKeyFile != null) [
+    "--acoustid-user-key-file"
+    acoustidUserKey
   ]
   ++ lib.optionals cfg.shelving.enable (
     [
@@ -622,6 +681,17 @@ in
           consumer's business.
         '';
       };
+      acoustidUserKeyFile = lib.mkOption {
+        type = lib.types.nullOr (lib.types.strMatching "/.*");
+        default = null;
+        example = "/run/secrets/acoustid-user";
+        description = ''
+          A file holding your own AcoustID user key and nothing else. It
+          is sent with every lookup beside the application key. AcoustID
+          says it refuses lookups without one from 1 January 2027. Read
+          by systemd as root, as the application key is.
+        '';
+      };
     };
 
     api = {
@@ -846,9 +916,10 @@ in
       serviceConfig = {
         ExecStart = lib.escapeShellArgs ([ (lib.getExe cfg.package) ] ++ args);
         EnvironmentFile = lib.mkIf (cfg.database.environmentFile != null) cfg.database.environmentFile;
-        LoadCredential = lib.mkIf (cfg.verify.enable && cfg.verify.acoustidKeyFile != null) [
-          "acoustid:${cfg.verify.acoustidKeyFile}"
-        ];
+        LoadCredential = lib.mkIf cfg.verify.enable (
+          lib.optional (cfg.verify.acoustidKeyFile != null) "acoustid:${cfg.verify.acoustidKeyFile}"
+          ++ lib.optional (cfg.verify.acoustidUserKeyFile != null) "acoustid-user:${cfg.verify.acoustidUserKeyFile}"
+        );
         # A database that is restarting, or a NAS that is down at boot:
         # try again in half a minute, for ever. Every stage keeps its
         # place in the tables.

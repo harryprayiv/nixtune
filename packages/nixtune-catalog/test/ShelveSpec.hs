@@ -7,7 +7,9 @@ import Data.Either (isLeft)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (sort)
 import Data.Map.Strict qualified as M
+import Nixtune.Catalog.Ask (Medium (..), Release (..), Slot (..))
 import Nixtune.Catalog.Crc (crc32, crcOfFile, hex)
+import Nixtune.Catalog.Identify (Pick (..))
 import Nixtune.Catalog.Probe (Facts (..), factsFrom)
 import Nixtune.Catalog.Shelve
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getTemporaryDirectory, listDirectory, removePathForcibly)
@@ -51,7 +53,7 @@ withPlaces label act = do
   pure r
 
 does :: Bool -> Does
-does dry = Does (pure ()) (const (pure ())) (pure . tagsFor) dry 0 False Nothing M.empty 600
+does dry = Does (pure ()) (const (pure ())) (pure . tagsFor) dry 0 False Nothing M.empty 600 Nothing (\_ _ _ -> pure (Left "no tags are written in this test")) Nothing M.empty
 
 -- | Every file under a directory, as paths below it.
 tree :: FilePath -> IO [FilePath]
@@ -256,3 +258,131 @@ spec = describe "putting new music away" $ do
     nested <- ready False p { pLibrary = pRenamed p }
     nested `shouldSatisfy` isLeft
     tree (pQueue p) `shouldReturn` [ "Daydreamer.mp3" ]
+  describe "naming new music from its sound" $ do
+    let slot = Slot 3 "trk" "27e08fb0-1111-2222-3333-444444444444" "Daydreamer" "Adele" [ "art" ]
+        medium = Medium 1 12 [ slot ]
+        rel = Release "rel" "19" "Adele" [ "art" ] "2008-01-28" True "Official" "grp" "Album" [] [ medium ]
+        pick = Pick rel medium slot
+        -- A probe that reads a rewritten file's tags from where the
+        -- test's tag writer left them, and counts what it is asked.
+        rig sound = do
+          written <- newIORef M.empty
+          probes <- newIORef (0 :: Int)
+          let probe path = do
+                modifyIORef' probes (+ 1)
+                tags <- M.lookup path <$> readIORef written
+                pure $ case tags of
+                  Just ts -> Right (factsFrom sound Nothing [ ("format.tags." <> B.pack k, B.pack v) | (k, v) <- ts, not (null v) ])
+                  Nothing -> tagsFor path
+              write from to tags = do
+                B.readFile from >>= B.writeFile to
+                -- The file keeps its tags when it is given its name.
+                modifyIORef' written (M.insert to tags . M.insert (take (length to - 4) to) tags)
+                pure (Right ())
+          pure (probe, write, probes)
+        named' identify probe write = (does False) { dProbe = probe, dIdentify = Just identify, dRetag = write }
+    it "writes the tags its sound calls for, puts the file away under them, and takes the download out of the queue" $ withPlaces "sound" $ \p -> do
+      (probe, write, _) <- rig "hash"
+      B.writeFile (pQueue p <> "/untagged track.flac") "123456789"
+      Right (t, notes) <- shelve (named' (\files -> pure [ (path, Placed pick) | (path, _) <- files ]) probe write) p
+      (tTaken t, tRetagged t, tCopied t, tHeld t, tFailed t) `shouldBe` (1, 1, 1, 0, 0)
+      map nFate notes `shouldBe` [ Shelved ]
+      tree (pQueue p) `shouldReturn` []
+      tree (pRenamed p) `shouldReturn` [ "Adele/19 (2008)/.checksums", "Adele/19 (2008)/03 [Adele_19] Daydreamer ~27e08fb0.flac" ]
+      tree (pLibrary p) `shouldReturn` [ ".sync_log", "Adele/19 (2008)/.checksums", "Adele/19 (2008)/03 [Adele_19] Daydreamer ~27e08fb0_~cbf43926.flac" ]
+    it "leaves the download as it is when the rewritten file does not hold the same sound" $ withPlaces "othersound" $ \p -> do
+      (probe, write, _) <- rig "another sound"
+      B.writeFile (pQueue p <> "/untagged track.flac") "123456789"
+      Right (t, notes) <- shelve (named' (\files -> pure [ (path, Placed pick) | (path, _) <- files ]) probe write) p
+      (tTaken t, tCopied t, tFailed t) `shouldBe` (0, 0, 1)
+      map nFate notes `shouldBe` [ Failed ]
+      tree (pQueue p) `shouldReturn` [ "untagged track.flac" ]
+      tree (pRenamed p) `shouldReturn` [ "Adele/19 (2008)/" | False ]
+      tree (pLibrary p) `shouldReturn` []
+    it "moves a file whose tags already say what its sound is, and writes nothing" $ withPlaces "agree" $ \p -> do
+      let slot1 = slot { sPosition = 1 }
+          agreeing path = fmap (\f -> f { mbRelease = Just "REL", albumArtist = Just "Adele", disc = Just 1, tags = ("totaldiscs", "1") : tags f }) (tagsFor path)
+      B.writeFile (pQueue p <> "/Daydreamer.mp3") "123456789"
+      Right (t, _) <- shelve ((does False) { dProbe = pure . agreeing, dIdentify = Just (\files -> pure [ (path, Placed (Pick rel medium slot1)) | (path, _) <- files ]) }) p
+      (tTaken t, tRetagged t, tCopied t, tFailed t) `shouldBe` (1, 0, 1, 0)
+      tree (pRenamed p) `shouldReturn` [ "Adele/19 (2008)/.checksums", "Adele/19 (2008)/01 [Adele_19] Daydreamer ~27e08fb0.mp3" ]
+    it "holds a file of a kind it cannot write tags to, and says what the file is" $ withPlaces "m4a" $ \p -> do
+      B.writeFile (pQueue p <> "/untagged.m4a") "123456789"
+      Right (t, notes) <- shelve ((does False) { dIdentify = Just (\files -> pure [ (path, Placed pick) | (path, _) <- files ]) }) p
+      (tTaken t, tHeld t) `shouldBe` (0, 1)
+      map nReason notes `shouldBe` [ "its sound is Adele - Daydreamer, track 3 of 19, its tags do not say so, and tags cannot be written to a .m4a file here. Tag it and it is taken in" ]
+      tree (pQueue p) `shouldReturn` [ "untagged.m4a" ]
+    it "names a file nobody knows the sound of from its tags, holds one it cannot name, and leaves one it could not ask about" $ withPlaces "unknown" $ \p -> do
+      B.writeFile (pQueue p <> "/Daydreamer.mp3") "123456789"
+      B.writeFile (pQueue p <> "/untagged.flac") "abc"
+      B.writeFile (pQueue p <> "/Later.flac") "def"
+      let identify files = pure [ (path, if "Later" `B.isInfixOf` B.pack path then Later "AcoustID could not be asked: no network" else ByTags "AcoustID does not know its sound") | (path, _) <- files ]
+      Right (t, notes) <- shelve ((does False) { dIdentify = Just identify }) p
+      (tTaken t, tHeld t, tLater t, tCopied t) `shouldBe` (1, 1, 1, 1)
+      [ nReason n | n <- notes, nFate n == Held ] `shouldBe` [ "AcoustID does not know its sound, and its tags cannot name it: it has no MusicBrainz recording id in its tags" ]
+      tree (pQueue p) `shouldReturn` [ "Later.flac", "untagged.flac" ]
+    it "does not take in a second copy of a sound the renamed directory already has under that name" $ withPlaces "twin" $ \p -> do
+      let identify files = pure [ (path, ByTags "") | (path, _) <- files ]
+      B.writeFile (pQueue p <> "/Daydreamer.mp3") "123456789"
+      Right _ <- shelve ((does False) { dIdentify = Just identify }) p
+      B.writeFile (pQueue p <> "/Daydreamer.mp3") "123456789 with other tags"
+      Right (t, notes) <- shelve ((does False) { dIdentify = Just identify }) p
+      (tTaken t, tHeld t) `shouldBe` (0, 1)
+      map nReason notes `shouldBe` [ "the renamed directory already has this sound, as Adele/19 (2008)/01 [Adele_19] Daydreamer ~27e08fb0.mp3" ]
+    it "does not read a held file again until it changes" $ withPlaces "remembered" $ \p -> do
+      (probe, write, probes) <- rig "hash"
+      B.writeFile (pQueue p <> "/untagged.flac") "abc"
+      let asked = newIORef (0 :: Int)
+      n <- asked
+      let identify files = modifyIORef' n (+ 1) >> pure [ (path, NoName "no release has it") | (path, _) <- files ]
+          held = M.fromList [ (pQueue p <> "/untagged.flac", (99999999999, "no release has it")) ]
+      Right (t, notes) <- shelve ((named' identify probe write) { dHeld = held }) p
+      (tHeld t, map nReason notes) `shouldBe` (1, [ "no release has it" ])
+      readIORef n `shouldReturn` 0
+      readIORef probes `shouldReturn` 0
+      -- Held before the file was last changed: it is asked about again.
+      Right _ <- shelve ((named' identify probe write) { dHeld = M.map (const (0, "no release has it")) held }) p
+      readIORef n `shouldReturn` 1
+    it "leaves a whole folder alone while one file in it is still being written" $ withPlaces "settling" $ \p -> do
+      B.writeFile (pQueue p <> "/Daydreamer.mp3") "123456789"
+      B.writeFile (pQueue p <> "/Best for Last.mp3") "abc"
+      Right (t, _) <- shelve ((does False) { dSettle = 3600 }) p
+      (tTaken t, tSettling t) `shouldBe` (0, 2)
+  describe "the renamed directory, before a copy" $ do
+    let name = "01 [Adele_19] Daydreamer ~27e08fb0"
+        put p file bytes = do
+          createDirectoryIfMissing True (pRenamed p <> "/Adele/19 (2008)")
+          B.writeFile (pRenamed p <> "/Adele/19 (2008)/" <> file) bytes
+        sounds = factsFrom . B.pack
+        probe path = B.readFile path >>= \bytes -> pure (Right (sounds (B.unpack bytes) Nothing []))
+        asking check = (does False) { dProbe = probe, dCheck = Just check, dSameSound = Just (\_ _ -> pure Nothing) }
+    it "holds a file whose sound is not what its tags say, and copies the one beside it that is" $ withPlaces "contradicted" $ \p -> do
+      put p (name <> ".flac") "hers"
+      put p (name <> " (1).flac") "somebody else's"
+      let check path _ = pure (if "(1)" `B.isInfixOf` B.pack path then Contradicted "Glenn Gould - Aria" else Agrees)
+      Right (t, notes) <- shelve (asking check) p
+      (tCopied t, tDoubted t, tHeld t) `shouldBe` (1, 1, 0)
+      [ (nFate n, nReason n) | n <- notes, nFate n == Held ] `shouldBe` [ (Held, "its tags are wrong: its sound is Glenn Gould - Aria. Move it back to the queue and it is named from its sound") ]
+      length <$> tree (pLibrary p) `shouldReturn` 3
+      doesFileExist (pRenamed p <> "/Adele/19 (2008)/" <> name <> " (1).flac") `shouldReturn` True
+    it "holds every file of a name several files share when nobody knows their sound, and copies a file on its own" $ withPlaces "crowded" $ \p -> do
+      put p (name <> ".flac") "one"
+      put p (name <> " (1).flac") "two"
+      put p "02 [Adele_19] Best for Last ~11111111.flac" "three"
+      Right (t, _) <- shelve (asking (\_ _ -> pure Unknown)) p
+      (tCopied t, tDoubted t) `shouldBe` (1, 2)
+    it "copies nothing it could not ask about, and asks again on the next pass" $ withPlaces "notnow" $ \p -> do
+      put p (name <> ".flac") "one"
+      Right (t, notes) <- shelve (asking (\_ _ -> pure (NotNow "AcoustID could not be asked"))) p
+      (tCopied t, tWaiting t, notes) `shouldBe` (0, 1, [])
+      Right (again, _) <- shelve (asking (\_ _ -> pure Agrees)) p
+      tCopied again `shouldBe` 1
+    it "does not ask again about a file it held, until the file changes" $ withPlaces "doubted" $ \p -> do
+      put p (name <> ".flac") "one"
+      n <- newIORef (0 :: Int)
+      let check _ _ = modifyIORef' n (+ 1) >> pure (Contradicted "x")
+          held = M.fromList [ (pRenamed p <> "/Adele/19 (2008)/" <> name <> ".flac", (99999999999, "its tags are wrong")) ]
+      Right (t, notes) <- shelve ((asking check) { dHeld = held }) p
+      (tDoubted t, map nReason notes) `shouldBe` (1, [ "its tags are wrong" ])
+      readIORef n `shouldReturn` 0
+

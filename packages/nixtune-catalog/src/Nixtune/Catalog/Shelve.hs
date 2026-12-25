@@ -15,9 +15,22 @@
 --             to the renamed directory under Picard's name. A name
 --             already taken there gets " (1)", " (2)", as Picard gave
 --             it. A file whose tags cannot name it stays in the queue,
---             and the reason is kept (table `shelved`) and said. No
---             tag is written and nothing is looked up: a file is named
---             from the tags it arrives with.
+--             and the reason is kept (table `shelved`) and said.
+--
+--             With `dIdentify` (Identify, and the catalog gives it
+--             whenever it has fpcalc, an AcoustID key and a contact for
+--             MusicBrainz) the tags are not what names a file. The
+--             files of a folder are placed by their sound, each on a
+--             track of a release, and a file whose tags do not already
+--             say exactly that is written out again with the tags that
+--             do (`dRetag`): into the renamed directory, under a
+--             temporary name, never over the download. The new file is
+--             read back, and it replaces the download only if its sound
+--             is the download's to the last packet, a FLAC's decoded
+--             audio is the same, and its tags give the name it was
+--             written under. Without `dIdentify` nothing is looked up
+--             and no tag is written: a file is named from the tags it
+--             arrives with, as it was until 2026-12-25.
 --
 --   SHELVE    Every file under the renamed directory whose name ends
 --             in "~", eight hex digits and an extension is copied into
@@ -82,6 +95,22 @@
 -- a recording are different audio and are both copied; so are a FLAC
 -- and an MP3 of it, and two different rips.
 --
+-- TAGS THE SOUND CONTRADICTS. The renamed directory also holds what
+-- Picard put there, and Picard gave one album's names to other
+-- players' recordings (Identify). So with `dCheck` a file is asked
+-- about before it is copied: when AcoustID knows its sound as other
+-- recordings than the one its tags name, it is held where it is and
+-- said, and moving it back to the queue has it named from its sound.
+-- A file AcoustID does not know is copied on its tags, unless other
+-- files in the folder share its name (Picard's " (1)", " (2)"), in
+-- which case it is held too: several files under one name that
+-- cannot be told apart by sound are not put in the library.
+--
+-- WHAT IS REMEMBERED. A file that was held is not fingerprinted and
+-- asked about again on every pass (`dHeld`). It is tried again when
+-- it changes, and the catalog forgets the lot when it starts, so a
+-- restart tries everything once more.
+--
 -- THE BUDGET. Reading whole files that this run did not bring in
 -- itself, to take a checksum the folder's `.checksums` does not have
 -- or to compare a file with its copy, is done for `dBudget` seconds a
@@ -93,6 +122,8 @@ module Nixtune.Catalog.Shelve
   ( Places (..)
   , Does (..)
   , Fate (..)
+  , Placed (..)
+  , Checked (..)
   , Note (..)
   , Tally (..)
   , shelve
@@ -110,8 +141,10 @@ import Control.Monad (forM_, unless, void, when)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
-import Data.List (isPrefixOf, sortOn)
+import Data.Char (isDigit)
+import Data.List (isPrefixOf, partition, sortOn)
 import Data.Map.Strict qualified as M
+import Data.Maybe (fromMaybe)
 import Data.Set qualified as S
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -121,8 +154,10 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Time.Format (defaultTimeLocale, formatTime)
 import Data.Time.LocalTime (getZonedTime)
 import Nixtune.Catalog.Crc (crcOfFile)
+import Nixtune.Catalog.Ask (Release (..), Slot (..))
 import Nixtune.Catalog.Flac (pcmKey)
-import Nixtune.Catalog.Name (Named (..), inPattern, named, shelfName, taggedFrom)
+import Nixtune.Catalog.Identify (Pick (..), retaggable, taggedBy, tagsToWrite)
+import Nixtune.Catalog.Name (Named (..), Tagged (..), inPattern, named, shelfName, taggedFrom)
 import Nixtune.Catalog.Probe (Facts (..))
 import Nixtune.Catalog.Walk (Found (..), walk)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, doesPathExist, listDirectory, removeFile, renameFile)
@@ -165,7 +200,39 @@ data Does = Does
   , dBudget :: !Integer
   -- ^ seconds a pass may spend reading whole files it did not bring in
   -- itself
+  , dIdentify :: !(Maybe ([(FilePath, Facts)] -> IO [(FilePath, Placed)]))
+  -- ^ place the files of one queue folder by their sound; with nothing
+  -- here a file is named from the tags it arrives with
+  , dRetag :: !(FilePath -> FilePath -> [(String, String)] -> IO (Either String ()))
+  -- ^ write a file out again, to the second path, with these tags and
+  -- the same sound
+  , dCheck :: !(Maybe (FilePath -> Facts -> IO Checked))
+  -- ^ whether a renamed file's sound is what its tags say
+  , dHeld :: !(M.Map FilePath (Integer, String))
+  -- ^ the files held on an earlier pass: when, and why. One that has
+  -- not changed since is held for the same reason with nothing read
   }
+
+-- | What identifying a queue file came to.
+data Placed
+  = Placed !Pick
+  -- ^ its sound is this track of this release
+  | ByTags !String
+  -- ^ its sound is not known to anybody, so its tags name it if they
+  -- can; the words say so in the journal
+  | NoName !String
+  -- ^ it cannot be named, and why
+  | Later !String
+  -- ^ it could not be asked about just now
+
+-- | What asking about a renamed file's sound came to.
+data Checked
+  = Agrees
+  | Contradicted !String
+  -- ^ its sound is something else, and what
+  | Unknown
+  -- ^ nobody knows its sound
+  | NotNow !String
 
 data Fate = Shelved | Duplicate | SameSound | Held | Failed
   deriving stock (Eq, Ord, Show)
@@ -214,6 +281,13 @@ data Tally = Tally
   , tWaiting :: !Int
   -- ^ in the renamed directory with no checksum yet, and not reached
   -- within this pass's budget
+  , tDoubted :: !Int
+  -- ^ held in the renamed directory, the sound not being what the tags
+  -- say
+  , tLater :: !Int
+  -- ^ could not be asked about on this pass
+  , tRetagged :: !Int
+  -- ^ taken in with their tags written from what their sound is
   }
   deriving stock (Eq, Show)
 
@@ -300,7 +374,7 @@ shelve does p = do
   case can of
     Left why -> pure (Left why)
     Right () -> do
-      tally <- newIORef (Tally 0 0 0 0 0 0 0 0 0 0 0)
+      tally <- newIORef (Tally 0 0 0 0 0 0 0 0 0 0 0 0 0 0)
       notes <- newIORef []
       cameFrom <- newIORef M.empty
       takeIn does p tally notes cameFrom
@@ -313,43 +387,131 @@ shelve does p = do
 note :: IORef [Note] -> Note -> IO ()
 note notes n = modifyIORef' notes (n :)
 
--- | The queue, into the renamed directory under Picard's names.
+-- | The queue, into the renamed directory under Picard's names. A
+-- folder is taken as a whole, because its files are placed together,
+-- and it is left alone while any file in it is still being written.
 takeIn :: Does -> Places -> IORef Tally -> IORef [Note] -> IORef (M.Map FilePath FilePath) -> IO ()
 takeIn does p tally notes cameFrom = void (walk (encodeUtf8 (T.pack (pQueue p))) (dPause does) visit)
   where
+    count f = modifyIORef' tally f
+    pathOf f = T.unpack (decodeUtf8With lenientDecode (fPath f))
     hold path why = do
-      modifyIORef' tally (\t -> t { tHeld = tHeld t + 1 })
+      count (\t -> t { tHeld = tHeld t + 1 })
       note notes (Note path Nothing Held why Nothing Nothing)
-    visit files = forM_ (sortOn fPath files) $ \f -> do
-      let path = T.unpack (decodeUtf8With lenientDecode (fPath f))
+    failed path why = do
+      count (\x -> x { tFailed = tFailed x + 1 })
+      note notes (Note path Nothing Failed why Nothing Nothing)
+    visit files = do
       t <- seconds
-      if t - fMtime f < dSettle does
-        then modifyIORef' tally (\x -> x { tSettling = tSettling x + 1 })
+      let sorted = sortOn fPath files
+          remembered f = case M.lookup (pathOf f) (dHeld does) of
+            Just (at, _) -> fMtime f <= at
+            Nothing -> False
+          (known, fresh) = partition remembered sorted
+      if any (\f -> t - fMtime f < dSettle does) sorted
+        then count (\x -> x { tSettling = tSettling x + length sorted })
         else do
-          facts <- dProbe does path
-          case facts of
-            Left e -> hold path ("it could not be read: " <> e)
-            Right fs -> case named (taggedFrom fs path) of
-              Left why -> hold path why
-              Right n -> do
-                let dir = foldl (</>) (pRenamed p) (map T.unpack (nDirs n))
-                free <- firstFree dir (T.unpack (nFile n))
-                case free of
-                  Nothing -> hold path ("a hundred files are already called " <> T.unpack (nFile n) <> " in " <> dir)
-                  Just target
-                    | dDry does -> do
-                        dSay does ("shelve: [WOULD TAKE IN] " <> below (pQueue p) path <> " -> " <> below (pRenamed p) target)
-                        modifyIORef' tally (\x -> x { tTaken = tTaken x + 1 })
-                    | otherwise -> do
-                        moved <- move path dir target
-                        case moved of
-                          Left e -> do
-                            modifyIORef' tally (\x -> x { tFailed = tFailed x + 1 })
-                            note notes (Note path Nothing Failed ("it could not be moved to " <> target <> ": " <> e) Nothing Nothing)
-                          Right () -> do
-                            dSay does ("shelve: took in " <> below (pQueue p) path <> " as " <> below (pRenamed p) target)
-                            modifyIORef' cameFrom (M.insert target path)
-                            modifyIORef' tally (\x -> x { tTaken = tTaken x + 1 })
+          forM_ known (\f -> hold (pathOf f) (maybe "" snd (M.lookup (pathOf f) (dHeld does))))
+          probed <- mapM (\f -> (,) (pathOf f) <$> dProbe does (pathOf f)) fresh
+          forM_ [ (path, e) | (path, Left e) <- probed ] (\(path, e) -> hold path ("it could not be read: " <> e))
+          let good = [ (path, fs) | (path, Right fs) <- probed ]
+          placed <- case dIdentify does of
+            Just identify | not (null good) -> identify good
+            _ -> pure []
+          forM_ good $ \(path, fs) -> case (dIdentify does, lookup path placed) of
+            (Nothing, _) -> byTags path fs ""
+            (Just _, Just (Placed pick)) -> bySound path fs pick
+            (Just _, Just (ByTags why)) -> byTags path fs why
+            (Just _, Just (NoName why)) -> hold path why
+            (Just _, Just (Later why)) -> later path why
+            (Just _, Nothing) -> later path "it was not asked about"
+    later path why = do
+      count (\x -> x { tLater = tLater x + 1 })
+      dSay does ("shelve: " <> below (pQueue p) path <> " waits for the next pass: " <> why)
+    -- Named from the tags it came with.
+    byTags path fs why = case named (taggedFrom fs path) of
+      Left e -> hold path (if null why then e else why <> ", and its tags cannot name it: " <> e)
+      Right n -> place path fs n Nothing why
+    -- Named from what its sound is.
+    bySound path fs pick =
+      let ext = T.takeWhileEnd (/= '.') (T.pack path)
+          tagged = taggedBy pick ext
+          r = pRelease pick
+          already = taggedFrom fs path == tagged && (lower <$> mbRelease fs) == Just (relId r)
+          what = T.unpack (fromMaybe "?" (tArtist tagged) <> " - " <> fromMaybe "?" (tTitle tagged) <> ", track " <> T.pack (show (sPosition (pSlot pick))) <> " of " <> fromMaybe "?" (tAlbum tagged))
+       in case named tagged of
+            Left e -> hold path ("its sound is " <> what <> ", which cannot name it: " <> e)
+            Right n
+              | already -> place path fs n Nothing ""
+              | not (retaggable ext) -> hold path ("its sound is " <> what <> ", its tags do not say so, and tags cannot be written to a ." <> T.unpack ext <> " file here. Tag it and it is taken in")
+              | otherwise -> place path fs n (Just (tagsToWrite pick ext, tagged)) what
+    lower = encodeUtf8 . T.toLower . decodeUtf8With lenientDecode
+    place path fs n rewrite why = do
+      let dir = foldl (</>) (pRenamed p) (map T.unpack (nDirs n))
+          wanted = dir </> T.unpack (nFile n)
+      -- A file of that name that is this very sound is a second copy
+      -- of the download, and is not taken in beside it as " (1)".
+      -- (Only when files are named from their sound: without that, it
+      -- is as Picard did it.)
+      twin <- do
+        there <- doesFileExist wanted
+        if there && maybe False (const True) (dIdentify does) then either (const Nothing) (Just . audioId) <$> dProbe does wanted else pure Nothing
+      free <- firstFree dir (T.unpack (nFile n))
+      case free of
+        _ | twin == Just (audioId fs) -> hold path ("the renamed directory already has this sound, as " <> below (pRenamed p) wanted)
+        Nothing -> hold path ("a hundred files are already called " <> T.unpack (nFile n) <> " in " <> dir)
+        Just target
+          | dDry does -> do
+              dSay does ("shelve: [WOULD TAKE IN] " <> below (pQueue p) path <> " -> " <> below (pRenamed p) target <> said)
+              taken
+          | otherwise -> do
+              moved <- case rewrite of
+                Nothing -> move path dir target
+                Just (tags, tagged) -> rewritten path fs dir target tags tagged
+              case moved of
+                Left e -> failed path ("it could not be taken in as " <> target <> ": " <> e)
+                Right () -> do
+                  dSay does ("shelve: took in " <> below (pQueue p) path <> " as " <> below (pRenamed p) target <> said)
+                  modifyIORef' cameFrom (M.insert target path)
+                  taken
+      where
+        said = case (rewrite, why) of
+          (Just _, _) -> " (tags written: " <> why <> ")"
+          (Nothing, "") -> ""
+          (Nothing, _) -> " (" <> why <> ")"
+        taken = count (\x -> x { tTaken = tTaken x + 1, tRetagged = tRetagged x + maybe 0 (const 1) rewrite })
+    -- Write the file out with its new tags beside where it is going,
+    -- read that back, and only then let it take the download's place.
+    rewritten path fs dir target tags tagged = do
+      let tmp = target <> ".tmp"
+          give e = tryIO (removeFile tmp) >> pure (Left e)
+      made <- tryIO (createDirectoryIfMissing True dir)
+      case made of
+        Left e -> pure (Left e)
+        Right () -> do
+          wrote <- dRetag does path tmp tags
+          case wrote of
+            Left e -> give ("its tags could not be written: " <> e)
+            Right () -> do
+              back <- dProbe does tmp
+              was <- pcmKey path
+              is <- pcmKey tmp
+              case back of
+                Left e -> give ("the file with its tags written could not be read back: " <> e)
+                Right now
+                  | audioId now /= audioId fs -> give "the file with its tags written does not hold the same sound, so the download was left as it is"
+                  | was /= is -> give "the file with its tags written does not decode to the same audio, so the download was left as it is"
+                  | taggedFrom now target /= tagged -> give "the tags did not read back as they were written, so the download was left as it is"
+                  | otherwise -> do
+                      placed <- tryIO (renameFile tmp target)
+                      case placed of
+                        Left e -> give e
+                        Right () -> do
+                          gone <- tryIO (removeFile path)
+                          case gone of
+                            Left e -> dSay does ("shelve: " <> path <> " is in the renamed directory with its tags written and could not be removed from the queue: " <> e)
+                            Right () -> pure ()
+                          pure (Right ())
 
 -- | The first of "name.ext", "name (1).ext", "name (2).ext" that is
 -- not there.
@@ -440,6 +602,39 @@ putAway does p tally notes origins = do
               case gone of
                 Right () -> count (\x -> x { tRemoved = tRemoved x + 1 })
                 Left e -> dSay does ("shelve: " <> path <> " is in the library byte for byte and could not be removed: " <> e)
+    -- The name Picard's " (1)", " (2)" were added to.
+    shared name = case break (== '.') (reverse name) of
+      (txe, '.' : mets) -> case mets of
+        ')' : more | (_ : _, '(' : ' ' : stem) <- span isDigit more -> reverse stem <> "." <> reverse txe
+        _ -> name
+      _ -> name
+    doubt path why = do
+      count (\x -> x { tDoubted = tDoubted x + 1 })
+      note notes (Note path (M.lookup path origins) Held why Nothing Nothing)
+    -- Whether a file may be copied, as far as its sound goes. One this
+    -- run named from its sound has been asked about already.
+    checked stopAt crowded f path = case dCheck does of
+      Nothing -> pure True
+      Just _ | M.member path origins -> pure True
+      Just check -> case M.lookup path (dHeld does) of
+        Just (at, why) | fMtime f <= at -> doubt path why >> pure False
+        _ -> do
+          t <- seconds
+          if t >= stopAt
+            then count (\x -> x { tWaiting = tWaiting x + 1 }) >> pure False
+            else do
+              facts <- dProbe does path
+              case facts of
+                Left _ -> pure True
+                Right fs -> do
+                  answer <- check path fs
+                  case answer of
+                    Agrees -> pure True
+                    Unknown
+                      | crowded -> doubt path "other files in this folder have its name with a number after it, and AcoustID does not know its sound, so it cannot be told which of them is what the name says" >> pure False
+                      | otherwise -> pure True
+                    Contradicted what -> doubt path ("its tags are wrong: its sound is " <> what <> ". Move it back to the queue and it is named from its sound") >> pure False
+                    NotNow _ -> count (\x -> x { tWaiting = tWaiting x + 1 }) >> pure False
     visit _ _ [] = pure ()
     visit heard stopAt files@(first : _) = do
       let dir = folderOf (T.unpack (decodeUtf8With lenientDecode (fPath first)))
@@ -449,9 +644,11 @@ putAway does p tally notes origins = do
       known <- M.fromListWith (\_ old -> old) . map (\(c, n) -> (n, c)) . reverse <$> readCache (dir </> ".checksums")
       shelvedCrcs <- newIORef . M.fromListWith (\_ old -> old) . reverse =<< readCache (destDir </> ".checksums")
       shelvedNames <- newIORef . S.fromList . either (const []) id =<< tryIO (listDirectory destDir)
+      let together = M.fromListWith (+) [ (shared (nameOf (T.unpack (decodeUtf8With lenientDecode (fPath f)))), 1 :: Int) | f <- files ]
       forM_ (sortOn fPath files) $ \f -> do
         let path = T.unpack (decodeUtf8With lenientDecode (fPath f))
             name = nameOf path
+            crowded = M.findWithDefault 1 (shared name) together > 1
         if not (inPattern (T.pack name))
           then count (\x -> x { tPassed = tPassed x + 1 })
           else do
@@ -494,27 +691,29 @@ putAway does p tally notes origins = do
                               count (\x -> x { tSameSound = tSameSound x + 1 })
                               note notes (Note path (M.lookup path origins) SameSound ((if decoded then "the same audio, encoded differently, is already in the library as " else "its sound is already in the library as ") <> there) (Just there) (Just c))
                             Right audio -> do
-                             let taken = do
-                                  modifyIORef' shelvedNames (S.insert new)
-                                  modifyIORef' shelvedCrcs (M.insert (T.pack c) (T.pack new))
-                                  forM_ audio (\a -> modifyIORef' heard (M.insert a dest))
-                                  count (\x -> x { tCopied = tCopied x + 1 })
-                             if dDry does
-                              then dSay does ("shelve: [WOULD COPY] " <> below (pRenamed p) path <> " -> " <> (relDir </> new)) >> taken >> settle stopAt True path dest
-                              else do
-                                dPause does
-                                copied <- copyIn path destDir dest c
-                                case copied of
-                                  Left e -> do
-                                    count (\x -> x { tFailed = tFailed x + 1 })
-                                    note notes (Note path (M.lookup path origins) Failed e Nothing (Just c))
-                                  Right () -> do
-                                    appendLine (destDir </> ".checksums") (T.pack c <> "  " <> T.pack new)
-                                    stamp <- formatTime defaultTimeLocale "%Y-%m-%d %H:%M:%S" <$> getZonedTime
-                                    appendLine (pLibrary p </> ".sync_log") (T.pack ("[" <> stamp <> "] COPY " <> below (pRenamed p) path <> " -> " <> (relDir </> new)))
-                                    note notes (Note path (M.lookup path origins) Shelved "" (Just dest) (Just c))
-                                    taken
-                                    settle stopAt True path dest
+                             may <- checked stopAt crowded f path
+                             when may $ do
+                              let taken = do
+                                   modifyIORef' shelvedNames (S.insert new)
+                                   modifyIORef' shelvedCrcs (M.insert (T.pack c) (T.pack new))
+                                   forM_ audio (\a -> modifyIORef' heard (M.insert a dest))
+                                   count (\x -> x { tCopied = tCopied x + 1 })
+                              if dDry does
+                               then dSay does ("shelve: [WOULD COPY] " <> below (pRenamed p) path <> " -> " <> (relDir </> new)) >> taken >> settle stopAt True path dest
+                               else do
+                                 dPause does
+                                 copied <- copyIn path destDir dest c
+                                 case copied of
+                                   Left e -> do
+                                     count (\x -> x { tFailed = tFailed x + 1 })
+                                     note notes (Note path (M.lookup path origins) Failed e Nothing (Just c))
+                                   Right () -> do
+                                     appendLine (destDir </> ".checksums") (T.pack c <> "  " <> T.pack new)
+                                     stamp <- formatTime defaultTimeLocale "%Y-%m-%d %H:%M:%S" <$> getZonedTime
+                                     appendLine (pLibrary p </> ".sync_log") (T.pack ("[" <> stamp <> "] COPY " <> below (pRenamed p) path <> " -> " <> (relDir </> new)))
+                                     note notes (Note path (M.lookup path origins) Shelved "" (Just dest) (Just c))
+                                     taken
+                                     settle stopAt True path dest
 
 -- | Whether two files hold the same bytes, read side by side. A file
 -- that cannot be read is not the same as anything.

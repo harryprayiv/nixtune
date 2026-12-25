@@ -36,6 +36,7 @@ data Settings = Settings
   -- ^ how the catalog's owner can be reached, which MusicBrainz asks
   -- to be told; with none, MusicBrainz is not asked
   , acoustidKeyFile :: !(Maybe FilePath)
+  , acoustidUserKeyFile :: !(Maybe FilePath)
   -- ^ a file holding an AcoustID application key; with none, AcoustID
   -- is not asked
   , listed :: !Int
@@ -117,6 +118,7 @@ defaults =
     , curlPath = "curl"
     , contact = Nothing
     , acoustidKeyFile = Nothing
+    , acoustidUserKeyFile = Nothing
     , listed = 200
     , shelveQueue = Nothing
     , shelveRenamed = Nothing
@@ -169,6 +171,7 @@ usage =
     , "  --fpcalc PATH         Chromaprint's fpcalc; with it, every recording is fingerprinted and files are checked against their tags"
     , "  --contact TEXT        an address or a page the catalog's owner can be reached at; MusicBrainz is asked about recordings only when this is given"
     , "  --acoustid-key-file PATH  a file holding an AcoustID application key; AcoustID is asked about sounds only when this is given"
+    , "  --acoustid-user-key-file PATH  a file holding your own AcoustID user key, which AcoustID wants with every lookup from 1 January 2027"
     , "  --curl PATH           the curl both are asked through (curl)"
     , "  --limit N             how many files `suspects` lists (200)"
     , "  --shelve-queue DIR    where new music is put; with the two below, it is named from its tags and put into the library"
@@ -298,6 +301,7 @@ one s flag v =
             then Right s { contact = Just v }
             else Left "--contact takes an address or a page, on one line"
         "--acoustid-key-file" -> if take 1 v == "/" then Right s { acoustidKeyFile = Just v } else Left "--acoustid-key-file takes an absolute path"
+        "--acoustid-user-key-file" -> if take 1 v == "/" then Right s { acoustidUserKeyFile = Just v } else Left "--acoustid-user-key-file takes an absolute path"
         "--shelve-queue" -> if take 1 v == "/" then Right s { shelveQueue = Just v } else Left "--shelve-queue takes an absolute path"
         "--shelve-renamed" -> if take 1 v == "/" then Right s { shelveRenamed = Just v } else Left "--shelve-renamed takes an absolute path"
         "--shelve-library" -> if take 1 v == "/" then Right s { shelveLibrary = Just v } else Left "--shelve-library takes an absolute path"
