@@ -53,6 +53,9 @@ data Settings = Settings
   , everything :: !Bool
   -- ^ `tidy` moves every file that is not where its tags put it, not
   -- only those in a folder with a mark in square brackets
+  , stripMark :: !(Maybe String)
+  -- ^ `tidy` also takes this mark off the folder of any file its tags
+  -- have no move for: HQ for a folder ending " [HQ]"
   , logFile :: !(Maybe FilePath)
   -- ^ where `tidy` writes its moves and `untidy` reads them
   , playlistDir :: !(Maybe FilePath)
@@ -121,6 +124,7 @@ defaults =
     , applyIt = False
     , everything = False
     , logFile = Nothing
+    , stripMark = Nothing
     , playlistDir = Nothing
     , once = False
     }
@@ -141,7 +145,7 @@ usage =
     , "nixtune-catalog albums WORD [--limit N] [--database URI]    say what is known of the albums with WORD in their name: first release, its track count, the extras here"
     , "nixtune-catalog shelved [--limit N] [--database URI]        list the new files that were not put into the library, and why"
     , "nixtune-catalog names [--limit N] [--database URI]          name every file in the catalog from its tags and count how many are called that in the library; writes nothing"
-    , "nixtune-catalog tidy [--apply] [--all] [--log FILE] [--playlists DIR] [--limit N]   say which files are not in the folder their tags give, and with --apply rename them there; nothing is copied or deleted"
+    , "nixtune-catalog tidy [--apply] [--all] [--strip-mark WORD] [--log FILE] [--playlists DIR] [--limit N]   say which files are not in the folder their tags give, and with --apply rename them there; nothing is copied or deleted"
     , "nixtune-catalog untidy --log FILE [--apply] [--playlists DIR]                       put back what a tidy moved, from its log"
     , "nixtune-catalog relist --log FILE --playlists DIR [--apply]                         rewrite saved playlists for the moves in a tidy's log, where that was not done when it ran"
     , "nixtune-catalog want --title T [--artist A] [--album B] [--isrc I] [--recording MBID] [--source S] [--ref R] [--note N]"
@@ -169,6 +173,7 @@ usage =
     , "  --dry-run             say what putting new music away would do, and write nothing"
     , "  --apply               tidy, untidy: do it. Without this they only say what they would do"
     , "  --all                 tidy: every file that is not where its tags put it, not only those in a folder marked [HQ] or the like"
+    , "  --strip-mark WORD     tidy: also move a file its tags have no move for out of a folder ending \" [WORD]\" into the same folder without it"
     , "  --log FILE            tidy: where the moves are written (the library's root, .tidy_log); untidy: the log to undo"
     , "  --playlists DIR       tidy, untidy: a directory of saved playlists (.m3u) to rewrite with the moves"
     , "  --remove-renamed      remove a file from the renamed directory once the library holds it, byte for byte"
@@ -291,6 +296,7 @@ one s flag v =
         "--shelve-renamed" -> if take 1 v == "/" then Right s { shelveRenamed = Just v } else Left "--shelve-renamed takes an absolute path"
         "--shelve-library" -> if take 1 v == "/" then Right s { shelveLibrary = Just v } else Left "--shelve-library takes an absolute path"
         "--settle-seconds" -> (\n -> s { settleSeconds = n }) <$> number flag v 0 86400
+        "--strip-mark" -> if null v || any (`elem` ("/[]" :: String)) v then Left "--strip-mark takes the word inside the brackets, such as HQ" else Right s { stripMark = Just v }
         "--log" -> if take 1 v == "/" then Right s { logFile = Just v } else Left "--log takes an absolute path"
         "--playlists" -> if take 1 v == "/" then Right s { playlistDir = Just v } else Left "--playlists takes an absolute path"
         "--limit" -> (\n -> s { listed = n }) <$> number flag v 1 1000000

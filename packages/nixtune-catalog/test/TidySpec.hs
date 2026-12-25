@@ -58,21 +58,36 @@ spec :: Spec
 spec = describe "putting library files where their tags say" $ do
   describe "the plan" $ do
     it "moves a file out of a folder marked [HQ] into the folder its tags give, under the same name" $
-      plan False [ (inHq 1 "Strange Brew", track "Cream" 1 "Strange Brew") ] `shouldBe` ([ Move (inHq 1 "Strange Brew") (plain 1 "Strange Brew") ], [])
+      plan False Nothing [ (inHq 1 "Strange Brew", track "Cream" 1 "Strange Brew") ] `shouldBe` ([ Move (inHq 1 "Strange Brew") (plain 1 "Strange Brew") ], [])
     it "leaves alone a file that is where its tags put it" $
-      plan True [ (plain 1 "Strange Brew", track "Cream" 1 "Strange Brew") ] `shouldBe` ([], [])
+      plan True Nothing [ (plain 1 "Strange Brew", track "Cream" 1 "Strange Brew") ] `shouldBe` ([], [])
     it "moves a file whose tags name another artist only when told to move everything" $ do
-      plan False [ (plain 2 "Sunshine", track "Eric Clapton" 2 "Sunshine") ] `shouldBe` ([], [])
-      plan True [ (plain 2 "Sunshine", track "Eric Clapton" 2 "Sunshine") ] `shouldBe` ([ Move (plain 2 "Sunshine") (elsewhere 2 "Sunshine") ], [])
+      plan False Nothing [ (plain 2 "Sunshine", track "Eric Clapton" 2 "Sunshine") ] `shouldBe` ([], [])
+      plan True Nothing [ (plain 2 "Sunshine", track "Eric Clapton" 2 "Sunshine") ] `shouldBe` ([ Move (plain 2 "Sunshine") (elsewhere 2 "Sunshine") ], [])
     it "never moves a file onto one that is there" $ do
-      let (moves, left) = plan False [ (inHq 1 "Strange Brew", track "Cream" 1 "Strange Brew"), (plain 1 "Strange Brew", track "Cream" 1 "Strange Brew") ]
+      let (moves, left) = plan False Nothing [ (inHq 1 "Strange Brew", track "Cream" 1 "Strange Brew"), (plain 1 "Strange Brew", track "Cream" 1 "Strange Brew") ]
       moves `shouldBe` []
       map fst left `shouldBe` [ inHq 1 "Strange Brew" ]
     it "moves neither of two files that would get one name" $ do
       let other = T.replace "[HQ]" "[24-96]" (inHq 1 "Strange Brew")
-          (moves, left) = plan False [ (inHq 1 "Strange Brew", track "Cream" 1 "Strange Brew"), (other, track "Cream" 1 "Strange Brew") ]
+          (moves, left) = plan False Nothing [ (inHq 1 "Strange Brew", track "Cream" 1 "Strange Brew"), (other, track "Cream" 1 "Strange Brew") ]
       moves `shouldBe` []
       sort (map fst left) `shouldBe` sort [ inHq 1 "Strange Brew", other ]
+    it "takes a named mark off the folder of a file its tags have no move for, and only that mark" $ do
+      -- Tagged for another artist, so more than the mark differs; and a
+      -- file whose tags cannot name it at all.
+      let drifted = (inHq 2 "Sunshine", track "Eric Clapton" 2 "Sunshine")
+          untagged = ("Bill Bryson/A Walk (2004) [HQ]/05_03 Track 3 ~e65e7bd2_~2c12740a.wav", (track "x" 3 "x") { tRecording = Nothing })
+          deluxe = ("Someone/An Album [Deluxe]/01 song ~e65e7bd2_~2c12740a.wav", (track "x" 3 "x") { tRecording = Nothing })
+      plan False Nothing [ drifted, untagged, deluxe ] `shouldBe` ([], [])
+      plan False (Just "HQ") [ drifted, untagged, deluxe ]
+        `shouldBe` ( [ Move (fst untagged) "Bill Bryson/A Walk (2004)/05_03 Track 3 ~e65e7bd2_~2c12740a.wav", Move (inHq 2 "Sunshine") (plain 2 "Sunshine") ]
+                   , []
+                   )
+      -- With everything asked for, the tags decide where the drifted
+      -- one goes, and the mark is taken off the other.
+      fst (plan True (Just "HQ") [ drifted, untagged ])
+        `shouldBe` [ Move (fst untagged) "Bill Bryson/A Walk (2004)/05_03 Track 3 ~e65e7bd2_~2c12740a.wav", Move (inHq 2 "Sunshine") (elsewhere 2 "Sunshine") ]
   describe "the moves" $ do
     let lay root = do
           let hq = root <> "/Cream/Disraeli Gears (1986) [HQ]"
@@ -106,6 +121,16 @@ spec = describe "putting library files where their tags say" $ do
                        , "aaaaaaa2  02 [Cream_Disraeli Gears] Sunshine ~00000002_~aaaaaaa2.flac"
                        , "aaaaaaa3  03 [Cream_Disraeli Gears] Tales ~00000003_~aaaaaaa3.flac"
                        ]
+    it "removes an emptied folder that holds nothing but the NAS's @eaDir, and says a moved file is already moved" $ withRoot "eadir" $ \root -> do
+      lay root
+      let hq = root <> "/Cream/Disraeli Gears (1986) [HQ]"
+      createDirectoryIfMissing True (hq <> "/@eaDir/something")
+      B.writeFile (hq <> "/@eaDir/something/thumb") "x"
+      (done, _) <- apply Nothing (map (whole root) moves)
+      done `shouldBe` 2
+      doesDirectoryExist hq `shouldReturn` False
+      (_, again) <- apply Nothing (map (whole root) moves)
+      map snd again `shouldBe` [ "it is already at its new place", "it is already at its new place" ]
     it "is put back exactly by its log" $ withRoot "undo" $ \root -> do
       lay root
       was <- tree root

@@ -1475,6 +1475,27 @@ rule TidyApply {
              the playlist is first copied to NAME.before-tidy, once
 }
 
+rule TidyOnBlade {
+    -- 2026-12-24, the first run on the real library. 18,314 files were
+    -- renamed by the catalog's account over NFS, none refused; the log
+    -- holds them. A second run, made before the catalog had read the
+    -- library again, said "0 files moved" and "it is not there" 18,314
+    -- times, which read as a failure and was not one.
+    -- 369 of the 1,885 folders were removed. 1,516 stayed: 1,503 held
+    -- nothing but @eaDir, the Synology indexer's own folder, which the
+    -- removal of an empty folder did not allow for; 13 still held 61
+    -- files the plan had rightly left: files whose tags name another
+    -- artist or year than their folder (Arthur Louis, Cream, Derek and
+    -- the Dominos, John Mayall, and likely Tears for Fears and Summer
+    -- Splash), and WAV files (Frakkur, Bill Bryson, two compilations).
+    ensures: a folder left holding nothing but @eaDir is removed, @eaDir with it
+    ensures: a file not at its old path and at its new one is reported as already at its new place, counted, not listed
+    ensures: with --strip-mark M, a file the tags have no move for, in a folder ending " [M]",
+             is moved to the same folder without it, under its own name; the same checks apply
+    ensures: no mark is taken off that was not named
+    -- Tried: 257 tests pass. Not yet run on blade.
+}
+
 rule Untidy {
     when: `nixtune-catalog untidy --log FILE --apply [--playlists DIR]`
     ensures: every logged move whose new path is a file and whose old path is free is renamed back, the last first

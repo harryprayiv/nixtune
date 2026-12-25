@@ -1056,7 +1056,7 @@ tidy s = do
   when (null roots') (say "the catalog has no files")
   forM_ roots' $ \(rootB, under) -> do
     let root = untext rootB
-        (moves, refused) = Tidy.plan (everything s) under
+        (moves, refused) = Tidy.plan (everything s) (T.pack <$> stripMark s) under
         whole m = Move (T.pack root <> "/" <> mFrom m) (T.pack root <> "/" <> mTo m)
         folders = length (M.toList (M.fromListWith (\_ a -> a) [ (T.dropWhileEnd (/= '/') (mFrom m), ()) | m <- moves ]))
         logPath = fromMaybe (root <> "/.tidy_log") (logFile s)
@@ -1082,8 +1082,10 @@ tidy s = do
           (Nothing, Right ()) -> do
             (done, failed) <- withFile logPath AppendMode (\h -> B.hPutStr h (text ("root=" <> root <> "\n")) >> Tidy.apply (Just h) (map whole moves))
             say (show done <> " files moved. Every move is in " <> logPath)
-            say (show (length failed) <> " could not be moved and are where they were")
-            forM_ (take (listed s) failed) $ \(m, why) -> say ("  " <> T.unpack (mFrom m) <> "\n        " <> why)
+            say (show (length failed) <> " were not moved")
+            let already = length [ () | (_, why) <- failed, why == "it is already at its new place" ]
+            when (already > 0) (say ("  " <> show already <> " of them are already at their new place: an earlier run moved them and the catalog has not read the library again since"))
+            forM_ (take (listed s) [ f | f@(_, why) <- failed, why /= "it is already at its new place" ]) $ \(m, why) -> say ("  " <> T.unpack (mFrom m) <> "\n        " <> why)
             forM_ (playlistDir s) (\dir -> void (Tidy.playlists True dir [ m | m <- moves, whole m `notElem` map fst failed ]))
             say ("to put everything back: nixtune-catalog untidy --log " <> logPath <> " --apply")
             say "the catalog finds the files under their new names on its next walk and reads them again; what it knows of their sound is kept"

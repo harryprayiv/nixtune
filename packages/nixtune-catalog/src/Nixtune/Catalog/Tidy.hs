@@ -34,6 +34,22 @@
 -- line left is removed, and a folder with nothing left in it is
 -- removed; both are made again by an undo.
 --
+-- A MARK TAKEN OFF BY NAME. The first run on the owner's library
+-- (2026-12-24) moved 18,314 files and left 61 in thirteen " [HQ]"
+-- folders: files whose tags have changed since they were named, so
+-- that more than the mark differs, and WAV files whose tags cannot
+-- name them at all. For those the plan can be told a mark to take off
+-- (`strip`): a file in a folder that ends " [mark]" and that the tags
+-- have no move for goes to the same folder without it, under its own
+-- name. The mark is named and never guessed, because an album can
+-- rightly end in square brackets.
+--
+-- THE NAS'S OWN FOLDERS. A Synology puts a folder called @eaDir, its
+-- indexer's notes, in every folder it has looked at, and that kept
+-- 1,516 emptied folders from being removed on that first run. A folder
+-- that holds nothing but an @eaDir after its files have left is
+-- removed with it. The NAS makes it again wherever it wants one.
+--
 -- Saved playlists name files by their paths under the library, so a
 -- moved file's line in a playlist is rewritten (`playlists`). Each
 -- playlist is first copied to a name ending ".before-tidy", once, and
@@ -63,7 +79,7 @@ import Data.Text.Encoding.Error (lenientDecode)
 import Nixtune.Catalog.Name (Tagged, belongs, marked)
 import Nixtune.Catalog.Shelve (cacheLines, folderOf, nameOf, tryIO, (</>))
 import Nixtune.Catalog.Walk (isAudio)
-import System.Directory (copyFile, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, doesPathExist, listDirectory, removeDirectory, removeFile, renameFile)
+import System.Directory (copyFile, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, doesPathExist, listDirectory, removeDirectory, removeFile, removePathForcibly, renameFile)
 import System.IO (Handle, hFlush)
 
 -- | One file, from where it is to where it belongs. In a plan the
@@ -79,10 +95,25 @@ data Move = Move
 -- whose folder differs from their tags' by a mark in square brackets
 -- are moved; with it true, every file that is not where its tags put
 -- it.
-plan :: Bool -> [(Text, Tagged)] -> ([Move], [(Text, String)])
-plan everything files = (sort [ Move rel to | (rel, to) <- wanted, fine to ], refused)
+plan :: Bool -> Maybe Text -> [(Text, Tagged)] -> ([Move], [(Text, String)])
+plan everything strip files = (sort [ Move rel to | (rel, to) <- wanted, fine to ], refused)
   where
-    wanted = [ (rel, to) | (rel, t) <- files, Just (to, bare) <- [ belongs t rel ], everything || isJust (marked rel bare) ]
+    byTags = [ (rel, to) | (rel, t) <- files, Just (to, bare) <- [ belongs t rel ], everything || isJust (marked rel bare) ]
+    -- The files the tags have no move for, in a folder that ends
+    -- with the mark to take off.
+    byName =
+      [ (rel, T.intercalate "/" (init dirs <> [ plainer, file ]))
+      | Just mark <- [ strip ]
+      , (rel, _) <- files
+      , not (S.member rel (S.fromList (map fst byTags)))
+      , let pieces = T.splitOn "/" rel
+      , length pieces >= 2
+      , let dirs = init pieces
+            file = last pieces
+      , Just plainer <- [ T.stripSuffix (" [" <> mark <> "]") (last dirs) ]
+      , not (T.null plainer)
+      ]
+    wanted = byTags <> byName
     there = S.fromList (map fst files)
     wantedBy = M.fromListWith (+) [ (to, 1 :: Int) | (_, to) <- wanted ]
     fine to = not (S.member to there) && M.lookup to wantedBy == Just 1
@@ -124,6 +155,10 @@ applying follow logTo moves = do
   forM_ (M.toList byFolder) $ \(folder, ms) -> do
     followers <- if follow then rest logTo folder ms else pure []
     checksums folder (ms <> followers)
+    -- A folder left with nothing but the NAS's own notes goes with
+    -- them.
+    left <- either (const [ "?" ]) id <$> tryIO (listDirectory folder)
+    when (left == [ "@eaDir" ]) (void (tryIO (removePathForcibly (folder </> "@eaDir"))))
     void (tryIO (removeDirectory folder))
   (,) (length moved) . reverse <$> readIORef failed
 
@@ -135,7 +170,7 @@ one logTo m = do
   is <- doesFileExist from
   taken <- doesPathExist to
   if not is
-    then pure (Left "it is not there")
+    then pure (Left (if taken then "it is already at its new place" else "it is not there"))
     else
       if taken
         then pure (Left ("something is already at " <> to))
