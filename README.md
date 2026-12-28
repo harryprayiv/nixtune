@@ -10,9 +10,9 @@ It does what moOde audio player does for a Pi with a HiFiBerry, with none of moO
 
 `nixosModules.default` (also `nixosModules.nixtune`) is the whole player: `services.nixtune.*`. Import it and set options. It builds its own packages with the importing host's pkgs, so no overlay is needed.
 
-`nixosModules.catalog` is `services.nixtune-catalog.*`, the library as a PostgreSQL database. It is its own module and does not need `services.nixtune`: it runs on the player or on any other machine that can read the library (see The catalog).
+`nixosModules.catalog` is `services.filebort.music.*`, the library as a PostgreSQL database. It is [filebort](https://github.com/harryprayiv/filebort)'s module, passed on from that input, and does not need `services.nixtune`: it runs on the player or on any other machine that can read the library (see The catalog).
 
-`packages.<system>.nixtune-web` is the page. `packages.<system>.nixtune-deck` is the sound path, the level and the Conductor. `packages.<system>.nixtune-room` is the multiroom coordinator and Sendspin server, and `packages.<system>.sendspin` is the Sendspin player every room runs: sendspin-cli at a pinned release with nixtune's patches (see Multiroom and Maintenance). `packages.<system>.nixtune-catalog` is the catalog and its api. `packages.<system>.upmpdcli` is the UPnP renderer, which nixpkgs does not carry; its hashes are not filled in yet, so it does not build (see Known issues).
+`packages.<system>.nixtune-web` is the page. `packages.<system>.nixtune-deck` is the sound path, the level and the Conductor. `packages.<system>.nixtune-room` is the multiroom coordinator and Sendspin server, and `packages.<system>.sendspin` is the Sendspin player every room runs: sendspin-cli at a pinned release with nixtune's patches (see Multiroom and Maintenance). The catalog and its api are filebort's program, `filebort music`; nixtune no longer builds them. `packages.<system>.upmpdcli` is the UPnP renderer, which nixpkgs does not carry; its hashes are not filled in yet, so it does not build (see Known issues).
 
 `overlays.sendspin` puts the same aiosendspin and sendspin releases into every Python package set of a host that applies it. The module does not need it; it is for a workstation that wants to run `sendspin` by hand against a room.
 
@@ -20,7 +20,7 @@ It does what moOde audio player does for a Pi with a HiFiBerry, with none of moO
 
 `packages.<system>.shairport-sync` is nixpkgs' AirPlay 2 build of shairport-sync with nixtune's one patch, which binds AirPlay 2's stream ports in a fixed range (see Renderers); the module uses it for AirPlay 2.
 
-`checks.<system>.nixtune-web`, `nixtune-deck`, `nixtune-room`, `nixtune-catalog`, `sendspin` and `shairport-sync` build the packages, which runs their test suites. `checks.x86_64-linux.rehearsal` builds a whole system for a QEMU-shaped host with `hardware.board = "other"` and `hardware.audio = "none"`, which is the quickest proof that a change to the module still produces a system; `rehearsal-multiroom` does the same for a room with multiroom on, `rehearsal-airplay` for a USB DAC with AirPlay 2, and `rehearsal-catalog` for a host that keeps a catalog. `checks.x86_64-linux.multiroom` boots two rooms in VMs and plays a group (see Testing a change to multiroom); it needs KVM. `checks.aarch64-linux.pi5-dac2hd`, `pi4-amp100`, `pi400-hdmi`, `pi3-headphones` and `zero2w-dacplus-zero` build a whole Raspberry Pi system for each board, with a different output on each. `checks.x86_64-linux.pi5-dac2hd-nixos-hardware` evaluates the reference player on nixos-hardware and builds none of it, because that kernel has no binary cache; it catches a change that breaks that path's options, not one that breaks its build. The flake's `nixos-hardware` input exists for this check alone.
+`checks.<system>.nixtune-web`, `nixtune-deck`, `nixtune-room`, `sendspin` and `shairport-sync` build the packages, which runs their test suites. `checks.x86_64-linux.rehearsal` builds a whole system for a QEMU-shaped host with `hardware.board = "other"` and `hardware.audio = "none"`, which is the quickest proof that a change to the module still produces a system; `rehearsal-multiroom` does the same for a room with multiroom on, `rehearsal-airplay` for a USB DAC with AirPlay 2, and `rehearsal-catalog` for a host that keeps a catalog. `checks.x86_64-linux.multiroom` boots two rooms in VMs and plays a group (see Testing a change to multiroom); it needs KVM. `checks.aarch64-linux.pi5-dac2hd`, `pi4-amp100`, `pi400-hdmi`, `pi3-headphones` and `zero2w-dacplus-zero` build a whole Raspberry Pi system for each board, with a different output on each. `checks.x86_64-linux.pi5-dac2hd-nixos-hardware` evaluates the reference player on nixos-hardware and builds none of it, because that kernel has no binary cache; it catches a change that breaks that path's options, not one that breaks its build. The flake's `nixos-hardware` input exists for this check alone.
 
 `devShells.<system>.default` carries purescript, esbuild, nixfmt and spago for working on the page, and `devShells.<system>.room` carries GHC, cabal and the C libraries for working on `packages/nixtune-room` and `packages/nixtune-deck`. `formatter.<system>` is nixfmt. Systems are x86_64-linux and aarch64-linux.
 
@@ -75,13 +75,13 @@ The page is then at `http://<host>/` for guests and `http://<host>/host` for the
 
 `renderers.airplay.{enable,name,version}`, where `version` is 2 (the default, AirPlay 2) or 1, and `renderers.upnp.{enable,friendlyName,package}`.
 
-`catalog.url` is where a nixtune-catalog api answers for this library, as `http://host:port`, or null. With it the page's nginx passes catalog questions on, and the page gains what The catalog describes.
+`catalog.url` is where the catalog's api (`services.filebort.music.api`) answers for this library, as `http://host:port`, or null. With it the page's nginx passes catalog questions on, and the page gains what The catalog describes.
 
 `multiroom.enable` turns on multiroom, described under Multiroom. `multiroom.room` is this room's name (the hostname by default). `multiroom.peers.<room>` declares every room in the home, this one included, with `host`, `port` (80), `serverKey`, `playerKey` and `outputDelay` (0 milliseconds). `multiroom.acoustics.<focus>.<room>` is the travel time in milliseconds from `<room>`'s speakers to the listening spot in `<focus>`, found with the page's calibration. `multiroom.presets.<name>` is a mix the Rooms view offers by name: `levels.<room>` (0 to 100) and optionally `acoustics` in the same shape as above. `multiroom.streamFormat` is what a group streams: `48000:24:2` where the room's deck mixes at 48, 96 or 192 kHz, `44100:24:2` where it mixes at 44.1, 88.2 or 176.4 kHz and where MPD writes the card itself. `multiroom.playerCard` (the output card) and `multiroom.playerCardDevice` (0) are the ALSA device the player opens; on an output MPD converts for (headphones, HDMI) the player converts the same way. `multiroom.secrets.serverKeyFile`, `multiroom.secrets.playerKeyFile`, `multiroom.secrets.serverPskFiles.<room>` and `multiroom.secrets.playerPskFiles.<room>` are runtime paths to the room's keys. `multiroom.timing` holds `audienceGrace` (10000), `orphanTimeout` (180000), `playerReadyTimeout` (10000), `maxSuspension` (1800000), `reconcileInterval` (2000) and `peerTimeout` (2000), all milliseconds. `multiroom.package` and `multiroom.playerPackage` replace the two programs.
 
 `persistPaths` is read-only output for an impermanence setup: the directories nixtune needs kept across a root wipe.
 
-`services.nixtune-catalog.*` is the catalog's own set of options, on whichever machine keeps it: `enable`, `roots` (the directories the library is under), `cpu.percent` (10), `cpu.idlePercent` (100), `cpu.idleBelow` (5) and `cpu.idleFor` (120 seconds), `hours`, `maxReadMbps`, `rescanMinutes` (30), `analysis.enable` and `analysis.maxMinutes` (30), `api.enable`, `api.address` (`127.0.0.1`) and `api.port` (8611), `database.createLocally` (true), `database.url` and `database.environmentFile`, `fetch.command` and `fetch.intake`, `status.enable` (true), and `supplementaryGroups`. See The catalog.
+`services.filebort.music.*` is the catalog's own set of options, on whichever machine keeps it: `enable`, `roots` (the directories the library is under), `cpu.percent` (10), `cpu.idlePercent` (100), `cpu.idleBelow` (5) and `cpu.idleFor` (120 seconds), `hours`, `maxReadMbps`, `rescanMinutes` (30), `analysis.enable` and `analysis.maxMinutes` (30), `api.enable`, `api.address` (`127.0.0.1`) and `api.port` (8611), `database.createLocally` (true), `database.url` and `database.environmentFile`, `fetch.command` and `fetch.intake`, `status.enable` (true), and `supplementaryGroups`. See The catalog.
 
 ## Provisioning a Raspberry Pi 5, start to finish
 
@@ -1180,7 +1180,7 @@ The switches are shuffle, the loop button and Kissaten mode. The loop button is 
 
 ## The catalog
 
-`services.nixtune-catalog` (`nixosModules.catalog`, `packages/nixtune-catalog`, Haskell) keeps the music library as a PostgreSQL database. It is separate from MPD's own database, which still does the playing, and nothing needs it to play music. It runs on whichever machine is given the job: the player, or another machine that can read the same library. A player on an SD card is better served by a catalog kept elsewhere, because a database writes constantly and an SD card wears.
+`services.filebort.music` (`nixosModules.catalog`, which is filebort's module; the program is `filebort music`, Haskell) keeps the music library as a PostgreSQL database. It was `services.nixtune-catalog` and lived in this repository until it moved to [filebort](https://github.com/harryprayiv/filebort), which also names and files new music, movies and TV; the options kept their names under the new path. It is separate from MPD's own database, which still does the playing, and nothing needs it to play music. It runs on whichever machine is given the job: the player, or another machine that can read the same library. A player on an SD card is better served by a catalog kept elsewhere, because a database writes constantly and an SD card wears.
 
 It walks every directory in `roots`, which it only reads, and keeps a row for every audio file: where it is, every tag it carries, its format, and an id made from its sound alone, the SHA-256 of the audio packets, so a retag leaves the id unchanged and two copies of one rip share it. A root that is missing or empty marks nothing as gone, so a NAS that is down does not empty the catalog.
 
@@ -1192,7 +1192,7 @@ With `api.enable`, a second service answers a player's page over plain HTTP on `
 
 `fetch.command` is a hook for tracks somebody wants that the library lacks: a program of your own, run once a pass for each wanted row, told what is wanted through `NIXTUNE_WANTED_*` variables and where to put it through `NIXTUNE_INTAKE`. The catalog knows nothing about where a track comes from.
 
-A status file in the Prometheus text format, `/run/nixtune-catalog/catalog.prom`, says how far the catalog has got, for the node exporter's textfile collector. `nix/module/catalog.nix` documents all of this at its top.
+A status file in the Prometheus text format, `/run/filebort-music/catalog.prom`, says how far the catalog has got, for the node exporter's textfile collector; its series are still named `nixtune_catalog_*`. filebort's `nix/module/music.nix` documents all of this at its top.
 
 A catalog on a machine beside the player:
 
@@ -1200,7 +1200,7 @@ A catalog on a machine beside the player:
 {
   imports = [ nixtune.nixosModules.catalog ];
 
-  services.nixtune-catalog = {
+  services.filebort.music = {
     enable = true;
     roots = [ "/srv/music" ];
     cpu.percent = 25;

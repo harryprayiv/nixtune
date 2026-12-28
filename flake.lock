@@ -16,6 +16,26 @@
         "type": "github"
       }
     },
+    "filebort": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798487527,
+        "narHash": "sha256-sUiK78cLmishXImsu842JjB+Z76p4l8+DqpmrzF4u8Y=",
+        "owner": "harryprayiv",
+        "repo": "filebort",
+        "rev": "1372299f3663e784fdba3f715b074a26e7213afa",
+        "type": "github"
+      },
+      "original": {
+        "owner": "harryprayiv",
+        "repo": "filebort",
+        "type": "github"
+      }
+    },
     "flake-compat": {
       "locked": {
         "lastModified": 1767039857,
@@ -182,6 +202,7 @@
     },
     "root": {
       "inputs": {
+        "filebort": "filebort",
         "nixos-hardware": "nixos-hardware",
         "nixos-raspberrypi": "nixos-raspberrypi",
         "nixpkgs": "nixpkgs_3",

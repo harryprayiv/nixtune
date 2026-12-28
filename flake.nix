@@ -29,6 +29,18 @@
     # by checks.x86_64-linux.pi5-dac2hd-nixos-hardware so that path does not
     # rot. Nothing a consumer imports refers to it.
     nixos-hardware.url = "github:NixOS/nixos-hardware/master";
+
+    # The catalog: the music library as a PostgreSQL database, the api a
+    # player's page asks, and the naming and putting away of new music.
+    # It was packages/nixtune-catalog and nix/module/catalog.nix here
+    # until it moved to filebort, which does the same for movies and TV.
+    # nixosModules.catalog below is filebort's module. The player's own
+    # module does not evaluate this input: a player reaches a catalog
+    # over HTTP, at services.nixtune.catalog.url.
+    filebort = {
+      url = "github:harryprayiv/filebort";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -38,6 +50,7 @@
       purescript-overlay,
       nixos-raspberrypi,
       nixos-hardware,
+      filebort,
     }:
     let
       lib = nixpkgs.lib;
@@ -139,8 +152,8 @@
       };
 
       # The catalog on a machine that is not a player, with its own
-      # PostgreSQL, a pace, hours and a fetch command: every option of
-      # nix/module/catalog.nix, evaluated to a system.
+      # PostgreSQL, a pace, hours and a fetch command: filebort's music
+      # half as this flake passes it on, evaluated to a system.
       rehearsalCatalog = lib.nixosSystem {
         system = "x86_64-linux";
         modules = [
@@ -153,7 +166,7 @@
             };
             boot.loader.grub.enable = false;
             system.stateVersion = "26.11";
-            services.nixtune-catalog = {
+            services.filebort.music = {
               enable = true;
               roots = [
                 "/srv/music"
@@ -318,11 +331,12 @@
       nixosModules = {
         default = ./nix/module;
         nixtune = self.nixosModules.default;
-        # services.nixtune-catalog: the music library as a PostgreSQL
-        # database (nix/module/catalog.nix). Its own module, for the
-        # player or for any other machine that can read the library; it
-        # does not need services.nixtune.
-        catalog = ./nix/module/catalog.nix;
+        # services.filebort.music: the music library as a PostgreSQL
+        # database. filebort's module, passed on, for the player or for
+        # any other machine that can read the library; it does not need
+        # services.nixtune. The same module has services.filebort.video
+        # for movies and TV, which stays off unless a host turns it on.
+        catalog = filebort.nixosModules.default;
       }
       // raspberryPi;
 
@@ -330,7 +344,6 @@
         nixtune-web = pkgs.callPackage ./packages/nixtune-web { };
         nixtune-deck = pkgs.callPackage ./packages/nixtune-deck { };
         nixtune-room = pkgs.callPackage ./packages/nixtune-room { };
-        nixtune-catalog = pkgs.callPackage ./packages/nixtune-catalog { };
         sendspin = pkgs.callPackage ./packages/sendspin { };
         shairport-sync = pkgs.callPackage ./packages/shairport-sync { };
         upmpdcli = pkgs.callPackage ./packages/upmpdcli.nix { };
@@ -358,7 +371,6 @@
             nixtune-web
             nixtune-deck
             nixtune-room
-            nixtune-catalog
             sendspin
             shairport-sync
             ;

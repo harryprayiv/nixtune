@@ -395,8 +395,9 @@ in
         default = null;
         example = "http://192.168.8.107:8611";
         description = ''
-          Where nixtune-catalog's api answers
-          (services.nixtune-catalog.api, nix/module/catalog.nix), as
+          Where the catalog's api answers (services.filebort.music.api,
+          filebort's module, which this flake passes on as
+          nixosModules.catalog), as
           http://host:port with no path, or null when no machine keeps a
           catalog for this library. The catalog must read the same
           library as this player, from the same root: the page asks it
