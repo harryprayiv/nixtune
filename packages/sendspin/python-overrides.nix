@@ -13,7 +13,7 @@
 # format or the player's state files (KnownIssue
 # player_store_is_private_format).
 { fetchFromGitHub }:
-_pyFinal: pyPrev: {
+pyFinal: pyPrev: {
   aiosendspin = pyPrev.aiosendspin.overridePythonAttrs (_: {
     version = "10.2.2";
     src = fetchFromGitHub {
@@ -22,6 +22,22 @@ _pyFinal: pyPrev: {
       tag = "10.2.2";
       hash = "sha256-Y8DXmuoQHXA3dtnQVGjp0sQX3R4NYjQVU2JtpsorqRQ=";
     };
+    # The dependencies of this release, from its own pyproject.toml, and
+    # not those of whichever release the host's nixpkgs carries. This
+    # override changes the source only, so a nixpkgs whose aiosendspin is
+    # older than the release that began to need orjson built 10.2.2 with
+    # the older list, and the build stopped at "orjson not installed".
+    # When version changes, read the new tag's [project] dependencies and
+    # make this list match.
+    dependencies = with pyFinal; [
+      aiohttp
+      cpace
+      cryptography
+      mashumaro
+      noiseprotocol
+      orjson
+      zeroconf
+    ];
   });
 
   sendspin = pyPrev.sendspin.overridePythonAttrs (old: {
