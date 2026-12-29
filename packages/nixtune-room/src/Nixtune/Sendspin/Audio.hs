@@ -1,7 +1,8 @@
 -- | The arithmetic of the audio stream, kept pure: which PCM format a
 -- player gets, packing the room's samples for it, when each chunk plays,
--- the group's send-ahead, the player's buffer accounting, and the click
--- track of a calibration.
+-- the group's send-ahead, the player's buffer accounting, the click
+-- track of a calibration, and keeping a renderer's sound in step with
+-- the server's clock.
 --
 -- Times are microseconds on the server's monotonic clock.
 module Nixtune.Sendspin.Audio
@@ -28,6 +29,13 @@ module Nixtune.Sendspin.Audio
   , clickSample
   , clickChunk
   , bedSample
+  , Steering (..)
+  , unsteered
+  , Nudge (..)
+  , steer
+  , nudge
+  , steerGain
+  , steerLimit
   )
 where
 
@@ -37,7 +45,7 @@ import Data.ByteString.Internal qualified as Internal
 import Data.ByteString.Unsafe (unsafeIndex)
 import Data.Foldable (find)
 import Data.Bits (shiftL, shiftR, xor, (.&.), (.|.))
-import Data.Int (Int64, Int8)
+import Data.Int (Int16, Int32, Int64, Int8)
 import Data.Sequence (Seq, ViewL (..), viewl, (|>))
 import Data.Sequence qualified as Seq
 import Data.Text (Text)
@@ -293,3 +301,103 @@ clickChunk f ts frames lead =
     -- Half of full scale: loud enough to place by ear at a room's usual
     -- level, with room to spare.
     peak = if pcmBits f == 24 then 4194303 else 16383 :: Double
+
+
+-- ---------------------------------------------------------------------
+-- A renderer's sound on the server's clock
+-- ---------------------------------------------------------------------
+--
+-- The room's own music is paced by the server's clock: the deck writes
+-- it by that clock and the timeline counts its frames. A renderer's
+-- sound (AirPlay, through shairport-sync's pipe) is paced by the
+-- sender's clock, which runs a few parts in a hundred thousand fast or
+-- slow of this machine's. Counted frame for frame onto the timeline,
+-- that drift moves what the rooms play away from what the sender means
+-- them to: a tenth of a second or more in an hour, and when the sender
+-- is the slow one the timeline falls behind and has to be started
+-- again, which is a hole in the sound. So the stream is steered: a
+-- frame is taken out or put in now and then, about as often as the two
+-- clocks differ by one, which is the correction every player in the
+-- group already makes for its own card (M4 in
+-- nixtune-multiroom.allium). The rooms stay in time with each other
+-- either way, since they all play the same stamped frames.
+
+-- | What steering remembers between chunks.
+data Steering = Steering
+  { steerError :: Double
+  -- ^ How far later than wanted the stream's end is stamped, in
+  -- microseconds, smoothed over about a second: above zero when the
+  -- renderer has delivered more sound than the time that has passed.
+  , steerOwed :: Double
+  -- ^ Frames owed to the correction: when it passes one, a frame is
+  -- taken out; when it passes one below zero, a frame is put in.
+  }
+  deriving stock (Eq, Show)
+
+unsteered :: Steering
+unsteered = Steering 0 0
+
+-- | What is done to one chunk.
+data Nudge
+  = Keep
+  | -- | One frame fewer: the renderer runs fast.
+    Drop
+  | -- | One frame more: the renderer runs slow.
+    Insert
+  deriving stock (Eq, Show)
+
+-- | How hard the stream is steered, in parts per million of rate for
+-- each microsecond of error: 20 ppm for a millisecond. Against a drift
+-- of 50 ppm the error settles at two and a half milliseconds, in about
+-- a minute.
+steerGain :: Double
+steerGain = 0.02
+
+-- | The most the stream's rate is ever changed by, in parts per
+-- million: one frame in two thousand.
+steerLimit :: Double
+steerLimit = 500
+
+-- | One chunk's turn: the error measured now, in microseconds, the
+-- chunk's frames, and what to do with it.
+steer :: Int64 -> Int -> Steering -> (Nudge, Steering)
+steer measured frames st
+  | owed >= 1 = (Drop, Steering err (owed - 1))
+  | owed <= -1 = (Insert, Steering err (owed + 1))
+  | otherwise = (Keep, Steering err owed)
+  where
+    err = steerError st + 0.02 * (fromIntegral measured - steerError st)
+    ppm = max (negate steerLimit) (min steerLimit (steerGain * err))
+    owed = steerOwed st + ppm * fromIntegral frames / 1000000
+
+-- | A chunk of whole frames with one frame taken out of its middle or
+-- put into it. Channels, the bytes of one sample (2 or 4, signed,
+-- little-endian), and the chunk. A frame put in is half way between
+-- its neighbours; where a frame is taken out, the one before it
+-- becomes half way between itself and the one that went, so neither
+-- change is a step in the waveform. A chunk too short to have a
+-- middle is left as it is.
+nudge :: Int -> Int -> Nudge -> ByteString -> ByteString
+nudge channels width how input = case how of
+  Keep -> input
+  _ | frames < 4 -> input
+  Drop ->
+    ByteString.concat [ByteString.take ((mid - 1) * fb) input, between (mid - 1) mid, ByteString.drop ((mid + 1) * fb) input]
+  Insert ->
+    ByteString.concat [ByteString.take (mid * fb) input, between (mid - 1) mid, ByteString.drop (mid * fb) input]
+  where
+    fb = channels * width
+    frames = ByteString.length input `div` fb
+    mid = frames `div` 2
+    -- The frame half way between two frames of the chunk.
+    between a b =
+      ByteString.pack
+        (concat [write ((sampleAt (a * fb + c * width) + sampleAt (b * fb + c * width)) `div` 2) | c <- [0 .. channels - 1]])
+    sampleAt :: Int -> Int
+    sampleAt at
+      | width == 2 = fromIntegral (fromIntegral (word at) :: Int16)
+      | otherwise = fromIntegral (fromIntegral (word at) :: Int32)
+    word :: Int -> Word32
+    word at = foldr (\b acc -> acc `shiftL` 8 .|. fromIntegral (unsafeIndex input (at + b))) 0 [0 .. width - 1]
+    write :: Int -> [Word8]
+    write n = [fromIntegral (n `shiftR` (8 * b)) | b <- [0 .. width - 1]]

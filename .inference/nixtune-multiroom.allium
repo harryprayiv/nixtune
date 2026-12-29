@@ -61,6 +61,54 @@
 -- this file first described, by MPD's two outputs, and has no level in a
 -- group unless its card has a control.
 --
+-- ZONES, 2026-12-27 (M21 to M23, built; not yet run on the rooms). Asked
+-- for as "rooms like Sonos zones": rooms that are declared to play
+-- together, show as one listing, share content and a volume, keep a
+-- trim each, come back together after a restart, and can be grouped
+-- with each other; and because AirPlay sent to a room played in that
+-- room only.
+--   * A zone is DECLARED (multiroom.zones, the same on every room): a
+--     leader and the rooms that follow it. Nothing forms it and nothing
+--     stores it. A room of a zone probes its zone's leader at every
+--     tick and follows what the leader plays (rule
+--     ZoneFollowerReconciles), so a zone comes together at boot and
+--     again after any restart, with nobody asking. M2 stands: no fact
+--     has two writers.
+--   * One fact is kept across restarts, by the room it is about:
+--     whether it stands apart from its zone (rules ZoneLeft,
+--     ZoneRejoined). A leader that stands apart has split its zone.
+--   * A room whose speaker is its zone's is not a request's to send
+--     elsewhere (refused in_zone). A zone goes where its leader goes:
+--     grouping a zone with a room or with another zone is a request to
+--     its leader, and its followers follow what the leader follows.
+--   * A zone's leader with AirPlay 2 runs a second AirPlay receiver
+--     under the zone's name (nix/module/zone-airplay.nix). Its sound
+--     goes onto the leader's stream in the place of the leader's music
+--     (rule RendererStarts) and plays in every room of the zone, in
+--     time, each at its own level. A room's own receiver is as it was.
+--   * On the page a zone is one frame with one fader, which is the
+--     master's arithmetic over the rooms standing in the zone (rule
+--     ZoneFaderMoves); each room's own fader is its trim.
+-- Tested in nixtune-room's suite (the coordinator's rules in scenarios
+-- and in random runs with a zone, two real daemons coming together,
+-- splitting and rejoining, the real server reading a renderer's pipe,
+-- the steering arithmetic), in the page's Core cases, by evaluating a
+-- zone's leader and a follower to systems, and by driving the page in a
+-- browser against three pretend rooms. NOT RUN: the zones VM rehearsal
+-- (nix/tests/zones.nix, written and evaluated), and nothing on real
+-- rooms, so no AirPlay sender has yet seen the zone's receiver
+-- (KnownIssue zone_airplay_unheard).
+-- 2026-12-28: carried onto the mixer branch (09caa89, where the catalog
+-- is filebort's and nixtune-room, the multiroom module and the Rooms
+-- view are as they were on main). Run again there: nixtune-room's suite
+-- (202 examples, 1000 cases a property), the page's Core cases (183,
+-- six of them for zones), the evaluation of checks zones,
+-- rehearsal-zone, multiroom, rehearsal-multiroom and rehearsal-catalog,
+-- and the page in a browser in the five scenes and at phone width. The
+-- zone's receiver module was renamed from zones.nix to zone-airplay.nix
+-- so that it does not share a name with its rehearsal. Still NOT RUN:
+-- any Nix build, the VM rehearsal, a real sender, real rooms.
+--
 -- STATUS, 2026-11-01: DRAFT, nothing built. The basis for a new branch
 -- of ~/git/nixtune. Decided in two rounds of questions today:
 --   transport Sendspin, server written in Haskell (M1);
@@ -280,6 +328,21 @@
 -- Bluetooth) sits on top of a room's intent without changing it. When it
 -- ends, the room is put back exactly as it was.
 --
+-- A ZONE is a declaration over all of this and adds no new kind of
+-- state: a leader, which is a room like any other, and followers,
+-- whose intent is `following` because their own reconciliation keeps it
+-- so. A room of a zone is AT HOME when it is declared in the zone, is
+-- not its leader, has not been asked to stand apart, and its leader has
+-- not split the zone. A group of a zone is the ordinary group above:
+-- the leader is its source and the followers its audience.
+--
+-- A RENDERER FOR THE GROUP (a zone's AirPlay receiver) is the opposite
+-- of an interruption. It takes no card. Its sound replaces the room's
+-- own music on the room's stream, so `streaming` is true while it
+-- plays and the table below is read with the room's stream carrying
+-- the renderer's sound: the room's own speaker plays it from its own
+-- server, and so does its audience.
+--
 -- What feeds the DAC follows from intent, audience and interruption:
 --
 --   interrupted  intent     audience  DAC fed by                    bit-perfect
@@ -308,7 +371,9 @@
 --   M2. No group is stored. Each room writes only its own intent; each
 --       server knows only the players it holds. A group is derived by
 --       asking every room for its status. Nothing is elected or
---       replicated, because no fact has two writers.
+--       replicated, because no fact has two writers. A zone (M21) does
+--       not change this: it is declared, and what holds it together is
+--       each follower's own reconciliation.
 --   M3. Rooms reconcile. Each coordinator compares its intent with what
 --       is (which server holds its player, whether its source still
 --       exists, whether its source has moved) every
@@ -343,7 +408,10 @@
 --       paused. A source that reboots keeps its audience, because the
 --       followers did not reboot and their intent still names it; they
 --       ask it to hold them again when it returns, and fall back to own
---       only after config.orphan_timeout.
+--       only after config.orphan_timeout. AMENDED 2026-12-27 by M21 and
+--       M22: a room of a zone follows its leader again at its first
+--       tick after a reboot and is never orphaned from it, and whether
+--       a room stands apart from its zone is kept in /var/lib.
 --   M9. Two ways to take music to another room, the cheap one first.
 --       BRING: the destination follows the source and the origin goes
 --       silent; nothing is copied and nothing stops. MOVE: the
@@ -514,6 +582,83 @@
 --       overlays.sendspin applies the same file to every Python set for
 --       a machine that wants these versions outside nixtune.
 --
+--   M21. A zone is declared, and its followers keep themselves in it.
+--       multiroom.zones.<name> = { title; leader; rooms; airplay; } is
+--       the same attrset on every room, as peers is, and a room is in
+--       one zone at most. A coordinator is given only its own zone
+--       (room.json's `zone`). Chosen over storing zones at runtime,
+--       which would have needed a table every room writes and a way to
+--       settle two rooms that disagree, which is what M2 exists to
+--       avoid; and over a leader that gathers its followers, which
+--       would have one room writing another's intent (M3). The cost,
+--       accepted: changing which rooms are in a zone is a rebuild of
+--       every room, as changing peers is. What can be changed without
+--       one is whether a room stands in its zone (M22), from the page.
+--       Because following is the follower's own doing, the zone needs
+--       nothing at boot and nothing after a restart of either side: a
+--       follower that boots follows at its first tick, and one whose
+--       leader is away keeps looking for as long as it takes and is
+--       never orphaned (rule ListenerOrphaned does not apply at home).
+--       M8 is amended by that and by M22: intent still lives in /run,
+--       and a room of a zone still boots own and paused, for the one
+--       tick before it looks to its leader.
+--       A zone is silent while its leader is down. There is no second
+--       leader and no election: a room that should lead when the
+--       leader is away would be a fact with two writers again. Declare
+--       as leader a room that is wired and always on.
+--   M22. Standing apart is the room's own, and is kept. `zone leave`
+--       asked of a room takes its speaker back to its own queue and
+--       writes an empty file, apart, in the room's state directory
+--       (/var/lib/nixtune-room, the daemon's first state on disk);
+--       `zone rejoin` removes it. Asked of a zone's leader it splits
+--       the zone: the leader says apart in its status, its followers
+--       see that at their next probe and go back to themselves, and
+--       each is then a room like any other until the leader rejoins.
+--       Kept across restarts because a zone split for an evening by a
+--       room that then reboots would otherwise come back together in
+--       the middle of it. The file is the room's own fact, written
+--       only by the room's own coordinator (invariant SingleWriter).
+--   M23. A zone has an AirPlay receiver of its own, and AirPlay sent to
+--       it plays in every room of the zone. It is a second
+--       shairport-sync on the zone's leader, beside the room's own,
+--       named after the zone, which shairport-sync 5.6 documents
+--       (ADVANCED TOPICS/RunningMultipleInstances.md): an instance
+--       takes its AirPlay 2 identity and its NQPTP clock from its name,
+--       so the two differ in name and port and share one NQPTP (1.2.9
+--       in nixpkgs keeps a clock per client) and one Avahi. Chosen over
+--       making the room's one receiver play to the group whenever the
+--       room leads: that changes, by what else is going on, where the
+--       sound of a receiver named after a room is heard, and it takes
+--       away the receiver that plays in the one room. Two names say
+--       which is which, and the zone's is the one listing a zone is
+--       asked to be.
+--       The zone's instance has no card. Its back end is the pipe,
+--       written in the group's stream format (the AirPlay 2 build
+--       converts rate and depth), into a fifo the leader's Sendspin
+--       server reads. So the sound takes the path every group's sound
+--       takes, and each room's level is where it always is (M6); the
+--       sender's own volume is applied to the samples by shairport-sync
+--       ahead of that, since a pipe has no mixer.
+--       shairport-sync writes each frame to a pipe one second before it
+--       is to be heard (audio_backend_buffer_desired_length_in_seconds,
+--       set to 1.0). The server plays each frame the same second after
+--       it arrives (config.renderer_lead), or the group's send-ahead
+--       after if that is longer, so a video on the sender and the
+--       rooms stay together. The pipe is paced by the sender's clock
+--       and the timeline by the server's, which differ by a few parts
+--       in a hundred thousand: the server measures how far the stream's
+--       end is stamped from where the renderer's sound belongs and
+--       takes a frame out or puts one in, about as often as the two
+--       clocks differ by one (rule RendererSteered). Every room plays
+--       the same stamped frames, so the rooms stay in time with each
+--       other whatever the sender's clock does.
+--       AirPlay to the zone cuts in, with no fade, as AirPlay to a room
+--       does (nixtune.allium decision 48): the leader's music is cut
+--       with the Conductor's yield and every player's buffer cleared.
+--       Not built: a renderer for a group that is not a zone (a room's
+--       own receiver playing to rooms that follow it by request), and
+--       any renderer but AirPlay.
+--
 -- ============================================================================
 -- MODULE OPTIONS (services.nixtune.multiroom.*, nix/module/multiroom.nix)
 -- ============================================================================
@@ -583,6 +728,14 @@
 --                   44.1 kHz because most of the library is 44.1 kHz and
 --                   is then not resampled; 24 bits so 16-bit files pass
 --                   through unchanged. Streamed as PCM (M19).
+--   zones           attrset by zone name ([a-z][a-z0-9-]*) of { title;
+--                   leader; rooms; airplay = { enable; name; }; }, the
+--                   same on every room (M21). rooms is 2 to 16 keys of
+--                   peers, the leader among them; a room is in one zone
+--                   at most; title defaults to the name; airplay.enable
+--                   defaults to true and airplay.name to the title.
+--                   Asserted: names, rooms in peers, the leader a room
+--                   of the zone, the count, no room twice.
 --   library.writer  stage 5: the room that scans and publishes the
 --                   database.
 --   library.published  stage 5: path on the NAS mount for the published
@@ -613,6 +766,22 @@
 -- url }], roomPath, libraryWriter: Boolean, libraryId }, where libraryId
 -- is the library.export string database.nix already stamps. MOVE
 -- refuses a pair of rooms whose libraryId differs.
+--
+-- For zones the module also: writes room.json's `zone` (this room's:
+-- name, leader, rooms; or null) and `stateDir`; gives nixtune-room the
+-- StateDirectory nixtune-room and lists it in persistPaths; lists every
+-- zone in capabilities.json's multiroom.zones ({ name, title, leader,
+-- rooms, airplay: the receiver's name or null }); and, on a zone's
+-- leader that has renderers.airplay.enable with AirPlay 2 and the
+-- zone's airplay.enable, makes the fifo /run/nixtune-room/renderer,
+-- writes room.json's sendspin.renderer ({ fifo, leadMs }) and runs
+-- nixtune-zone-airplay.service (nix/module/zone-airplay.nix): the patched
+-- shairport-sync with its own configuration, the room's receiver's
+-- user, port 7001, classic AirPlay's UDP 6012 to 6021 and AirPlay 2's
+-- TCP and UDP 6232 to 6263, each the next after the room's own, opened
+-- in the firewall. Its before-play and after-play hooks run
+-- `nixtune-room ctl renderer-starts airplay` and `renderer-ends
+-- airplay`. The two receivers' names must differ (asserted).
 
 ------------------------------------------------------------
 -- Given
@@ -686,8 +855,19 @@ value RoomStatus {
     path: AudioPath
     interrupted_by: String?
     focus: String?
+    apart: Boolean
+    rendering: Interrupter?
     library_id: String
     database_version: Timestamp?
+}
+
+-- Rooms declared to play together (M21). The same on every room.
+value Zone {
+    name: String
+    title: String
+    leader: Room
+    rooms: Set<Room>
+    airplay_name: String?
 }
 
 value Group {
@@ -735,6 +915,9 @@ enum RefusalReason {
     player_unpaired
     not_in_group
     interrupted
+    in_zone
+    no_zone
+    renderer_playing
 }
 
 ------------------------------------------------------------
@@ -884,6 +1067,10 @@ contract Coordinator {
     calibrate: (focus: String, room: String, travel: Duration) -> Outcome
     calibrate_off: () -> Outcome
     clock: () -> Timestamp
+    zone_leave: () -> Outcome
+    zone_rejoin: () -> Outcome
+    renderer_starts: (by: Interrupter) -> Outcome
+    renderer_ends: (by: Interrupter) -> Outcome
 
     @invariant SingleWriter
         -- Only room r's coordinator writes r.intent, r.source,
@@ -924,6 +1111,15 @@ contract Coordinator {
         --   subscribe         -> a status line now, then one per change
         --   player-output opening | player-output closed
         --                     -> ok (the player's hooks, control socket only)
+        --   zone leave | zone rejoin
+        --                     -> ok | refused no-zone
+        --   renderer-starts <by> | renderer-ends <by>
+        --                     -> ok | refused <reason> (a renderer's
+        --                        hooks, control socket only: over the
+        --                        websocket they are answered `error`)
+        -- and the status line ends apart=yes|no rendering=<by>|-, which
+        -- a room built before zones does not send and is read as no
+        -- and none.
         -- with "-" for an empty value and <by> one of airplay, upnp,
         -- foreign-sendspin. Served by nixtune-room itself as a websocket
         -- on 127.0.0.1:8605 behind nginx /room, the same reach as the
@@ -963,6 +1159,11 @@ entity Room {
     database_version: Timestamp?
     source_unreachable_since: Timestamp?
     audience_empty_since: Timestamp?
+    zone: Zone?
+    apart: Boolean
+    leader_apart: Boolean
+    rendering: Interrupter?
+    render_resume: Boolean
 
     invariant SourceOnlyWhenFollowing {
         (intent = following) = (source != null)
@@ -993,6 +1194,16 @@ entity Room {
 
     invariant FocusIsAMember {
         focus != null implies focus in DerivedGroup(this).members
+    }
+
+    invariant ApartOnlyInAZone {
+        apart implies zone != null
+    }
+
+    invariant RenderingRoomLeads {
+        -- A renderer plays to this room's own group, so the room is not
+        -- in another's while it does.
+        rendering != null implies intent != following
     }
 }
 
@@ -1049,6 +1260,34 @@ config {
     calibration_patience: Duration = 20.seconds
     click_period: Duration = 750.milliseconds
     handover_ramp: Duration = 40.milliseconds
+    zone_least_rooms: Integer = 2
+    zone_most_rooms: Integer = 16
+    renderer_lead: Duration = 1.seconds
+    steer_gain_ppm_per_ms: Integer = 20
+    steer_limit_ppm: Integer = 500
+    steer_behind: Duration = 40.milliseconds
+    steer_ahead: Duration = 150.milliseconds
+}
+
+default KnownIssue zone_airplay_unheard = {
+    name: "a zone's AirPlay receiver has not been seen or played to by a sender",
+    status: open,
+    effect: "BUILT 2026-12-27 with no room and no AirPlay sender to hand. What is known: shairport-sync 5.6.3's documentation of a second AirPlay 2 instance and its pipe back end (read in its source), NQPTP 1.2.9 keeping a clock per client (read in its source), the receiver's unit and configuration as they evaluate, and the path from the pipe to the players' queues (nixtune-room's suite, with the real server and no player). What is not: that an iPhone lists the zone's receiver beside the room's and plays to it; that the leader's own speaker joins within a second when the zone's AirPlay starts on a leader that was playing to nobody; how a video on the sender sits against the rooms; and that the steering is unheard",
+    closes_when: "AirPlay is sent to a zone's receiver from an iPhone with the zone whole: it plays in every room, in time, the sender's volume turns the zone down, a pause stops it, the leader's music comes back after, and the leader's journal shows no 'chunk was dropped'. Then the same with a video playing on the sender"
+}
+
+default KnownIssue zone_fader_is_the_pages = {
+    name: "a zone's volume is a fader on the page, not a level any room holds",
+    status: open,
+    effect: "the zone's fader moves every room standing in the zone by asking each room's deck (rule ZoneFaderMoves), as the master does. A level set any other way, by Home Assistant or setvol through one room's Conductor, moves that room only",
+    closes_when: "a room's coordinator takes a level for its zone and passes it on, if that is wanted; until then the page is where a zone is turned up and down"
+}
+
+default KnownIssue zone_waits_on_its_leader = {
+    name: "a zone is silent while its leader is down",
+    status: open,
+    effect: "its followers keep their place and look for the leader every reconcile interval, playing nothing meanwhile (M21). A follower can be taken out of the zone from its own page and played alone",
+    closes_when: "accepted as the price of no election; revisit if a leader proves unreliable, by declaring another room as leader"
 }
 
 default KnownIssue level_control_unheard = {
@@ -1266,6 +1505,10 @@ rule FollowRequested {
             Reply(refused, self)
         else if room.path = interrupted:
             Reply(refused, interrupted)
+        else if AtHome(room):
+            Reply(refused, in_zone)
+        else if room.rendering != null:
+            Reply(refused, renderer_playing)
         else if not Reachable(t):
             Reply(refused, source_unreachable)
         else:
@@ -1320,6 +1563,7 @@ rule LeadChangesHands {
 rule OwnRequested {
     when: CoordinatorReceives(room, own)
     requires: room.path != interrupted
+    requires: not AtHome(room)
     ensures:
         room.intent = own
         room.source = null
@@ -1348,6 +1592,7 @@ rule OwnRequested {
 rule SilenceRequested {
     when: CoordinatorReceives(room, silence)
     requires: room.path != interrupted
+    requires: not AtHome(room)
     ensures:
         if (room.audience + room.suspended).count > 0:
             room.intent = silent
@@ -1872,6 +2117,7 @@ rule FollowerReconciles {
 rule ListenerOrphaned {
     when: room: Room.source_unreachable_since + config.orphan_timeout <= now
     requires: room.intent = following
+    requires: not AtHome(room)
     ensures:
         room.source_unreachable_since = null
         room.intent = own
@@ -1889,7 +2135,122 @@ rule ListenerOrphaned {
 
     @guidance
         -- Reachable means the source's coordinator answers status. The
-        -- room returns to its own queue, paused.
+        -- room returns to its own queue, paused. Not for a room at
+        -- home in its zone, which waits for its leader for as long as
+        -- it takes (M21).
+}
+
+------------------------------------------------------------
+-- Rules: zones (M21, M22)
+------------------------------------------------------------
+
+-- AtHome(room): room.zone != null and room.zone.leader != room and not
+-- room.apart and not room.leader_apart. Such a room's speaker is its
+-- zone's. own and silence asked of it are refused in_zone, as follow is
+-- (rules FollowRequested, OwnRequested, SilenceRequested): what it plays
+-- is decided by the rule below and by nothing else.
+
+rule ZoneFollowerReconciles {
+    when: every config.reconcile_interval for room: Room where zone != null and not apart and path != interrupted
+    let l = room.zone.leader
+    let wanted = if l.status.intent = following and l.status.source in room.peers then Room{name: l.status.source} else l
+    requires: l != room
+    requires: Reachable(l)
+    ensures:
+        room.leader_apart = l.status.apart
+        if l.status.apart:
+            if WasAtHome(room) and room.intent = following:
+                room.intent = own
+                room.source = null
+        else if wanted = room:
+            -- The leader follows this room: it leads its zone for now.
+            if room.intent = following:
+                room.intent = own
+                room.source = null
+        else if room.source != wanted and room.rendering = null:
+            FollowsByItself(room, wanted)
+        else if room.name not in l.status.audience and wanted = l:
+            CoordinatorReceives(l, hold, room.name)
+        RoomStatusChanged(room: room)
+
+    @guidance
+        -- This is FollowerReconciles with one more question asked of
+        -- the probe: not only "does my source still hold me" but "where
+        -- does my zone's leader say the zone is". The leader says it in
+        -- the status it already sends: `apart`, and the `source` it
+        -- follows. So:
+        --   the leader plays its own queue   the room follows the leader
+        --   the leader follows room X        the room follows X too: the
+        --                                    zone was grouped with X
+        --   the leader follows this room     this room plays its own
+        --                                    queue, and leads the zone
+        --   the leader stands apart          the zone is split; a room
+        --                                    that was at home goes back
+        --                                    to its own queue
+        -- FollowsByItself is FollowRequested's change with nobody owed
+        -- an answer. If the hold is refused the room is back on its own
+        -- queue and tries again at the next probe. A leader that does
+        -- not answer changes nothing.
+        -- The probe is every tick whatever the room is doing, and one
+        -- is sent as the daemon starts, so a room that boots is in its
+        -- zone within a tick, and a zone that was split and put
+        -- together again re-forms without a press on each room.
+        -- A room on its own while its leader stands apart is a room
+        -- like any other, and one a page has since sent to follow some
+        -- room stays there until the leader rejoins: only a room that
+        -- was at home until this probe is sent back to itself
+        -- (WasAtHome).
+        -- While the room is interrupted nothing is probed; it is put
+        -- back by InterruptionEnds and corrected at the tick after.
+}
+
+rule ZoneLeft {
+    when: CoordinatorReceives(room, zone_leave)
+    ensures:
+        if room.zone = null:
+            Reply(refused, no_zone)
+        else:
+            if AtHome(room) and room.intent = following:
+                room.intent = own
+                room.source = null
+            room.apart = true
+            room.leader_apart = false
+            ApartKept(room, true)
+            Reply(done)
+            RoomStatusChanged(room: room)
+
+    @guidance
+        -- The room's speaker is its own again, on its own queue, paused
+        -- where that was. While an interruption has the speaker
+        -- nothing moves: what the room goes back to is changed to own,
+        -- and the leader, which was keeping a place for it, is asked
+        -- to let it go.
+        -- Asked of a zone's leader, nothing else changes for the
+        -- leader: it goes on feeding whoever is still there, and its
+        -- followers leave at their next probe (rule
+        -- ZoneFollowerReconciles), a reconcile interval at most.
+        -- ApartKept writes or removes the empty file `apart` in the
+        -- room's state directory. The daemon reads it once, as it
+        -- starts. A write that fails is journalled and the room is
+        -- apart for as long as it runs.
+}
+
+rule ZoneRejoined {
+    when: CoordinatorReceives(room, zone_rejoin)
+    ensures:
+        if room.zone = null:
+            Reply(refused, no_zone)
+        else:
+            room.apart = false
+            room.leader_apart = false
+            ApartKept(room, false)
+            Reply(done)
+            RoomStatusChanged(room: room)
+
+    @guidance
+        -- A follower probes its leader in the same step, and is home at
+        -- the answer. A leader that rejoins is seen by its followers at
+        -- their next probe.
 }
 
 ------------------------------------------------------------
@@ -1979,6 +2340,124 @@ rule InterruptionEnds {
         -- player that becomes unavailable (move it to a solo group, do
         -- not rejoin it automatically): the rejoin is an explicit hold
         -- request from the room's own coordinator, which the spec allows.
+        -- With a renderer playing to the room's group (rule
+        -- RendererStarts) the room's music is not resumed here: it is
+        -- owed to the renderer, and plays when that stops.
+}
+
+------------------------------------------------------------
+-- Rules: a renderer for the group (M23)
+------------------------------------------------------------
+
+rule RendererStarts {
+    when: CoordinatorReceives(room, renderer_starts, by)
+    ensures:
+        if AtHome(room):
+            Reply(refused, in_zone)
+        else if room.rendering != null and room.rendering != by:
+            Reply(refused, busy)
+        else:
+            if room.intent = following:
+                room.intent = own
+                room.source = null
+            room.render_resume = room.mpd_playing
+            if room.mpd_playing:
+                -- effect YieldMpd: a cut with no fade.
+                room.mpd_playing = false
+            room.rendering = by
+            SendspinServerCarriesRenderer(room, true)
+            Reply(done)
+            RoomStatusChanged(room: room)
+
+    @guidance
+        -- From the zone's receiver's before-play hook, on the control
+        -- socket, which only the room's own services reach. Over the
+        -- websocket it is no request, so no page or peer can cut a
+        -- room's music by claiming to be one.
+        -- While a renderer plays, the room's stream is on whoever is
+        -- listening: an audience or none. With none (a zone's leader
+        -- whose followers are away) the room moves to its own server
+        -- as a source does when its first follower arrives (rule
+        -- SwitchToOwnServer, or DeckRoutes on a room whose deck
+        -- carries the sound), and its own speaker plays the renderer
+        -- from the stream. The reply does not wait for that: the hook
+        -- is answered as soon as the music is cut and the server told
+        -- (HooksAnswerFast).
+        -- A leader that had followed another room leaves it for this,
+        -- and its zone comes back with it (rule
+        -- ZoneFollowerReconciles). A follow still waiting on its source
+        -- is abandoned.
+        -- Asked again for the renderer already playing, it is answered
+        -- done and changes nothing.
+}
+
+rule RendererEnds {
+    when: CoordinatorReceives(room, renderer_ends, by)
+    requires: room.rendering = by
+    ensures:
+        room.rendering = null
+        SendspinServerCarriesRenderer(room, false)
+        if room.render_resume:
+            if room.path = interrupted:
+                room.resumption.mpd_was_playing = true
+            else:
+                room.mpd_playing = true
+        Reply(done)
+        RoomStatusChanged(room: room)
+
+    @guidance
+        -- The stream is the room's own again, and a room that was
+        -- feeding nobody else goes back to the direct path at once,
+        -- with no audience grace: its player is hushed and let go and
+        -- the card is the deck's (rules HushBeforeRelease, DeckRoutes).
+        -- The music resumes with an ordinary play, which fades in.
+}
+
+rule RendererWins {
+    when: MpdStateChanges(room, paused, playing)
+    requires: room.rendering != null
+    ensures: room.mpd_playing = false
+
+    @guidance
+        -- The room's own music started under a renderer, from a page or
+        -- any MPD client, would run on unheard, since the stream is the
+        -- renderer's. It is paused again where it is.
+}
+
+rule RendererSteered {
+    when: RendererWrites(room, frames)
+    requires: room.rendering != null
+    let ahead = LongerOf(config.renderer_lead, SendAhead(room))
+    let error = StreamEnd(room) - (ServerNow(room) + ahead)
+    ensures:
+        if error + config.steer_behind < 0.seconds or error > config.steer_ahead:
+            SendspinServerClears(room)
+            TimelineRestarts(room)
+        else:
+            FramesStamped(room, Steered(frames, error))
+
+    @guidance
+        -- The server reads the renderer's pipe for as long as it runs,
+        -- whether or not the stream is the renderer's, so the renderer
+        -- never blocks on it; what arrives while the stream is the
+        -- room's own is dropped.
+        -- error is how far later than wanted the end of what has been
+        -- read is stamped: above zero when the renderer has delivered
+        -- more sound than the time that has passed. It is smoothed
+        -- over about a second, and the stream's rate is changed by
+        -- config.steer_gain_ppm_per_ms of it, never by more than
+        -- config.steer_limit_ppm: when the frames owed to that pass
+        -- one, a frame is taken out of the middle of a 20 ms chunk, or
+        -- put in. A frame put in is half way between its neighbours,
+        -- and where one is taken out the frame before it becomes half
+        -- way to the one that went, so neither is a step in the
+        -- waveform. Against a drift of 50 ppm the error settles at
+        -- 2.5 ms in about a minute, at a frame or two a second.
+        -- Starting and ending clear every player's buffer, so AirPlay
+        -- cuts in and out at once. After 150 ms with nothing written
+        -- the next sound is steered from scratch.
+        -- The click track of a calibration takes the stream from a
+        -- renderer as it does from the music.
 }
 
 ------------------------------------------------------------
@@ -2128,6 +2607,41 @@ rule PageControlsSource {
         -- M12) and adds go to the source by URI.
 }
 
+rule ZoneFaderMoves {
+    when: ZoneFaderMoves(page, zone, to)
+    let standing = StandingIn(zone)
+    ensures:
+        for r in standing:
+            LevelAsked(r, r.level_at_hold * to / LoudestAtHold(standing))
+
+    @guidance
+        -- A zone's one volume. StandingIn(zone) is the zone's leader
+        -- and the rooms at home in it. It is rule
+        -- MasterIsTheLoudestRoom over those rooms, whatever they are
+        -- playing and whichever room the page is in: the loudest of
+        -- them shown again, and a move of it the same number of
+        -- decibels for each.
+        -- Each room's own fader, beside it in the zone's frame, is that
+        -- room's trim. A room standing apart is not moved, and a zone
+        -- that is split has no fader. It is the page's, like the
+        -- master (KnownIssue zone_fader_is_the_pages).
+}
+
+rule PageAsksTheLeader {
+    when: PageMoves(client, room, request)
+    let head = if AtHome(room) then room.zone.leader else room
+    ensures: CoordinatorReceives(head, request)
+
+    @guidance
+        -- A zone goes where its leader goes. A press that would send a
+        -- room of a zone to follow another room (Follow, Bring here,
+        -- Lead all) is sent to the zone's leader, once for the zone,
+        -- and the zone's followers follow. "Lead zone" on a follower's
+        -- strip asks the leader to follow that room, which then plays
+        -- its own queue to the zone until the leader is asked to lead
+        -- again (Leave, or Release, on the leader's strip).
+}
+
 -- NOT BUILT. What is built is a fader for each room on the rooms panel, each to
 -- its own room's deck (surface RoomsPanel).
 rule PageSetsGroupVolume {
@@ -2207,6 +2721,29 @@ invariant OneLibraryWriter {
     Count(r in Rooms where library_writer) = 1
 }
 
+invariant ZonesAreDisjoint {
+    -- M21: asserted by the module.
+    for a in Zones:
+        for b in Zones where b != a:
+            for r in a.rooms:
+                r not in b.rooms
+}
+
+invariant ZoneNeedsNobody {
+    -- M21: with every room of a zone up, none apart and none
+    -- interrupted, the zone is together within a reconcile interval of
+    -- the last of them starting, and no request was made.
+    for z in Zones where AllUp(z) and NoneApart(z) and NoneInterrupted(z):
+        for r in z.rooms where r != z.leader:
+            Eventually(r.intent = following)
+}
+
+invariant ApartOutlastsARestart {
+    -- M22.
+    for r in Rooms:
+        AfterRestart(r).apart = BeforeRestart(r).apart
+}
+
 invariant MultiroomOffChangesNothing {
     for r in Rooms where not multiroom.enable:
         Closure(r) = Closure(r with multiroom removed)
@@ -2252,6 +2789,23 @@ actor PeerRoom {
 -- NOT BUILT: Move, and a group volume that moves every member at once.
 -- The coordinator's wire (Nixtune.Room.Wire) has no move_from or
 -- hand_over yet.
+-- ZONES, BUILT 2026-12-27 (capabilities.json's multiroom.zones). The
+-- rooms of a zone are drawn in one frame, the leader's strip first,
+-- behind a strip of the zone's own: its title, Zone or Split, an
+-- airplay tag while its receiver plays, its fader (rule
+-- ZoneFaderMoves), the rooms standing in it, a sentence saying what it
+-- is playing, and Split (two presses: `zone leave` to its leader) or
+-- Re-form (`zone rejoin` to its leader). The strip of a room at home
+-- has Lead zone, the focus buttons and Leave zone (two presses) and
+-- nothing else, since it refuses the rest; the strip of a room standing
+-- apart has every button of a room and Rejoin zone. Follow and Lead all
+-- from a room at home are sent to its zone's leader, and Bring here is
+-- not offered there (rule PageAsksTheLeader). The zone with this room in
+-- it is drawn first, then the other zones by title, then the rooms in
+-- no zone. Driven in a browser against three pretend rooms, with the
+-- zone whole, split, with a room apart, grouped with a room outside it
+-- and playing its AirPlay, at desktop and phone widths; not yet used on
+-- the rooms.
 surface RoomsPanel {
     facing host: Host
 
@@ -2276,6 +2830,9 @@ surface RoomsPanel {
         UnpinFocus()
         GroupVolume(step: Integer)
         Calibrate(focus: host.served_by, room: Room, travel: Duration)
+        ZoneLeave(room: Room)
+        ZoneRejoin(room: Room)
+        ZoneFader(zone: Zone, to: Integer)
 
     @guidance
         -- One row per room, followers drawn under their source so groups
@@ -2304,6 +2861,8 @@ surface RoomProtocol {
         calibrate(focus: String, room: String, travel: Duration)
         calibrate_off()
         clock()
+        zone_leave()
+        zone_rejoin()
 
     contracts:
         Coordinator
@@ -2360,6 +2919,24 @@ surface RoomProtocol {
 --     not start;
 --   the writer publishes, a reader adopts only while idle;
 --   a room with multiroom off builds the same closure as today.
+--
+-- ZonesRehearsal (nix/tests/zones.nix, checks.x86_64-linux.zones;
+-- WRITTEN AND EVALUATED 2026-12-27, NOT YET RUN): the same two VMs
+-- declared as one zone that the lab leads. Cases: the kitchen comes
+-- into the zone by itself and PCM reaches both players; own, silence
+-- and follow asked of the kitchen are refused in-zone; the kitchen is
+-- back after its coordinator restarts and is held again after the
+-- leader's does; asked to stand apart it is direct, keeps that through
+-- a restart, and rejoins when asked; the leader standing apart splits
+-- the zone and its return re-forms it; and a renderer for the group,
+-- stood in for by a tone written to the leader's pipe at the pace of
+-- real time (the VMs have no card for AirPlay, so the leader reads the
+-- pipe by multiroom.rendererPipe), pauses the leader's MPD, plays for
+-- twenty seconds with no chunk dropped, and gives the stream back with
+-- MPD playing. checks.x86_64-linux.rehearsal-zone builds a zone's
+-- leader with a USB DAC and AirPlay 2, which is where the zone's
+-- receiver, its pipe and its ports are evaluated.
+--
 -- Runs under `nix flake check` beside checks.rehearsal. A conformance
 -- run of nixtune-room against aiosendspin's reference client and against
 -- sendspin-rs's player example belongs here too, so the server is
@@ -2383,7 +2960,9 @@ deferred Multiroom.native_rate       -- per-track formats, which needs MPD to si
 deferred Multiroom.mic_calibration   -- acoustics measured by a microphone instead of by ear
 deferred Multiroom.focus_follows_listener -- focus moved by page touch or presence instead of pinning
 deferred Sendspin.code_pairing       -- CPace pairing for devices without provisioned keys
-deferred Multiroom.renderer_to_group -- AirPlay or Bluetooth audio played to a whole group
+deferred Multiroom.renderer_to_group -- AirPlay to a zone is built (M23); a room's own receiver played to a group formed by request, and Bluetooth, are not
+deferred Multiroom.zone_level        -- a zone's volume held by the rooms, so Home Assistant can turn a zone up and down (KnownIssue zone_fader_is_the_pages)
+deferred Multiroom.zones_from_page   -- which rooms a zone has, changed without a rebuild (M21 says why not yet)
 deferred Nixtune.player              -- see: nixtune.allium
 deferred Nixtune.page                -- see: nixtune-page.allium
 
@@ -2394,6 +2973,8 @@ deferred Nixtune.page                -- see: nixtune-page.allium
 open question "1. The group stream format: 44100:24:2 (drafted) or 48000:24:2."
 open question "2. Whether a MOVE should first BRING the destination into the group and only then transfer, so the gap falls in a moment of the user's choosing."
 open question "3. Whether the NAS gets a second share for the published database and playlists, or they live as folders inside the music export."
-open question "4. Whether a room's intent should survive its own reboot (M8 drafts no)."
+open question "4. Whether a room's intent should survive its own reboot (M8 drafts no; for a room of a zone M21 answers it without storing the intent)."
 open question "5. When the microphone calibration comes (deferred Multiroom.mic_calibration): a USB microphone on one room, or a phone's microphone through the page, which needs the page served over HTTPS because browsers allow getUserMedia only in a secure context."
 open question "6. Whether nixtune-room stays on nixpkgs' Haskell set (stage 4) or moves to M17's static musl binary from haskell.nix. nixpkgs already carries every dependency for aarch64-linux in cache.nixos.org, so a Pi builds only nixtune-room itself, in minutes, and the attic can hold that one result; haskell.nix adds an input, a second GHC and its own cache, and pays off only for adopters off NixOS or without a builder."
+open question "7. Whether a zone's AirPlay should also be offered where a room leads a group formed by request, under the room's name with a suffix, or whether zones are the only groups AirPlay plays to (M23 builds the second)."
+open question "8. Whether the zone's receiver should give the stream back at shairport-sync's play-end, as built, or at the end of its active state, ten seconds later, so the leader's music does not come back between two AirPlay sessions that follow each other."

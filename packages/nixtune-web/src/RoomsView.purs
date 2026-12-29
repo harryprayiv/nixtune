@@ -4,6 +4,20 @@
 -- | be recalled; and the calibration of two rooms of a group. State in,
 -- | markup out; Rooms performs what the controls name.
 -- |
+-- | A ZONE IS ONE LISTING. The rooms of a declared zone are drawn
+-- | together in one frame, behind a strip of the zone's own: its title,
+-- | whether it is whole or split, and ONE FADER that moves every room
+-- | standing in it together, by the same number of decibels, the way
+-- | the master does for a group. Each room's own fader, beside it in
+-- | the frame, is that room's trim within the zone. Nobody forms a zone:
+-- | its rooms follow its leader by themselves, after any restart. What
+-- | the frame offers is to split it (two presses, since music stops)
+-- | and to put it together again, and on a room's strip to take that
+-- | room out of the zone or bring it back. A zone goes where its leader
+-- | goes, so the leader's strip has the buttons that group the whole
+-- | zone with another room, and a press on another strip that would
+-- | move this room moves this room's zone.
+-- |
 -- | A STRIP, top to bottom: the room's name and what it is, its own
 -- | fader, its timing in the group (the time its sound is taken to need
 -- | to reach the focus room, which is how early it plays), and what it
@@ -42,7 +56,18 @@
 -- |     Leave         this room goes back to being alone
 -- |     Lead all      every other room becomes a follower of this one
 -- |     Silence       this room's speaker plays nothing (two presses)
+-- |-- |   on the row of a room whose speaker is its zone's
+-- |     Lead zone     its queue plays in the zone for now: the zone's
+-- |                   leader follows it, and the zone with it
+-- |     Leave zone    it stands apart from its zone (two presses)
+-- |   on the row of a room standing apart from its zone
+-- |     Rejoin zone   it is part of its zone again
+-- |   on a zone's own strip
+-- |     Split         every room of the zone goes back to itself, by
+-- |                   the zone's leader standing apart (two presses)
+-- |     Re-form       the zone is put together again
 -- |
+
 -- | EVERY ROW HAS ITS ROOM'S OWN FADER, which talks to that room's deck:
 -- | a room's level is its own, alone or in a group, and the rows together
 -- | are the house's mixer.
@@ -76,8 +101,9 @@ import Halogen.HTML as HH
 import Halogen.HTML.Elements.Keyed as HK
 import Halogen.HTML.Events as HE
 import Halogen.HTML.Properties as HP
-import Rooms (ballDelay, groupOf, here, linkOf, masterOf, mixOf, presetNix, sourceOf)
-import Types (Action(..), RoomCal, RoomLink, RoomStatus, State, calLeast, calMost, clickMs)
+import Caps (Zone)
+import Rooms (apartOf, atHome, ballDelay, groupOf, headOf, here, linkOf, masterOf, mixOf, presetNix, sourceOf, standingOf, zoneMasterOf, zoneOf, zonesOf)
+import Types (Action(..), Armed(..), RoomCal, RoomLink, RoomStatus, State, calLeast, calMost, clickMs)
 import Ui (classes, cls, iconSized)
 
 roomsView :: forall m. State -> Array (H.ComponentHTML Action () m)
@@ -90,18 +116,24 @@ roomsView st = case here st of
             , HH.div_
                 [ HH.div [ cls "panetitle" ] [ HH.text "Rooms" ]
                 , HH.div [ cls "panesub" ]
-                    [ HH.text ("This room is " <> me <> ". Each strip is a room: what it is, its own level, and its timing in the group. The master is the group's loudest room, and moving it moves every room of the group together.") ]
+                    [ HH.text ("This room is " <> me <> ". Each strip is a room: what it is, its own level, and its timing in the group. The master is the group's loudest room, and moving it moves every room of the group together." <> (if null zones then "" else " A frame is a zone: rooms that play together by themselves, with one fader for all of them.")) ]
                 ]
             ]
         , if null st.rooms then HH.p [ cls "empty" ] [ HH.text "Connecting to the rooms." ]
-          else HH.div [ cls "board" ] (map strip ordered <> [ master me ])
+          else HH.div [ cls "board" ] (map zoneFrame zones <> map strip singles <> [ master me ])
         , presets
         , calibration me
         ]
     ]
     where
     -- This room first, then the rest by name.
-    ordered = Array.sortBy (\a b -> compare (a.name /= me) (b.name /= me) <> compare a.name b.name) st.rooms
+    byName = Array.sortBy (\a b -> compare (a.name /= me) (b.name /= me) <> compare a.name b.name)
+    -- The zones, this room's first; and the rooms declared in none.
+    zones = Array.sortBy (\a b -> compare (not (Array.elem me a.rooms)) (not (Array.elem me b.rooms)) <> compare a.title b.title) (zonesOf st)
+    singles = byName (Array.filter (\k -> not (isJust (zoneOf k.name st))) st.rooms)
+    -- The room that is asked when this room's speaker is to go
+    -- somewhere: this room, or its zone's leader.
+    actor = headOf me st
     mine = linkOf me st >>= _.status
     -- The leader of the group this room is playing in, and what it says.
     group = map sourceOf mine
@@ -109,15 +141,90 @@ roomsView st = case here st of
     focusRoom = leading >>= _.focus
     mix = mixOf st
 
+    -- A zone: its own strip, then its rooms', the leader's first, in
+    -- one frame.
+    zoneFrame :: Zone -> H.ComponentHTML Action () m
+    zoneFrame z =
+      let
+        links = Array.sortBy (\a b -> compare (a.name /= z.leader) (b.name /= z.leader) <> compare a.name b.name)
+          (Array.filter (\k -> Array.elem k.name z.rooms) st.rooms)
+      in
+        HH.div [ classes ([ "zone" ] <> (if apartOf z.leader st then [ "split" ] else [])) ]
+          ([ zoneStrip z ] <> map strip links)
+
+    -- The zone's own strip: its title and whether it is whole, its one
+    -- fader, the rooms standing in it, what it is playing, and the one
+    -- thing a zone can be asked: to be split, or put together.
+    zoneStrip :: Zone -> H.ComponentHTML Action () m
+    zoneStrip z =
+      let
+        split = apartOf z.leader st
+        standing = standingOf z st
+        leaderSays = linkOf z.leader st >>= _.status
+        playing = leaderSays >>= _.rendering
+        armed = map (\a -> a.room == z.leader && a.what == ToLeave) st.roomArmed == Just true
+      in
+        HH.div [ cls "strip zonestrip" ]
+          [ HH.div [ cls "striphead" ]
+              [ HH.div [ cls "stripname" ] [ HH.text z.title ]
+              , HH.span [ classes [ "tag", "role", if split then "off" else "leader" ] ] [ HH.text (if split then "Split" else "Zone") ]
+              , if isJust playing then HH.span [ cls "tag focus" ] [ HH.text "airplay" ] else HH.text ""
+              ]
+          , case zoneMasterOf z st of
+              Just level ->
+                HH.label [ cls "slot", HP.title ("The loudest room of " <> z.title <> ". Moving it moves every room standing in the zone by the same amount, so they keep their distances. A room's own fader is its trim.") ]
+                  [ HH.input
+                      [ cls "vfader"
+                      , HP.type_ InputRange
+                      , HP.min 0.0
+                      , HP.max 100.0
+                      , HP.step (Step 1.0)
+                      , HP.value (show level)
+                      , HE.onValueInput (RoomZoneMaster z.name)
+                      , HE.onValueChange (\_ -> RoomMasterDone)
+                      ]
+                  , HH.span [ cls "slotnum" ] [ HH.text (show level) ]
+                  ]
+              Nothing -> HH.div [ cls "slot none" ] [ HH.span [ cls "slotnum" ] [ HH.text "no level" ] ]
+          , HH.div [ cls "timing none" ] [ HH.span [ cls "timingnum" ] [ HH.text (if null standing then "-" else joinWith " + " standing) ] ]
+          , HH.div [ cls "stripline", HP.title (zoneSays z leaderSays) ] [ HH.text (zoneSays z leaderSays) ]
+          , HH.div [ cls "stripbtns" ]
+              ( if not (isJust leaderSays) then []
+                else if split then
+                  [ btn "Re-form" ("Put " <> z.title <> " together again: its rooms go back to following " <> z.leader) (RoomAsk z.leader "zone rejoin") ]
+                else
+                  [ HH.button
+                      [ classes ([ "mode", "clear" ] <> (if armed then [ "armed" ] else []))
+                      , HP.title (if armed then "Press again to split " <> z.title else "Split " <> z.title <> ": every room of it goes back to its own music, until the zone is put together again. Kept through restarts.")
+                      , HE.onClick \_ -> RoomZoneLeave z.leader
+                      ]
+                      [ HH.text (if armed then "Press again" else "Split") ]
+                  ]
+              )
+          ]
+
+    -- What a zone is doing, in a sentence, from what its leader says.
+    zoneSays :: Zone -> Maybe RoomStatus -> String
+    zoneSays z = case _ of
+      Nothing -> "Its leader, " <> z.leader <> ", is not reachable. Its rooms wait for it."
+      Just s
+        | s.apart -> "Split. Its rooms are on their own until it is put together again."
+        | isJust s.rendering -> "Playing what is sent to its AirPlay receiver" <> maybe "" (\n -> ", " <> n) z.airplay <> ", in every room."
+        | s.intent == "following", Just src <- s.source ->
+            if Array.elem src z.rooms then "Playing " <> src <> "'s queue for now. " <> z.leader <> " leads again when it is left to."
+            else "Grouped with " <> src <> ", playing its music."
+        | otherwise -> z.leader <> " leads, and its queue plays in every room." <> maybe "" (\n -> " AirPlay: " <> n <> ".") z.airplay
+
     -- One room, as a channel of the board, top to bottom: its name and
     -- what it is, its fader, its timing, and what it can be asked to do.
     strip :: RoomLink -> H.ComponentHTML Action () m
     strip k =
-      HH.div [ classes ([ "strip" ] <> (if k.name == me then [ "mine" ] else []) <> (if Array.elem k.name mix then [ "inmix" ] else []) <> (if isJust k.status then [] else [ "past" ])) ]
+      HH.div [ classes ([ "strip" ] <> (if k.name == me then [ "mine" ] else []) <> (if Array.elem k.name mix then [ "inmix" ] else []) <> (if isJust k.status then [] else [ "past" ]) <> (if outOfZone k then [ "apart" ] else [])) ]
         [ HH.div [ cls "striphead" ]
             [ HH.div [ cls "stripname" ] [ HH.text k.name ]
             , maybe (HH.span [ classes [ "tag", "role", "off" ] ] [ HH.text "Away" ]) (\s -> HH.span [ classes [ "tag", "role", roleClass s ] ] [ HH.text (role s) ]) k.status
             , if focusRoom == Just k.name && Array.elem k.name mix then HH.span [ cls "tag focus" ] [ HH.text "focus" ] else HH.text ""
+            , if outOfZone k then HH.span [ cls "tag apart" ] [ HH.text "apart" ] else HH.text ""
             ]
         , fader k
         , timing k
@@ -243,30 +350,83 @@ roomsView st = case here st of
                 Nothing -> []
           )
 
+    -- A room that was asked to stand apart from a zone that is
+    -- otherwise whole. In a zone that is split every room is on its
+    -- own, and the frame says so once.
+    outOfZone :: RoomLink -> Boolean
+    outOfZone k = case zoneOf k.name st of
+      Just z -> isJust k.status && not (apartOf z.leader st) && not (Array.elem k.name (standingOf z st))
+      Nothing -> false
+
+    -- "This room", or "this room's zone" when a press here moves the
+    -- zone this room is in.
+    us = if actor == me then "This room" else "This room's zone"
+
     buttons :: RoomLink -> RoomStatus -> Array (H.ComponentHTML Action () m)
     buttons k s
+      -- A room whose speaker is its zone's goes where its leader goes,
+      -- and refuses to be sent anywhere by itself. What it can be asked
+      -- is to lead the zone for now, and to leave it.
+      | atHome k.name st =
+          ( case zoneOf k.name st of
+              Just z | sourceOf s /= k.name || s.intent == "following" ->
+                [ btn "Lead zone" (k.name <> "'s queue plays in " <> z.title <> " for now: " <> z.leader <> " follows it, and the zone with it") (RoomAsk z.leader ("follow " <> k.name)) ]
+              _ -> []
+          )
+            <> focusButton k s
+            <> [ leaveButton k.name ]
       | k.name == me =
-          ( if s.intent == "following" then [ btn "Leave" "This room goes back to its own music, alone" (RoomAsk me "own") ]
+          ( if s.intent == "following" then [ btn "Leave" "This room goes back to its own music" (RoomAsk me "own") ]
             else if s.intent == "silent" then [ btn "Speaker on" "This room plays its own music again" (RoomAsk me "own") ]
             else []
           )
             <> [ btn "Lead all" "Every other room becomes a follower of this one" RoomEverywhere ]
             <> focusButton k s
+            <> rejoinButton k
             <> [ silenceButton k.name ]
       | otherwise =
-          ( if group == Just (sourceOf s) then []
+          ( if group == Just (sourceOf s) || actor == sourceOf s then []
             else
-              [ btn "Follow" ("This room becomes a follower of " <> sourceOf s <> ", playing its music in time with it") (RoomAsk me ("follow " <> sourceOf s))
-              , btn "Bring here" ("This room plays what " <> k.name <> " is playing, and " <> k.name <> " then goes silent") (RoomBring k.name)
-              ]
+              [ btn "Follow" (us <> " becomes a follower of " <> sourceOf s <> ", playing its music in time with it") (RoomAsk actor ("follow " <> sourceOf s)) ]
+                <>
+                  ( if atHome me st then []
+                    else [ btn "Bring here" ("This room plays what " <> k.name <> " is playing, and " <> k.name <> " then goes silent") (RoomBring k.name) ]
+                  )
           )
             <>
-              ( if sourceOf s == fromMaybe me group then []
-                else [ btn "Lead" (k.name <> " becomes a follower of " <> fromMaybe me group) (RoomAsk k.name ("follow " <> fromMaybe me group)) ]
+              ( if sourceOf s == fromMaybe me group || k.name == fromMaybe me group then []
+                else [ btn "Lead" (k.name <> " becomes a follower of " <> fromMaybe me group <> leadsItsZone k) (RoomAsk k.name ("follow " <> fromMaybe me group)) ]
               )
-            <> (if s.intent /= "own" then [ btn "Release" (k.name <> " goes back to its own music, alone") (RoomAsk k.name "own") ] else [])
+            <> (if s.intent /= "own" then [ btn "Release" (k.name <> " goes back to its own music") (RoomAsk k.name "own") ] else [])
             <> focusButton k s
+            <> rejoinButton k
             <> [ silenceButton k.name ]
+
+    -- Said of a zone's leader: what is asked of it is asked of its zone.
+    leadsItsZone :: RoomLink -> String
+    leadsItsZone k = case zoneOf k.name st of
+      Just z | z.leader == k.name && not (apartOf k.name st) -> ", and " <> z.title <> " with it"
+      _ -> ""
+
+    -- On the strip of a room that was asked to stand apart from its
+    -- zone. A leader that stands apart has split the zone, and the
+    -- zone's own strip puts it together.
+    rejoinButton :: RoomLink -> Array (H.ComponentHTML Action () m)
+    rejoinButton k = case zoneOf k.name st of
+      Just z | apartOf k.name st && z.leader /= k.name ->
+        [ btn "Rejoin zone" (k.name <> " is part of " <> z.title <> " again, following " <> z.leader) (RoomAsk k.name "zone rejoin") ]
+      _ -> []
+
+    leaveButton name =
+      let
+        armed = map (\a -> a.room == name && a.what == ToLeave) st.roomArmed == Just true
+      in
+        HH.button
+          [ classes ([ "mode", "clear" ] <> (if armed then [ "armed" ] else []))
+          , HP.title (if armed then "Press again to take " <> name <> " out of its zone" else "Take " <> name <> " out of its zone: it goes back to its own music, until it is asked to rejoin. Kept through restarts.")
+          , HE.onClick \_ -> RoomZoneLeave name
+          ]
+          [ HH.text (if armed then "Press again" else "Leave zone") ]
 
     -- Offered on the rows of this room's group, and sent to its leader.
     focusButton k s = case group of
@@ -284,7 +444,7 @@ roomsView st = case here st of
 
     silenceButton name =
       let
-        armed = map _.room st.roomArmed == Just name
+        armed = map (\a -> a.room == name && a.what == ToSilence) st.roomArmed == Just true
       in
         HH.button
           [ classes ([ "mode", "clear" ] <> (if armed then [ "armed" ] else []))
@@ -385,14 +545,18 @@ roleClass s = case role s of
 
 -- | A status, in a sentence.
 describe :: RoomStatus -> String
-describe s = joinWith " " (Array.filter (_ /= "") [ main, feeding, held, focus, clicks ])
+describe s = joinWith " " (Array.filter (_ /= "") [ main, feeding, held, focus, clicks, stood ])
   where
-  main = case s.path, s.intent of
-    "interrupted", _ -> "Taken over by " <> interrupter (fromMaybe "" s.interruptedBy) <> ". It goes back to what it was doing when that stops."
-    _, "following" -> "Playing " <> fromMaybe "another room" s.source <> "'s music, in time with it."
-    _, "silent" -> "Speaker off."
-    "own-server", _ -> "Playing its own music, which its followers hear too."
-    _, _ -> "Playing its own music."
+  main = case s.path, s.intent, s.rendering of
+    "interrupted", _, _ -> "Taken over by " <> interrupter (fromMaybe "" s.interruptedBy) <> ". It goes back to what it was doing when that stops."
+    _, "following", _ -> "Playing " <> fromMaybe "another room" s.source <> "'s music, in time with it."
+    _, "silent", Just by -> "Speaker off. " <> interrupter by <> " sent to its zone plays in the rooms it feeds."
+    _, "silent", _ -> "Speaker off."
+    -- A renderer for the group: its sound is on the room's stream in
+    -- the place of the room's own music.
+    _, _, Just by -> "Playing " <> interrupter by <> " sent to its zone, here and in every room it feeds."
+    "own-server", _, _ -> "Playing its own music, which its followers hear too."
+    _, _, _ -> "Playing its own music."
   feeding = if null s.audience then "" else "Followers: " <> joinWith ", " s.audience <> "."
   held = if null s.suspended then "" else "Holding a place for " <> joinWith ", " s.suspended <> "."
   focus = case s.focus of
@@ -401,6 +565,7 @@ describe s = joinWith " " (Array.filter (_ /= "") [ main, feeding, held, focus, 
   clicks = case s.calibrating of
     Just c -> "Calibrating " <> c.room <> " against " <> c.focus <> "."
     Nothing -> ""
+  stood = if s.apart then "Standing apart from its zone." else ""
   interrupter = case _ of
     "airplay" -> "AirPlay"
     "upnp" -> "UPnP"

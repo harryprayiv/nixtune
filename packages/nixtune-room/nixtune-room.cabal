@@ -1,6 +1,6 @@
 cabal-version:      3.0
 name:               nixtune-room
-version:            0.3.0.0
+version:            0.4.0.0
 synopsis:           The nixtune multiroom daemon: coordinator and Sendspin server
 description:
   One process per nixtune room. It decides what the room's DAC plays,
@@ -13,7 +13,9 @@ description:
   websocket and a control socket, the MPD client, peer calls, key
   generation and the player's credential provisioning. The Sendspin
   server, stage 3, is Noise KKpsk2, the core messages, the time
-  responder and player@v1 with PCM.
+  responder and player@v1 with PCM. Zones (rooms declared to play
+  together, which come back together by themselves) and a renderer for
+  a room's whole group came with 0.4.
 license:            AGPL-3.0-or-later
 author:             Harry Pray IV
 maintainer:         harry@harryprayiv.com
@@ -55,6 +57,7 @@ library
     Nixtune.Room.Status
     Nixtune.Room.Sync
     Nixtune.Room.Wire
+    Nixtune.Room.Zone
     Nixtune.Sendspin.Audio
     Nixtune.Sendspin.Connection
     Nixtune.Sendspin.Message
@@ -114,6 +117,7 @@ test-suite nixtune-room-test
     NetSpec
     NoiseSpec
     OutputsSpec
+    RendererSpec
     SendspinSpec
     StreamSpec
     SyncSpec

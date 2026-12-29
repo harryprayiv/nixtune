@@ -12,6 +12,10 @@
 -- > interruption-ends <by>   ok
 -- > calibrate <focus> <room> <ms>   ok | refused <reason>
 -- > calibrate off            ok
+-- > travel <focus> <room> <ms|declared>   ok | refused <reason>
+-- > zone leave | zone rejoin ok | refused <reason>
+-- > renderer-starts <by>     ok | refused <reason>   (control socket only)
+-- > renderer-ends <by>       ok                      (control socket only)
 -- > clock                    clock <microseconds on the server's clock>
 -- > status                   status room=... intent=... ...
 -- > subscribe                status ... now, then one per change
@@ -75,11 +79,17 @@ data WireStatus = WireStatus
   , wsInterruptedBy :: Maybe Interrupter
   , wsFocus :: Maybe RoomName
   , wsCalibrating :: Maybe (RoomName, RoomName, Millis)
+  -- ^ The focus room, the other room, and how many milliseconds before
+  -- the focus room's click the other's leaves its speakers.
   , wsTravel :: [(RoomName, Millis)]
   -- ^ For a room that leads: each room of its group and the travel time
   -- in force from that room to the focus, declared or set.
-  -- ^ The focus room, the other room, and how many milliseconds before
-  -- the focus room's click the other's leaves its speakers.
+  , wsApart :: Bool
+  -- ^ Whether the room stands apart from the zone it is declared in.
+  -- From a zone's leader it means the zone is split.
+  , wsRendering :: Maybe Interrupter
+  -- ^ The renderer playing to this room's group, if one is: its sound
+  -- is on the room's stream in the place of the room's own music.
   }
   deriving stock (Eq, Show)
 
@@ -100,6 +110,9 @@ refusalWord = \case
   PlayerUnreachable -> "player-unreachable"
   PlayerUnpaired -> "player-unpaired"
   NotInGroup -> "not-in-group"
+  InZone -> "in-zone"
+  NoZone -> "no-zone"
+  RendererPlaying -> "renderer-playing"
 
 inverse :: (Enum a, Bounded a) => (a -> Text) -> Text -> Maybe a
 inverse f w = find ((== w) . f) [minBound .. maxBound]
@@ -121,6 +134,10 @@ parseCommand line = case Text.words line of
   ["player-output", "opening"] -> Right (CmdPlayerOutput True)
   ["player-output", "closed"] -> Right (CmdPlayerOutput False)
   ["clock"] -> Right CmdClock
+  ["zone", "leave"] -> req ReqZoneLeave
+  ["zone", "rejoin"] -> req ReqZoneRejoin
+  ["renderer-starts", w] -> req . ReqRendererStarts =<< interrupter w
+  ["renderer-ends", w] -> req . ReqRendererEnds =<< interrupter w
   ["calibrate", "off"] -> req ReqCalibrateOff
   ["travel", f, o, "declared"] -> do
     focus <- room f
@@ -160,6 +177,10 @@ renderRequest = \case
   ReqCalibrate f o (Millis ms) -> Text.unwords ["calibrate", roomNameText f, roomNameText o, Text.pack (show ms)]
   ReqCalibrateOff -> "calibrate off"
   ReqTravel f o t -> Text.unwords ["travel", roomNameText f, roomNameText o, maybe "declared" (\(Millis ms) -> Text.pack (show ms)) t]
+  ReqZoneLeave -> "zone leave"
+  ReqZoneRejoin -> "zone rejoin"
+  ReqRendererStarts w -> "renderer-starts " <> interrupterWord w
+  ReqRendererEnds w -> "renderer-ends " <> interrupterWord w
 
 renderCommand :: Command -> Text
 renderCommand = \case
@@ -196,6 +217,8 @@ renderStatus s =
     , "focus=" <> one (wsFocus s)
     , "calibrating=" <> maybe "-" (\(f, o, Millis ms) -> Text.intercalate ":" [roomNameText f, roomNameText o, Text.pack (show ms)]) (wsCalibrating s)
     , "travel=" <> (if null (wsTravel s) then "-" else Text.intercalate "," [roomNameText r <> ":" <> Text.pack (show ms) | (r, Millis ms) <- wsTravel s])
+    , "apart=" <> (if wsApart s then "yes" else "no")
+    , "rendering=" <> maybe "-" interrupterWord (wsRendering s)
     ]
   where
     one = maybe "-" roomNameText
@@ -224,6 +247,13 @@ parseStatus line = case Text.words line of
       Nothing -> Right []
       Just "-" -> Right []
       Just v -> traverse travelOf (Text.splitOn "," v)
+    -- Both absent from a room still running the build before zones.
+    wsApart <- case Map.lookup "apart" kv of
+      Nothing -> Right False
+      Just "yes" -> Right True
+      Just "no" -> Right False
+      Just v -> Left ("apart is yes or no, not " <> Text.take 40 v)
+    wsRendering <- maybe (Right Nothing) (optional interrupter) (Map.lookup "rendering" kv)
     pure WireStatus {..}
   _ -> Left ("not a status line: " <> Text.take 80 line)
   where

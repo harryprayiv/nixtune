@@ -23,4 +23,7 @@ data SendspinServer = SendspinServer
   -- ^ Send the rooms named the click track in place of the music, each
   -- with how long before the focus room's click its own leaves its
   -- speakers; Nothing for the music again.
+  , serverRenderer :: Bool -> IO ()
+  -- ^ Whether the stream carries a renderer's sound, read from the
+  -- renderer's pipe, in the place of the room's own.
   }

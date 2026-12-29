@@ -888,15 +888,75 @@ Every request goes to the coordinator of the room it is about, from the page or 
 | `pin <room>` | The room whose listening spot the group's timing is aligned to (see Acoustics), on the leader. `unpin` lets the leader choose again. |
 | `calibrate <focus> <room> <ms>` | The click track to two rooms of a group, on the leader, with `<room>`'s click that many milliseconds early. `calibrate off` brings the music back. |
 | `travel <focus> <room> <ms>` | Set the travel time from `<room>` to the listening spot in `<focus>` while the rooms run, over the declared one; `declared` in place of the number drops it. Any room takes it, and it is gone at a restart. |
-| `status` | One line: what this room intends, what it follows, who follows it, and the path its card is on. |
+| `zone leave` | This room stands apart from the zone it is declared in, on its own queue, until it is asked to rejoin. Kept through restarts. Asked of a zone's leader, it splits the zone (see Zones). |
+| `zone rejoin` | This room is part of its zone again. |
+| `status` | One line: what this room intends, what it follows, who follows it, the path its card is on, whether it stands apart from its zone, and whether its zone's AirPlay is playing through it. |
 
-The refusals are `unknown-room` (not declared), `self`, `interrupted` (an AirPlay stream holds the room), `busy` (another request for this room is still waiting), `source-unreachable` (the leader's coordinator did not answer), `player-unreachable` (nothing listens on this room's player port: its `nixtune-player` is not running, or is still waiting for its card), `player-unpaired` (the player turned the leader's server away: the two rooms' keys are from different runs), `player-not-ready` (the player was reached and never reported itself available) and `not-in-group` (a calibration named a room that is not playing in this group). The page shows each of these in words on the room's row.
+The refusals are `unknown-room` (not declared), `self`, `interrupted` (an AirPlay stream holds the room), `busy` (another request for this room is still waiting), `source-unreachable` (the leader's coordinator did not answer), `player-unreachable` (nothing listens on this room's player port: its `nixtune-player` is not running, or is still waiting for its card), `player-unpaired` (the player turned the leader's server away: the two rooms' keys are from different runs), `player-not-ready` (the player was reached and never reported itself available) `not-in-group` (a calibration named a room that is not playing in this group), `in-zone` (the room's speaker is its zone's, so it goes where the zone's leader goes), `no-zone` (the room is declared in no zone) and `renderer-playing` (AirPlay is playing to this room's zone, and the room stays where it is until that stops). The page shows each of these in words on the room's row.
 
-A follower that loses its leader, because the leader rebooted or dropped off the network, keeps trying to reach it for three minutes (`multiroom.timing.orphanTimeout`), longer than a Pi takes to reboot, and then goes back to its own queue, paused.
+A follower that loses its leader, because the leader rebooted or dropped off the network, keeps trying to reach it for three minutes (`multiroom.timing.orphanTimeout`), longer than a Pi takes to reboot, and then goes back to its own queue, paused. A room of a zone is the exception: it waits for its zone's leader for as long as it takes.
 
-AirPlay still works on every room. When an AirPlay stream starts on a room that is following, the room steps out of the group for as long as the stream lasts, and goes back to following when it ends; the leader keeps its place for up to thirty minutes (`multiroom.timing.maxSuspension`). When AirPlay starts on a leader, its followers keep playing the leader's music.
+AirPlay still works on every room. Each room's own receiver plays in that room. When an AirPlay stream starts on a room that is following, the room steps out of the group for as long as the stream lasts, and goes back to following when it ends; the leader keeps its place for up to thirty minutes (`multiroom.timing.maxSuspension`). When AirPlay starts on a leader's own receiver, its followers keep playing the leader's music. To send AirPlay to several rooms at once, declare them as a zone and send to the zone's receiver (see Zones).
 
 The `/room` websocket that pages and peers use speaks the same requests, one per line, and anyone on the LAN can send them, as anyone on the LAN can send MPD commands to the page's websocket. Port 8928, which carries the audio, accepts only the declared rooms' servers, through Noise with the pre-shared keys.
+
+### Zones
+
+A group is formed by asking, and lasts until a room leaves or restarts. A zone is rooms that are declared to play together. It needs nobody to form it, it comes back together by itself after any restart, it is one listing on the Rooms view with one fader for all of its rooms, and it has an AirPlay receiver of its own that plays in every room of it.
+
+```nix
+services.nixtune.multiroom.zones.downstairs = {
+  title = "Downstairs";
+  leader = "living-room";
+  rooms = [ "living-room" "kitchen" ];
+};
+```
+
+Put it beside `peers` in the file every room imports: like `peers`, the declaration is the same on every room. `rooms` is 2 to 16 rooms, each a key of `peers`, and a room is in one zone at most. `leader` is the room whose queue the zone plays; the others follow it. Choose a room that is wired and always on, because a zone is silent while its leader is down. `title` is what the page calls the zone, and defaults to its name.
+
+How it holds together: every room of a zone that is not its leader looks to the leader at every reconcile interval (two seconds) and follows whatever the leader is playing. No room stores the zone and no room tells another what to be, so there is nothing to get out of step. A room that boots is in its zone within a few seconds of its services starting. A zone whose leader restarts is whole again as soon as the leader answers.
+
+On the Rooms view a zone is one frame. Its first strip is the zone's own: its title, whether it is whole or split, and one fader. That fader is the level of the loudest room standing in the zone, and moving it moves every one of those rooms by the same number of decibels, so they keep their distances. Each room's own fader, beside it in the frame, is that room's trim within the zone. The mixes under the board still recall a level for each room by name.
+
+A zone goes where its leader goes. To group a whole zone with another room or another zone, use the buttons on its leader's strip: Follow on the other room's row makes the zone follow that room, and Release, or Leave on the leader's own page, brings it back. The zone's other rooms follow within a reconcile interval. Lead zone on a follower's strip plays that room's queue in the zone for now, by having the leader follow it. These groupings are temporary, as every group is; the zone itself is what comes back after a restart.
+
+A room whose speaker is its zone's cannot be sent elsewhere by itself: `follow`, `own` and `silence` asked of it are refused `in-zone`. What it can be asked is to stand apart. Leave zone on its strip (two presses, since its music stops), or from a shell:
+
+**workstation**
+```fish
+ssh admin@kitchen.lan "nixtune-room ctl zone leave"
+```
+
+The kitchen goes back to its own queue and is a room like any other until it is asked back, with Rejoin zone or:
+
+```fish
+ssh admin@kitchen.lan "nixtune-room ctl zone rejoin"
+```
+
+Standing apart is kept through restarts, in `/var/lib/nixtune-room` (listed in `services.nixtune.persistPaths`), so a room taken out for an evening does not walk back in when it reboots. Asked of the zone's leader, `zone leave` splits the whole zone: every room of it goes back to itself within a reconcile interval. Split on the zone's strip does that (two presses), and Re-form puts it together.
+
+**AirPlay to a zone.** A zone's leader that has `renderers.airplay.enable` with AirPlay 2 runs a second AirPlay receiver beside its own, under the zone's title (`zones.<name>.airplay.name` changes it, and `airplay.enable = false` leaves it out). An iPhone then lists both: the room's own name, which plays in that room alone as it always did, and the zone's, which plays in every room of the zone, in time, each room at its own level. The sender's volume slider turns the whole zone down under those levels. It cuts in at once, as AirPlay does on a room, and the leader's music comes back where it was cut when the AirPlay stream ends.
+
+The zone's receiver has no sound card. It is shairport-sync writing the group's stream format to a pipe, which the leader's Sendspin server reads and sends to every room of the zone, the leader's own player included. shairport-sync writes each frame one second before it is to be heard, and the rooms play it that second after it arrives, so a video on the sender stays in step with the sound. The sender's clock and the leader's differ by a few parts in a hundred thousand; the server takes a frame out of the stream or puts one in, a frame or two a second at the most that is likely, to hold the two together. The rooms stay in time with each other whatever the sender's clock does, since they all play the same frames. The zone's receiver listens on TCP 7001 and uses UDP 6012 to 6021 and TCP and UDP 6232 to 6263, each the next range after the room's own; the firewall is opened for them.
+
+To check a zone from a shell, with no secret in what is printed:
+
+**workstation**
+```fish
+ssh admin@kitchen.lan "nixtune-room ctl status"
+```
+
+A room at home in its zone reads `intent=following source=<leader>` and `apart=no`. The leader reads `audience=` with the zone's other rooms in it, and `rendering=airplay` while the zone's receiver is playing. On the leader, the receiver is its own unit:
+
+```fish
+ssh admin@living-room.lan "systemctl is-active nixtune-zone-airplay.service"
+```
+
+```fish
+ssh admin@living-room.lan "journalctl -u nixtune-zone-airplay.service -n 30 --no-pager"
+```
+
+Not built: choosing a zone's rooms from the page (they are declared, and changing them is a deploy of every room, as changing `peers` is); a zone's volume that Home Assistant or `setvol` can move, since the zone's fader is the page's and a level set any other way moves one room; and a leader that hands over when it is down.
 
 ### Acoustics
 
@@ -973,6 +1033,14 @@ A group streams uncompressed PCM at `multiroom.streamFormat`. A deck on a DAC mi
 ```fish
 nix build .#checks.x86_64-linux.multiroom -L
 ```
+
+`checks.x86_64-linux.zones` boots the same two rooms declared as one zone that the lab leads, and checks that the kitchen comes into the zone with nobody asking, is refused when asked to go elsewhere, comes back after either coordinator restarts, stands apart through a restart and rejoins, that the leader standing apart splits the zone and its return re-forms it, and that a renderer for the group (a tone written to the leader's pipe, standing in for the zone's AirPlay receiver, which needs a sound card the VMs lack) pauses the leader's music, plays in both rooms with no dropped chunk and gives the stream back:
+
+```fish
+nix build .#checks.x86_64-linux.zones -L
+```
+
+`checks.x86_64-linux.rehearsal-zone` builds the system of a zone's leader with a USB DAC and AirPlay 2, which is where the zone's receiver and its ports are evaluated; it needs no KVM.
 
 The VM rooms have no sound card and so no deck: they take the path where the coordinator switches MPD's two outputs. The path every real room takes, through the deck's Conductor, is covered by the deck's and the coordinator's own test suites (`nix build .#nixtune-deck .#nixtune-room`) and by real rooms, not by a VM. `checks.x86_64-linux.rehearsal-multiroom` only builds a room's system, which is quicker and needs no KVM. Neither can show how well the rooms keep time with each other or whether a handover pops: that needs real rooms and ears.
 
@@ -1234,7 +1302,7 @@ YouTube changes what yt-dlp has to do every few weeks. When fetches start failin
 
 ## Renderers
 
-**AirPlay** runs shairport-sync straight to the room's output, on the card's control where it has one. With `renderers.airplay.version = 2`, the default, it is nixpkgs' AirPlay 2 build with NQPTP, the PTP clock monitor it needs, beside it: the player shows up in the Home app and in multi-speaker AirPlay from an iPhone or a Mac, and buffered streams start at once and ride out wifi gaps. AirPlay 2 carries 44.1 or 48 kHz like the classic version, so it is never the bit-perfect path. NQPTP needs UDP 319 and 320 to itself, so nothing else on the player may run a PTP daemon. AirPlay 2 opens TCP 7000, UDP 319 and 320, UDP 6001 to 6011 for a sender that falls back to classic AirPlay, and TCP and UDP 6200 to 6231 for its streams. Upstream shairport-sync lets the kernel pick each stream's ports from its whole ephemeral range, 32768 to 60999, and documents opening all of it, which exposes anything else on the machine listening on such a port. nixtune builds shairport-sync with a patch (`packages/shairport-sync`) that adds two settings, `airplay_2_port_base` and `airplay_2_port_range`, and sets them to 6200 and 32, so the streams use only those ports. They are below the kernel's ephemeral range, so the kernel never hands them to another program. The patch is compiled wherever the system is built; its dependencies come from the binary cache. `version = 1` runs nixpkgs' classic build, unpatched, on TCP 5000 and UDP 6001 to 6011 only. A hook before its first frame takes the card from MPD, and a hook after its last resumes MPD if it was playing when the card was taken. AirPlay takes over with a hard cut. The first hook asks the deck's Conductor for the card (`nixtune-deck yield`): the music stops where it is with no fade, the card is dropped, and the hook returns in a few hundredths of a second, whatever the fades are set to and however long MPD takes to pause. The hook used to pause MPD like any client, which the deck faded for up to the whole Kissaten fade while shairport-sync waited for it, and on the reference player a video sent over AirPlay 2 would not start cleanly over playing music that way. The resume after AirPlay is an ordinary play and fades in. AirPlay sets its volume on the card's own control, and the deck puts that back to 0 dB when it next opens the card. With multiroom on, the hooks ask the room's coordinator instead, which takes the card from MPD with the same cut when the room is alone, and also frees the DAC from the group's player and takes the room out of its group for as long as the stream lasts (see Using a group).
+**AirPlay** runs shairport-sync straight to the room's output, on the card's control where it has one. With `renderers.airplay.version = 2`, the default, it is nixpkgs' AirPlay 2 build with NQPTP, the PTP clock monitor it needs, beside it: the player shows up in the Home app and in multi-speaker AirPlay from an iPhone or a Mac, and buffered streams start at once and ride out wifi gaps. AirPlay 2 carries 44.1 or 48 kHz like the classic version, so it is never the bit-perfect path. NQPTP needs UDP 319 and 320 to itself, so nothing else on the player may run a PTP daemon. AirPlay 2 opens TCP 7000, UDP 319 and 320, UDP 6001 to 6011 for a sender that falls back to classic AirPlay, and TCP and UDP 6200 to 6231 for its streams. Upstream shairport-sync lets the kernel pick each stream's ports from its whole ephemeral range, 32768 to 60999, and documents opening all of it, which exposes anything else on the machine listening on such a port. nixtune builds shairport-sync with a patch (`packages/shairport-sync`) that adds two settings, `airplay_2_port_base` and `airplay_2_port_range`, and sets them to 6200 and 32, so the streams use only those ports. They are below the kernel's ephemeral range, so the kernel never hands them to another program. The patch is compiled wherever the system is built; its dependencies come from the binary cache. `version = 1` runs nixpkgs' classic build, unpatched, on TCP 5000 and UDP 6001 to 6011 only. A hook before its first frame takes the card from MPD, and a hook after its last resumes MPD if it was playing when the card was taken. AirPlay takes over with a hard cut. The first hook asks the deck's Conductor for the card (`nixtune-deck yield`): the music stops where it is with no fade, the card is dropped, and the hook returns in a few hundredths of a second, whatever the fades are set to and however long MPD takes to pause. The hook used to pause MPD like any client, which the deck faded for up to the whole Kissaten fade while shairport-sync waited for it, and on the reference player a video sent over AirPlay 2 would not start cleanly over playing music that way. The resume after AirPlay is an ordinary play and fades in. AirPlay sets its volume on the card's own control, and the deck puts that back to 0 dB when it next opens the card. With multiroom on, the hooks ask the room's coordinator instead, which takes the card from MPD with the same cut when the room is alone, and also frees the DAC from the group's player and takes the room out of its group for as long as the stream lasts (see Using a group). This receiver plays in its own room only. A room that leads a zone runs a second receiver under the zone's name, on TCP 7001, which plays in every room of the zone (see Zones).
 
 **UPnP** runs upmpdcli, which drives MPD over the protocol rather than opening the card. Its package does not build yet.
 

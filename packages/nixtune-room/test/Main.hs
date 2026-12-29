@@ -9,6 +9,7 @@ import MpdSpec qualified
 import NetSpec qualified
 import NoiseSpec qualified
 import OutputsSpec qualified
+import RendererSpec qualified
 import SendspinSpec qualified
 import StreamSpec qualified
 import SyncSpec qualified
@@ -27,6 +28,7 @@ main = hspec $ do
   describe "Keys" KeysSpec.spec
   describe "Noise" NoiseSpec.spec
   describe "Stream" StreamSpec.spec
+  describe "Renderer" RendererSpec.spec
   describe "Sync" SyncSpec.spec
   describe "Net" NetSpec.spec
   describe "Daemon" DaemonSpec.spec

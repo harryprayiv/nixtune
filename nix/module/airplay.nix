@@ -82,6 +82,11 @@
 # card itself, and the marker it leaves makes the second hook resume MPD
 # itself, so a coordinator that is down never leaves AirPlay without the
 # DAC.
+#
+# This receiver plays in this room and nowhere else, whatever group the
+# room is in. A room that leads a zone also runs the zone's receiver
+# (zone-airplay.nix), under the zone's name, and that one plays in every room
+# of the zone.
 {
   config,
   lib,

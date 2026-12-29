@@ -236,6 +236,8 @@ rule = case _ of
   RoomSilenced name -> Rooms.silenced name
   RoomArmDue press -> Rooms.armDue press
   RoomsEverywhere -> Rooms.everywhere
+  RoomZoneLeft name -> Rooms.zoneLeft name
+  RoomZoneMasterMoved zone raw -> Rooms.zoneMasterMoved zone raw
   RoomsForgotten -> Rooms.forgotten
   RoomDeckUp name serial -> Rooms.deckUp name serial
   RoomDeckDown name serial -> Rooms.deckDown name serial

@@ -39,6 +39,19 @@
 # fifo output named "multiroom", off until the coordinator turns it on,
 # and the coordinator switches MPD's two outputs as it always did.
 #
+# ZONES (multiroom.zones, built 2026-12-27). A zone is rooms declared to
+# play together: one leader, whose queue the zone plays, and its
+# followers. It is a declaration, the same on every room, like peers,
+# so nothing has to be set up on the page and nothing has to be
+# remembered by a room: a room that boots looks to its zone's leader
+# and follows it, and a zone whose leader restarts comes back together
+# by itself. What a room does remember, in /var/lib/nixtune-room, is
+# whether it was asked to stand apart from its zone (`nixtune-room ctl
+# zone leave`, or the page), which is how a zone is split for an evening
+# without a rebuild. A zone's leader with AirPlay 2 also runs the zone's
+# own AirPlay receiver (zone-airplay.nix), whose sound plays in every room of
+# the zone; this file gives the coordinator the pipe it arrives on.
+#
 # Unlike the rest of the module, the options are declared here rather than
 # in default.nix: they are one subsystem, off by default, and default.nix
 # reads none of them.
@@ -64,6 +77,56 @@ let
 
   roomName = types.strMatching "[a-z][a-z0-9-]*";
   key = types.strMatching "[A-Za-z0-9_-]{43}";
+
+  zoneOf = types.submodule (
+    { name, config, ... }:
+    {
+      options = {
+        title = mkOption {
+          type = types.str;
+          default = name;
+          example = "Downstairs";
+          description = "What the zone is called on the page.";
+        };
+        rooms = mkOption {
+          type = types.listOf roomName;
+          example = [
+            "kitchen"
+            "living-room"
+          ];
+          description = "The rooms of the zone, 2 to 16 of them, each a key of peers. A room is in one zone at most.";
+        };
+        leader = mkOption {
+          type = roomName;
+          example = "living-room";
+          description = ''
+            The room whose queue the zone plays, and which runs the zone's
+            AirPlay receiver. The other rooms follow it. Best a wired room
+            that is always on: while it is down the zone is silent.
+          '';
+        };
+        airplay = {
+          enable = mkOption {
+            type = types.bool;
+            default = true;
+            description = ''
+              Whether the zone has an AirPlay receiver of its own, on its
+              leader, whose sound plays in every room of the zone
+              (zone-airplay.nix). It runs where the leader has
+              renderers.airplay.enable with AirPlay 2, beside the leader's
+              own receiver, which goes on playing in that room alone.
+            '';
+          };
+          name = mkOption {
+            type = types.str;
+            default = config.title;
+            defaultText = lib.literalExpression "the zone's title";
+            description = "The name the zone's receiver advertises to AirPlay senders. Not the name of any room's own receiver.";
+          };
+        };
+      };
+    }
+  );
 
   peer = types.submodule {
     options = {
@@ -104,6 +167,46 @@ let
   controlSocket = "${runtimeDir}/control.sock";
   fifo = "${runtimeDir}/fifo";
   playerState = "/var/lib/nixtune-player";
+  # Where a room keeps the one thing it remembers: that it was asked to
+  # stand apart from its zone.
+  roomState = "/var/lib/nixtune-room";
+
+  # The zone this room is declared in, if any. The assertions below make
+  # sure there is at most one.
+  zonesHere = lib.filterAttrs (_: z: lib.elem mr.room z.rooms) mr.zones;
+  zoneName = if zonesHere == { } then null else lib.head (lib.attrNames zonesHere);
+  thisZone =
+    if zoneName == null then
+      null
+    else
+      let
+        z = mr.zones.${zoneName};
+      in
+      {
+        name = zoneName;
+        inherit (z) title leader rooms;
+        leads = z.leader == mr.room;
+        airplay = z.airplay;
+      };
+
+  # Whether this room runs its zone's AirPlay receiver: it leads the
+  # zone, and it has AirPlay 2 of its own for the receiver to run beside.
+  zoneAirplay =
+    thisZone != null
+    && thisZone.leads
+    && thisZone.airplay.enable
+    && cfg.renderers.airplay.enable
+    && cfg.renderers.airplay.version == 2;
+
+  # Where the zone's receiver writes its sound, for the room's Sendspin
+  # server to read, and how long before a sample is to be heard it is
+  # written. One second is shairport-sync's own figure for a pipe, and is
+  # more than the send-ahead of a group with a wifi room in it, so what a
+  # sender shows on its screen and what the rooms play stay together.
+  rendererFifo = "${runtimeDir}/renderer";
+  rendererLeadMs = 1000;
+
+  duplicates = xs: lib.unique (lib.filter (x: lib.count (y: y == x) xs > 1) xs);
 
   alsaOutputName = if out.kind == "alsa" then out.card else "null";
 
@@ -251,7 +354,27 @@ let
         # A 24-bit sample from the deck is a full-scale 32-bit one; from
         # MPD's fifo output it is 24 bits in the low three bytes.
         container = if deckCarries then "s32" else "s24in32";
+        # The pipe of the zone's AirPlay receiver, on the room that runs
+        # it (zone-airplay.nix).
+        renderer =
+          if mr.rendererPipe then
+            {
+              fifo = rendererFifo;
+              leadMs = rendererLeadMs;
+            }
+          else
+            null;
       };
+      # This room's zone. The whole table is on the page
+      # (capabilities.json); a coordinator needs only its own.
+      zone =
+        if thisZone == null then
+          null
+        else
+          {
+            inherit (thisZone) name leader rooms;
+          };
+      stateDir = roomState;
     }
   );
 
@@ -331,6 +454,44 @@ in
         speakers to the listening spot in <focus>. Rooms that cannot be
         heard from <focus> are left out. Found by calibration, then
         declared here, identically on every room.
+      '';
+    };
+
+    zones = mkOption {
+      type = types.attrsOf zoneOf;
+      default = { };
+      example = lib.literalExpression ''
+        {
+          downstairs = {
+            title = "Downstairs";
+            leader = "living-room";
+            rooms = [ "living-room" "kitchen" ];
+          };
+        }
+      '';
+      description = ''
+        Rooms that are declared to play together, by zone name
+        ([a-z][a-z0-9-]*). The same attrset on every room, like peers.
+
+        A zone plays its leader's queue in all of its rooms, in time, and
+        is one listing on the page's Rooms view: one fader that moves
+        every room of it together, each room's own fader under it as that
+        room's trim, and its timings. It needs nobody to form it. A room
+        that boots follows its zone's leader by itself, and goes on
+        looking for a leader that is away for as long as it takes, so a
+        zone comes back together after any restart. Zones can be grouped
+        with each other and with single rooms from the page, which is
+        temporary, as every group is.
+
+        A room can be asked to stand apart from its zone, from the page
+        or with `nixtune-room ctl zone leave`, and back with `zone
+        rejoin`. That is kept across restarts. Asked of the leader, it
+        splits the whole zone.
+
+        With airplay.enable (the default), a leader that has
+        renderers.airplay.enable with AirPlay 2 runs a second AirPlay
+        receiver under the zone's name, and what is sent to it plays in
+        every room of the zone.
       '';
     };
 
@@ -426,6 +587,52 @@ in
       '';
     };
 
+    zone = mkOption {
+      type = types.nullOr types.attrs;
+      readOnly = true;
+      internal = true;
+      default = thisZone;
+      description = ''
+        The zone this room is declared in, or null: its name, title,
+        leader and rooms, whether this room leads it, and its airplay
+        settings. Read by zone-airplay.nix and ui.nix.
+      '';
+    };
+
+    rendererPipe = mkOption {
+      type = types.bool;
+      internal = true;
+      default = zoneAirplay;
+      description = ''
+        Whether the room's Sendspin server reads a renderer's pipe, which
+        is so wherever the zone's AirPlay receiver runs. Set by hand
+        only by the zones rehearsal (nix/tests/zones.nix), whose rooms
+        have no sound card for AirPlay and write the pipe themselves.
+      '';
+    };
+
+    renderer = mkOption {
+      type = types.attrs;
+      readOnly = true;
+      internal = true;
+      default = {
+        # Whether this room runs its zone's AirPlay receiver.
+        enable = zoneAirplay;
+        fifo = rendererFifo;
+        leadMs = rendererLeadMs;
+        # What the receiver writes: the group's stream format, a 24-bit
+        # sample as a full-scale 32-bit one.
+        rate = lib.toInt streamRate;
+        format = if streamBits == "24" then "S32_LE" else "S16_LE";
+        channels = lib.toInt streamChannels;
+        inherit ctl;
+      };
+      description = ''
+        What the zone's AirPlay receiver needs to play to this room's
+        group. Read by zone-airplay.nix.
+      '';
+    };
+
     playerCard = mkOption {
       type = types.nullOr types.str;
       default = out.card;
@@ -512,7 +719,10 @@ in
 
   config = lib.mkMerge [
     {
-      services.nixtune.persistPaths = lib.mkIf mr.enable [ playerState ];
+      services.nixtune.persistPaths = lib.mkIf mr.enable [
+        playerState
+        roomState
+      ];
     }
 
     (lib.mkIf (cfg.enable && mr.enable) {
@@ -551,7 +761,34 @@ in
             );
           message = "services.nixtune.multiroom.streamFormat (${mr.streamFormat}) must have the channels of services.nixtune.seamless.format (${cfg.seamless.format}) and its rate, or a half or a quarter of it: the deck brings its mix down to the group's stream by a whole factor only.";
         }
-      ];
+        {
+          assertion = lib.all (n: builtins.match "[a-z][a-z0-9-]*" n != null) (lib.attrNames mr.zones);
+          message = "services.nixtune.multiroom.zones: a zone's name is lower-case letters, digits and hyphens, starting with a letter, like a room's. Its title can be anything.";
+        }
+        {
+          assertion = duplicates (lib.concatMap (z: lib.unique z.rooms) (lib.attrValues mr.zones)) == [ ];
+          message = "services.nixtune.multiroom.zones: a room is in one zone at most; in more than one: ${
+            lib.concatStringsSep ", " (duplicates (lib.concatMap (z: lib.unique z.rooms) (lib.attrValues mr.zones)))
+          }.";
+        }
+      ]
+      ++ lib.concatLists (
+        lib.mapAttrsToList (name: z: [
+          {
+            assertion = lib.all (r: mr.peers ? ${r}) z.rooms;
+            message = "services.nixtune.multiroom.zones.${name}.rooms names a room that is not in peers.";
+          }
+          {
+            assertion = lib.elem z.leader z.rooms;
+            message = "services.nixtune.multiroom.zones.${name}.leader, ${z.leader}, must be one of its rooms.";
+          }
+          {
+            assertion =
+              duplicates z.rooms == [ ] && lib.length z.rooms >= 2 && lib.length z.rooms <= 16;
+            message = "services.nixtune.multiroom.zones.${name}.rooms must be 2 to 16 different rooms.";
+          }
+        ]) mr.zones
+      );
 
       users.groups.nixtune-room = { };
       users.users.nixtune-room = {
@@ -579,7 +816,11 @@ in
       systemd.tmpfiles.rules = [
         "d ${runtimeDir} 0750 nixtune-room nixtune-room -"
         "p ${fifo} 0660 nixtune-room nixtune-room -"
-      ];
+      ]
+      # The pipe of the zone's AirPlay receiver, made here for the reason
+      # the stream's is: its writer starts on its own schedule, and must
+      # find it there.
+      ++ lib.optional mr.rendererPipe "p ${rendererFifo} 0660 nixtune-room nixtune-room -";
 
       # Only where MPD writes the card itself. A room whose deck carries
       # the sound has one MPD output, the deck, and the deck writes the
@@ -614,6 +855,9 @@ in
           # ProtectSystem=strict makes /run read-only; the control socket
           # is created here.
           ReadWritePaths = [ runtimeDir ];
+          # Whether the room stands apart from its zone.
+          StateDirectory = "nixtune-room";
+          StateDirectoryMode = "0750";
           UMask = "0007";
           Restart = "always";
           RestartSec = 2;

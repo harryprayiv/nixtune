@@ -39,6 +39,8 @@ statusOf st =
         Nothing -> if streaming st then chooseFocus (self st) (pin st) (focusMembers st) else Nothing
     , wsCalibrating = (\c -> (calFocus c, calRoom c, calTravel c)) <$> calibration st
     , wsTravel = Map.toAscList (travelInForce st)
+    , wsApart = apart st
+    , wsRendering = renderedBy <$> rendering st
     }
   where
     isSuspended (Suspended _) = True
@@ -51,4 +53,6 @@ peerView s =
   PeerView
     { viewAudience = wsAudience s `Set.union` wsSuspended s
     , viewMovedTo = wsMovedTo s
+    , viewSource = wsSource s
+    , viewApart = wsApart s
     }

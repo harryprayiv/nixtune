@@ -978,6 +978,24 @@
 --           and LevelAtTheCard, and its known issues for what has not
 --           been heard on a card. A room where MPD writes the card
 --           (seamless off) still switches MPD's outputs.
+--        c. BUILT 2026-12-27, not yet heard. A SECOND RECEIVER FOR A
+--           ZONE. AirPlay sent to a room took that room's card and was
+--           heard in that room, whatever the room was leading. A room
+--           that leads a zone (nixtune-multiroom.allium M21) now also
+--           runs the zone's own receiver, a second shairport-sync
+--           under the zone's name with no card (nix/module/zone-airplay.nix):
+--           it writes the group's stream format to a pipe, the room's
+--           Sendspin server puts that on the room's stream in the
+--           music's place, and every room of the zone plays it (M23
+--           there, rules RendererStarts and RendererSteered). It asks
+--           for no card, so it is no yield of the card and no
+--           interruption: the Conductor is asked only to cut the
+--           music, with the same nixtune_yield, and the card is the
+--           room's player's as in any group. The room's own receiver
+--           is unchanged: decision 48 a still describes it, and it
+--           still plays in that room alone. Ports: the room's has TCP
+--           7000, UDP 6001 to 6011 and TCP and UDP 6200 to 6231; the
+--           zone's has 7001, 6012 to 6021 and 6232 to 6263.
 
 -- Earlier decisions still in force: AirPlay on, UPnP off until upmpdcli
 -- builds, hardware facts from the datasheet and the kernel source. "SD

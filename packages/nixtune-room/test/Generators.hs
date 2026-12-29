@@ -9,6 +9,8 @@ module Generators
   , home
   , testConfig
   , conductorConfig
+  , house
+  , zonedConfig
   , Run (..)
   , Stepped (..)
   , runEvents
@@ -27,6 +29,7 @@ import Nixtune.Room.Name (RoomName, mkRoomName)
 import Nixtune.Room.Outputs (Routing (..))
 import Nixtune.Room.Protocol
 import Nixtune.Room.State (RoomState, initialState)
+import Nixtune.Room.Zone (Zone, mkZone, mkZoneName)
 import Test.QuickCheck
 
 room :: Text -> RoomName
@@ -60,6 +63,7 @@ testConfig =
     , maxSuspension = minutes 30
     , routing = ByOutputs
     , calibrationPatience = seconds 20
+    , zone = Nothing
     }
 
 -- | The same home on rooms whose deck carries the sound: the deck's
@@ -67,6 +71,18 @@ testConfig =
 -- never switched.
 conductorConfig :: Config
 conductorConfig = testConfig {routing = ByConductor}
+
+-- | A zone of two of the three rooms: the lab leads and the kitchen
+-- follows. The living room is in no zone.
+house :: Zone
+house = either error id $ do
+  name <- maybe (Left "bad test zone name") Right (mkZoneName "house")
+  mkZone name lab (Set.fromList [kitchen, lab])
+
+-- | The home as the kitchen and the lab are configured, with the zone
+-- they are both declared in, on rooms whose deck carries the sound.
+zonedConfig :: Config
+zonedConfig = conductorConfig {zone = Just house}
 
 -- | A run: the room, and timed events in order. Each request carries its
 -- own ReplyTo, numbered from 1.
@@ -115,6 +131,10 @@ genRequest =
     , ReqCalibrate <$> genRoomName <*> genRoomName <*> (Millis <$> chooseInt (0, 60))
     , pure ReqCalibrateOff
     , ReqTravel <$> genRoomName <*> genRoomName <*> oneof [pure Nothing, Just . Millis <$> chooseInt (0, 60)]
+    , pure ReqZoneLeave
+    , pure ReqZoneRejoin
+    , ReqRendererStarts <$> arbitraryBoundedEnum
+    , ReqRendererEnds <$> arbitraryBoundedEnum
     ]
 
 genEvent :: Gen (Int -> Event)
@@ -134,7 +154,14 @@ genEvent =
     genView =
       frequency
         [ (1, pure Nothing)
-        , (3, fmap Just (PeerView <$> (Set.fromList <$> sublistOf home) <*> frequency [(4, pure Nothing), (1, Just <$> genRoomName)]))
+        , ( 3
+          , fmap Just $
+              PeerView
+                <$> (Set.fromList <$> sublistOf home)
+                <*> frequency [(4, pure Nothing), (1, Just <$> genRoomName)]
+                <*> frequency [(3, pure Nothing), (1, Just <$> genRoomName)]
+                <*> frequency [(5, pure False), (1, pure True)]
+          )
         ]
 
 -- | Up to 60 events, a few milliseconds to several minutes apart, so that

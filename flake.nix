@@ -139,6 +139,58 @@
         };
       };
 
+      # The same host as the leader of a zone of two rooms, with a USB DAC
+      # and AirPlay 2: the zone in room.json and capabilities.json, the
+      # zone's own AirPlay receiver beside the room's (nix/module/zone-airplay.nix),
+      # its pipe and its ports. Like the one above it proves that the
+      # module evaluates and the system builds, with keys that are the
+      # public halves of throwaway ones.
+      rehearsalZone = rehearsalHost {
+        services.nixtune = {
+          hardware = {
+            audio = lib.mkForce "usb";
+            card.id = "DAC";
+          };
+          renderers.airplay.enable = true;
+          multiroom = {
+            enable = true;
+            room = "kitchen";
+            peers = {
+              kitchen = {
+                host = "kitchen.lan";
+                serverKey = "9YUjVwCmeg8NExXJcztTEaXxmyqJgmVgpAPLWrv9x2w";
+                playerKey = "ixON7xY4JKTOlSbgZ8X3SdhOMmadP4LIF8Hn8F9QMnk";
+              };
+              lab = {
+                host = "lab.lan";
+                serverKey = "jMXT3iiJvwqfy-_zA6nU2IBw3gipHjUMu_gAPDzjfy4";
+                playerKey = "W0_isw8jmaRm9KZCzju4zAYm5qfBTdGFUFns4jrwwxY";
+              };
+            };
+            zones.house = {
+              title = "House";
+              leader = "kitchen";
+              rooms = [
+                "kitchen"
+                "lab"
+              ];
+            };
+            secrets = {
+              serverKeyFile = "/run/secrets/nixtune-room/server-key";
+              playerKeyFile = "/run/secrets/nixtune-room/player-key";
+              serverPskFiles = {
+                kitchen = "/run/secrets/nixtune-room/server-psk/kitchen";
+                lab = "/run/secrets/nixtune-room/server-psk/lab";
+              };
+              playerPskFiles = {
+                kitchen = "/run/secrets/nixtune-room/player-psk/kitchen";
+                lab = "/run/secrets/nixtune-room/player-psk/lab";
+              };
+            };
+          };
+        };
+      };
+
       # The same host with a USB DAC and AirPlay 2: shairport-sync's
       # AirPlay 2 build, NQPTP and the firewall that goes with them.
       rehearsalAirplay = rehearsalHost {
@@ -379,6 +431,7 @@
         x86_64-linux = {
           rehearsal = rehearsal.config.system.build.toplevel;
           rehearsal-multiroom = rehearsalMultiroom.config.system.build.toplevel;
+          rehearsal-zone = rehearsalZone.config.system.build.toplevel;
           rehearsal-airplay = rehearsalAirplay.config.system.build.toplevel;
           rehearsal-catalog = rehearsalCatalog.config.system.build.toplevel;
           pi5-dac2hd-nixos-hardware =
@@ -386,6 +439,12 @@
               nixosHardwareHost;
           # MultiroomRehearsal: two rooms in VMs. Needs KVM.
           multiroom = import ./nix/tests/multiroom.nix {
+            inherit self;
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
+          # ZonesRehearsal: the same two rooms declared as one zone.
+          # Needs KVM.
+          zones = import ./nix/tests/zones.nix {
             inherit self;
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };

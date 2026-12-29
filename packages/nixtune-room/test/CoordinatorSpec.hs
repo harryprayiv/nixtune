@@ -3,6 +3,7 @@ module CoordinatorSpec (spec) where
 import Data.Int (Int64)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
+import Data.Set qualified as Set
 import Generators
 import Nixtune.Room.Clock (Duration (..), Instant (..), Millis (..), milliseconds)
 import Nixtune.Room.Coordinator
@@ -29,6 +30,26 @@ scenarioWith cfg name = foldl go (initialState name, [])
 -- | The same, on a room whose deck carries the sound.
 conducted :: RoomName -> [(Int64, Event)] -> (RoomState, [[Effect]])
 conducted = scenarioWith conductorConfig
+
+-- | The same, on a room declared in the house zone, which the lab
+-- leads and the kitchen follows.
+zoned :: RoomName -> [(Int64, Event)] -> (RoomState, [[Effect]])
+zoned = scenarioWith zonedConfig
+
+-- | What a room's status says to a probe: whom it holds, whom it
+-- follows, and whether it stands apart from its zone.
+view :: [RoomName] -> Maybe RoomName -> Bool -> Maybe PeerView
+view audience source stood = Just (PeerView (Set.fromList audience) Nothing source stood)
+
+-- | The kitchen, come into its zone by itself: it looked to the lab at
+-- its first tick, found it leading, and followed it.
+kitchenAtHome :: [(Int64, Event)]
+kitchenAtHome =
+  [ (0, MpdPlaying False)
+  , (1, Tick)
+  , (50, PeerProbed lab (view [] Nothing False))
+  , (300, HoldAnswered lab (Right ()))
+  ]
 
 -- | The lab, feeding the kitchen and the living room.
 labHoldingBoth :: [(Int64, Event)]
@@ -137,10 +158,10 @@ spec = do
       last es `shouldBe` [Act (AskRelease lab), Act EnableAlsa, StatusChanged]
       path st `shouldBe` Direct
     it "asks to be held again when a source that came back no longer lists it" $ do
-      let (_, es) = scenario kitchen (kitchenFollowingLab <> [(1000, PeerProbed lab (Just (PeerView mempty Nothing)))])
+      let (_, es) = scenario kitchen (kitchenFollowingLab <> [(1000, PeerProbed lab (Just (PeerView mempty Nothing Nothing False)))])
       last es `shouldBe` [Act (AskHold lab)]
     it "follows its source to the room it moved to" $ do
-      let (st, es) = scenario kitchen (kitchenFollowingLab <> [(1000, PeerProbed lab (Just (PeerView mempty (Just livingRoom))))])
+      let (st, es) = scenario kitchen (kitchenFollowingLab <> [(1000, PeerProbed lab (Just (PeerView mempty (Just livingRoom) Nothing False)))])
       last es `shouldBe` [Act (AskHold livingRoom), StatusChanged]
       path st `shouldBe` PeerServer livingRoom
     it "is suspended in its source during AirPlay and held again after" $ do
@@ -327,6 +348,162 @@ spec = do
             scenario kitchen [(0, req 1 (ReqFollow kitchen)), (1, req 2 (ReqFollow attic)), (2, req 3 (ReqInterruptionStarts Upnp)), (3, req 4 (ReqFollow lab))]
       map (filter isReply) es `shouldBe` [[no 1 IsSelf], [no 2 UnknownRoom], [ok 3], [no 4 RoomInterrupted]]
 
+  describe "a room of a zone" $ do
+    it "looks to its zone's leader at its first tick, with nobody asking" $ do
+      let (_, es) = zoned kitchen (take 2 kitchenAtHome)
+      [p | p@(Probe _) <- last es] `shouldBe` [Probe lab]
+    it "follows its leader by itself, and owes nobody an answer for it" $ do
+      let (st, es) = zoned kitchen kitchenAtHome
+      es !! 2 `shouldBe` [Act (Route CardPlayer False), Act (AskHold lab), StatusChanged]
+      path st `shouldBe` PeerServer lab
+      [() | Reply _ _ <- concat es] `shouldBe` []
+    it "tries again at the next probe when its leader could not hold it" $ do
+      let (st, es) =
+            zoned kitchen (take 3 kitchenAtHome <> [(300, HoldAnswered lab (Left PlayerNotReady)), (2000, Tick), (2050, PeerProbed lab (view [] Nothing False))])
+      path st `shouldBe` PeerServer lab
+      last es `shouldContain` [Act (AskHold lab)]
+    it "is not a page's to send elsewhere: follow, own and silence are refused" $ do
+      let (st, es) = zoned kitchen (kitchenAtHome <> [(1000, req 1 (ReqFollow livingRoom)), (1001, req 2 ReqOwn), (1002, req 3 ReqSilence)])
+      drop 4 es `shouldBe` [[no 1 InZone], [no 2 InZone], [no 3 InZone]]
+      path st `shouldBe` PeerServer lab
+    it "waits for a leader that is away for as long as it takes, where another room would go back to itself" $ do
+      let away = kitchenAtHome <> [(1000, PeerProbed lab Nothing), (400000, Tick)]
+          (st, es) = zoned kitchen away
+      path st `shouldBe` PeerServer lab
+      [p | p@(Probe _) <- last es] `shouldBe` [Probe lab]
+      -- The same room in no zone gives up after the orphan timeout.
+      let (st', _) = conducted kitchen ([(0, MpdPlaying False), (1, req 1 (ReqFollow lab)), (300, HoldAnswered lab (Right ()))] <> drop 4 away)
+      path st' `shouldBe` Direct
+    it "asks to be held again when its leader came back from a restart" $ do
+      let (_, es) = zoned kitchen (kitchenAtHome <> [(5000, PeerProbed lab (view [] Nothing False))])
+      last es `shouldBe` [Act (AskHold lab)]
+      let (_, es') = zoned kitchen (kitchenAtHome <> [(5000, PeerProbed lab (view [kitchen] Nothing False))])
+      last es' `shouldBe` []
+    it "follows its leader into another room's group, and back out of it" $ do
+      let grouped = kitchenAtHome <> [(5000, PeerProbed lab (view [] (Just livingRoom) False))]
+          (st, es) = zoned kitchen grouped
+      path st `shouldBe` PeerServer livingRoom
+      last es `shouldBe` [Act (AskHold livingRoom), StatusChanged]
+      let (st', es') = zoned kitchen (grouped <> [(5300, HoldAnswered livingRoom (Right ())), (9000, Tick), (9050, PeerProbed lab (view [] Nothing False))])
+      path st' `shouldBe` PeerServer lab
+      last es' `shouldBe` [Act (AskHold lab), StatusChanged]
+      -- Meanwhile it keeps an eye on both: the room it plays and its leader.
+      [p | p@(Probe _) <- es' !! 6] `shouldBe` [Probe livingRoom, Probe lab]
+    it "leads its zone for as long as its leader follows it" $ do
+      let (st, es) = zoned kitchen (kitchenAtHome <> [(5000, req 1 (ReqHold lab)), (5500, PlayerAvailable lab), (7000, Tick), (7050, PeerProbed lab (view [] (Just kitchen) False))])
+      intent st `shouldBe` Own
+      Map.lookup lab (members st) `shouldBe` Just Held
+      last es `shouldBe` []
+      -- And goes back to following when the leader leads again.
+      let (st', _) =
+            zoned kitchen (kitchenAtHome <> [(5000, req 1 (ReqHold lab)), (5500, PlayerAvailable lab), (8000, PlayerGone lab), (9000, Tick), (9050, PeerProbed lab (view [] Nothing False))])
+      intent st' `shouldBe` Following lab
+    it "goes back to itself when asked to leave its zone, and keeps that across restarts" $ do
+      let (st, es) = zoned kitchen (kitchenAtHome <> [(1000, req 1 ReqZoneLeave)])
+      last es `shouldBe` [Act Hush, Act (AskRelease lab), Act (Route CardDeck False), PersistApart True, ok 1, StatusChanged]
+      (path st, apart st) `shouldBe` (Direct, True)
+      -- Apart, it is a room like any other: it does not look to the lab,
+      -- and a page may send it where it likes.
+      let (st', es') = zoned kitchen (kitchenAtHome <> [(1000, req 1 ReqZoneLeave), (3000, Tick), (3001, req 2 (ReqFollow livingRoom))])
+      [p | p@(Probe _) <- es' !! 5] `shouldBe` []
+      intent st' `shouldBe` Following livingRoom
+    it "comes home at once when asked to rejoin" $ do
+      let (st, es) = zoned kitchen (kitchenAtHome <> [(1000, req 1 ReqZoneLeave), (2000, req 2 ReqZoneRejoin), (2050, PeerProbed lab (view [] Nothing False))])
+      es !! 5 `shouldBe` [PersistApart False, Probe lab, ok 2, StatusChanged]
+      (path st, apart st) `shouldBe` (PeerServer lab, False)
+    it "is on its own while its leader stands apart, and home again when the leader is back" $ do
+      let split = kitchenAtHome <> [(5000, PeerProbed lab (view [] Nothing True))]
+          (st, es) = zoned kitchen split
+      (path st, leaderApart st, apart st) `shouldBe` (Direct, True, False)
+      last es `shouldBe` [Act Hush, Act (AskRelease lab), Act (Route CardDeck False), StatusChanged]
+      -- While the zone is split a page may send it elsewhere, and its
+      -- leader's being apart does not undo that.
+      let (st', _) = zoned kitchen (split <> [(6000, req 1 (ReqFollow livingRoom)), (6300, HoldAnswered livingRoom (Right ())), (7000, PeerProbed lab (view [] Nothing True))])
+      intent st' `shouldBe` Following livingRoom
+      -- The zone put together again takes it back.
+      let (st'', _) = zoned kitchen (split <> [(7000, Tick), (7050, PeerProbed lab (view [] Nothing False))])
+      (path st'', leaderApart st'') `shouldBe` (PeerServer lab, False)
+    it "is taken by AirPlay like any follower, and is back in its zone after" $ do
+      let (st, es) = zoned kitchen (kitchenAtHome <> [(1000, req 1 (ReqInterruptionStarts AirPlay)), (5000, req 2 (ReqInterruptionEnds AirPlay))])
+      drop 4 es
+        `shouldBe` [ [Act (Route CardAway False), Act (AskSuspend lab), ok 1, StatusChanged]
+                   , [Act (Route CardPlayer False), Act (AskHold lab), ok 2, StatusChanged]
+                   ]
+      path st `shouldBe` PeerServer lab
+    it "asked to leave while AirPlay has its speaker, is on its own when AirPlay ends" $ do
+      let (st, es) =
+            zoned kitchen (kitchenAtHome <> [(1000, req 1 (ReqInterruptionStarts AirPlay)), (2000, req 2 ReqZoneLeave), (5000, req 3 (ReqInterruptionEnds AirPlay))])
+      es !! 5 `shouldBe` [Act (AskRelease lab), PersistApart True, ok 2, StatusChanged]
+      (path st, intent st) `shouldBe` (Direct, Own)
+    it "says no-zone to a room that is declared in none" $ do
+      let (_, es) = conducted kitchen [(0, req 1 ReqZoneLeave), (1, req 2 ReqZoneRejoin)]
+      es `shouldBe` [[no 1 NoZone], [no 2 NoZone]]
+
+  describe "a zone's leader" $ do
+    it "is a room like any other until its followers come to it" $ do
+      let (st, es) = zoned lab [(0, MpdPlaying True), (1, Tick)]
+      [p | p@(Probe _) <- last es] `shouldBe` []
+      path st `shouldBe` Direct
+    it "may take its whole zone into another room's group, and bring it back" $ do
+      let (st, _) = zoned lab (labHoldingKitchen <> [(1000, req 4 (ReqFollow livingRoom)), (1300, HoldAnswered livingRoom (Right ()))])
+      intent st `shouldBe` Following livingRoom
+      let (st', _) = zoned lab (labHoldingKitchen <> [(1000, req 4 (ReqFollow livingRoom)), (1300, HoldAnswered livingRoom (Right ())), (5000, req 5 ReqOwn)])
+      intent st' `shouldBe` Own
+    it "splits its zone by standing apart, and says so in what it tells its followers" $ do
+      let (st, es) = zoned lab (labHoldingKitchen <> [(1000, req 4 ReqZoneLeave)])
+      last es `shouldBe` [PersistApart True, ok 4, StatusChanged]
+      apart st `shouldBe` True
+      -- It goes on feeding whoever is still there; they leave by themselves.
+      path st `shouldBe` OwnServer
+
+  describe "a renderer for the group" $ do
+    it "cuts the room's music at once and puts its own sound on the stream, for every room of the group" $ do
+      let (st, es) = zoned lab (labHoldingKitchen <> [(1000, req 4 (ReqRendererStarts AirPlay))])
+      last es `shouldBe` [YieldMpd, ServerRenderer True, ok 4, StatusChanged]
+      fmap renderedBy (rendering st) `shouldBe` Just AirPlay
+      path st `shouldBe` OwnServer
+    it "brings the music back where it was cut when it stops" $ do
+      let (st, es) = zoned lab (labHoldingKitchen <> [(1000, req 4 (ReqRendererStarts AirPlay)), (1010, MpdPlaying False), (9000, req 5 (ReqRendererEnds AirPlay))])
+      last es `shouldBe` [ServerRenderer False, ResumeMpd, ok 5, StatusChanged]
+      rendering st `shouldBe` Nothing
+    it "leaves a room that was paused paused" $ do
+      let (_, es) = zoned lab ([(0, MpdPlaying False), (1, req 1 (ReqHold kitchen)), (500, PlayerAvailable kitchen), (1000, req 4 (ReqRendererStarts AirPlay)), (9000, req 5 (ReqRendererEnds AirPlay))])
+      concat (drop 3 es) `shouldNotContain` [YieldMpd]
+      concat (drop 3 es) `shouldNotContain` [ResumeMpd]
+    it "plays through the room's own speaker from the stream, even with nobody else listening, and gives the card back after" $ do
+      let (st, es) = zoned lab [(0, MpdPlaying True), (10, req 1 (ReqRendererStarts AirPlay))]
+      last es `shouldBe` [YieldMpd, Act (Route CardPlayer True), Act HoldOwnPlayer, ServerRenderer True, ok 1, SendDelays (Map.fromList [(lab, Millis 0)]), StatusChanged]
+      path st `shouldBe` OwnServer
+      let (st', es') = zoned lab [(0, MpdPlaying True), (10, req 1 (ReqRendererStarts AirPlay)), (20, MpdPlaying False), (9000, req 2 (ReqRendererEnds AirPlay))]
+      last es' `shouldBe` [Act Hush, Act ReleaseOwnPlayer, Act (Route CardDeck False), ServerRenderer False, ResumeMpd, ok 2, StatusChanged]
+      path st' `shouldBe` Direct
+    it "wins over the room's own music: started under it, the music is paused again" $ do
+      let (_, es) = zoned lab (labHoldingKitchen <> [(1000, req 4 (ReqRendererStarts AirPlay)), (1010, MpdPlaying False), (3000, MpdPlaying True)])
+      last es `shouldBe` [PauseMpd, StatusChanged]
+    it "takes a leader that had gone into another group back to its own zone" $ do
+      let (st, es) =
+            zoned lab (labHoldingKitchen <> [(1000, req 4 (ReqFollow livingRoom)), (1300, HoldAnswered livingRoom (Right ())), (5000, req 5 (ReqRendererStarts AirPlay))])
+      intent st `shouldBe` Own
+      last es `shouldContain` [ServerRenderer True, ok 5]
+    it "keeps the room where it is: nothing may send it to follow another while it plays" $ do
+      let (st, es) = zoned lab (labHoldingKitchen <> [(1000, req 4 (ReqRendererStarts AirPlay)), (2000, req 5 (ReqFollow livingRoom))])
+      last es `shouldBe` [no 5 RendererPlaying]
+      intent st `shouldBe` Own
+    it "is not for a zone's follower, whose speaker is the zone's" $ do
+      let (_, es) = zoned kitchen (kitchenAtHome <> [(1000, req 1 (ReqRendererStarts AirPlay))])
+      last es `shouldBe` [no 1 InZone]
+    it "waits with the music while AirPlay has the room's own speaker, whichever of the two stops first" $ do
+      -- The renderer ends first: the music is owed to the interruption.
+      let (_, es) =
+            zoned lab (labHoldingKitchen <> [(1000, req 4 (ReqRendererStarts AirPlay)), (1010, MpdPlaying False), (2000, req 5 (ReqInterruptionStarts AirPlay)), (3000, req 6 (ReqRendererEnds AirPlay)), (4000, req 7 (ReqInterruptionEnds AirPlay))])
+      es !! 6 `shouldNotContain` [ResumeMpd]
+      last es `shouldContain` [ResumeMpd]
+      -- The interruption ends first: the music is owed to the renderer.
+      let (_, es') =
+            zoned lab ([(0, MpdPlaying True), (10, req 1 (ReqInterruptionStarts AirPlay)), (20, MpdPlaying False), (1000, req 2 (ReqRendererStarts AirPlay)), (3000, req 3 (ReqInterruptionEnds AirPlay)), (4000, req 4 (ReqRendererEnds AirPlay))])
+      es' !! 4 `shouldNotContain` [ResumeMpd]
+      last es' `shouldContain` [ResumeMpd]
+
   describe "every random run" $ do
     it "never leaves a room silent with nobody listening" $
       everyStep $ \s ->
@@ -348,7 +525,7 @@ spec = do
         Requested (ReplyTo n) rq ->
           let replied = [() | Reply (ReplyTo m) _ <- effects s, m == n]
               waiting = case rq of
-                ReqFollow _ -> fmap pendingReply (pendingFollow (after' s)) == Just (ReplyTo n)
+                ReqFollow _ -> (pendingFollow (after' s) >>= pendingReply) == Just (ReplyTo n)
                 ReqHold f -> case Map.lookup f (members (after' s)) of
                   Just (Joining _ (ReplyTo m)) -> m == n
                   _ -> False
@@ -382,6 +559,53 @@ spec = do
               (st2, _) = step testConfig t (req 9002 (ReqInterruptionEnds AirPlay)) st1
            in not (isInterrupted st) && pendingFollow st == Nothing ==>
                 (intent st2, members st2) === (intent st, members st)
+    it "puts the renderer's sound on the stream exactly while a renderer plays" $
+      everyStep $ \s ->
+        let was = isJust (rendering (before' s))
+            is = isJust (rendering (after' s))
+         in [b | ServerRenderer b <- effects s] === [is | was /= is]
+    it "never follows another room while a renderer plays to its own group" $
+      everyStep $ \s ->
+        let st = after' s
+         in not (isJust (rendering st)) || currentSource st == Nothing
+
+  describe "every random run in a zone" $ do
+    it "never leaves a room silent with nobody listening" $
+      everyZonedStep $ \s ->
+        let st = after' s
+         in intent st /= Silent || streaming st || isJust (interruption st)
+    it "never follows itself" $
+      everyZonedStep $ \s -> currentSource (after' s) =/= Just (self (after' s))
+    it "answers each request at most once" $
+      property $
+        forAll genZonedRun $ \r ->
+          let replies = [n | s <- runEventsWith zonedConfig r, Reply (ReplyTo n) _ <- effects s]
+           in length replies === Map.size (Map.fromList [(n, ()) | n <- replies])
+    it "refuses a page that would send a room of the zone elsewhere" $
+      everyZonedStep $ \s -> case event s of
+        Requested (ReplyTo n) rq
+          | atHome zonedConfig (before' s)
+          , not (isInterrupted (before' s))
+          , rq `elem` (ReqOwn : ReqSilence : map ReqFollow home)
+          , rq /= ReqFollow (self (before' s)) ->
+              [x | Reply (ReplyTo m) x <- effects s, m == n] === [Left InZone]
+        _ -> property True
+    it "keeps what it is told to keep exactly when a room leaves its zone or rejoins it" $
+      everyZonedStep $ \s ->
+        [b | PersistApart b <- effects s] === [apart (after' s) | apart (before' s) /= apart (after' s)]
+    it "changes whether a room stands apart only when the room is asked to" $
+      everyZonedStep $ \s -> case event s of
+        Requested _ ReqZoneLeave -> property True
+        Requested _ ReqZoneRejoin -> property True
+        _ -> apart (after' s) === apart (before' s)
+    it "aligns exactly the rooms in the group" $
+      everyZonedStep $ \s ->
+        let st = after' s
+         in Map.keysSet (appliedDelays st) === (if streaming st then focusMembers st else mempty)
+    it "never follows another room while a renderer plays to its own group" $
+      everyZonedStep $ \s ->
+        let st = after' s
+         in not (isJust (rendering st)) || currentSource st == Nothing
   where
     isReply (Reply _ _) = True
     isReply _ = False
@@ -390,3 +614,13 @@ spec = do
 
 everyStep :: Testable p => (Stepped -> p) -> Property
 everyStep f = property $ forAll genRun $ \r -> conjoin [counterexample (show s) (f s) | s <- runEvents r]
+
+-- | The same, for the two rooms of the house zone, each with the zone
+-- in its configuration.
+everyZonedStep :: Testable p => (Stepped -> p) -> Property
+everyZonedStep f = property $ forAll genZonedRun $ \r -> conjoin [counterexample (show s) (f s) | s <- runEventsWith zonedConfig r]
+
+-- | A run on the kitchen or the lab, never the living room, which the
+-- house zone does not hold.
+genZonedRun :: Gen Run
+genZonedRun = genRun `suchThat` ((/= livingRoom) . runRoom)

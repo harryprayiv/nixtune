@@ -9,6 +9,7 @@ module Nixtune.Room.Config
   , MpdConfig (..)
   , Secrets (..)
   , SendspinConfig (..)
+  , RendererConfig (..)
   , loadConfig
   , decodeConfig
   , coordinatorConfig
@@ -24,12 +25,14 @@ import Data.ByteString.Lazy qualified as Lazy
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Nixtune.Room.Clock (Millis (..), milliseconds, seconds)
 import Nixtune.Room.Coordinator (Config (..))
 import Nixtune.Room.Name (RoomName, mkRoomName)
 import Nixtune.Room.Outputs (Routing (..))
+import Nixtune.Room.Zone (Zone, mkZone, mkZoneName, zoneRooms)
 import Nixtune.Sendspin.Audio (Container (..), StreamFormat, parseStreamFormat)
 
 data PeerConfig = PeerConfig
@@ -97,6 +100,23 @@ data SendspinConfig = SendspinConfig
   , container :: Container
   -- ^ How a 24-bit sample sits in its four bytes: "s32" from the deck,
   -- "s24in32" from MPD.
+  , renderer :: Maybe RendererConfig
+  -- ^ Present on a room with a renderer that plays to its group: a
+  -- zone's leader with the zone's AirPlay receiver.
+  }
+  deriving stock (Eq, Show)
+
+-- | Where a renderer for the group writes its sound, and how early. The
+-- sound is in the stream's own format, a 24-bit sample as a full-scale
+-- 32-bit one, which is what shairport-sync's pipe back end is set to
+-- write (nix/module/zone-airplay.nix).
+data RendererConfig = RendererConfig
+  { rendererFifo :: FilePath
+  , rendererLeadMs :: Int64
+  -- ^ How long before a sample is to be heard the renderer writes it:
+  -- shairport-sync's audio_backend_buffer_desired_length. The server
+  -- plays each sample this long after it arrives, so what a sender
+  -- shows on its screen and what the rooms play stay together.
   }
   deriving stock (Eq, Show)
 
@@ -109,6 +129,11 @@ data RoomConfig = RoomConfig
   , mpd :: MpdConfig
   , secrets :: Secrets
   , sendspin :: SendspinConfig
+  , roomZone :: Maybe Zone
+  -- ^ The zone this room is declared in (multiroom.zones), if any.
+  , stateDir :: Maybe FilePath
+  -- ^ Where the one thing a room keeps across restarts is kept: whether
+  -- it stands apart from its zone. Nothing where nothing is to be kept.
   }
   deriving stock (Eq, Show)
 
@@ -171,20 +196,39 @@ instance FromJSON Secrets where
 
 instance FromJSON SendspinConfig where
   parseJSON = withObject "sendspin" $ \o -> do
-    strict ["playerPort", "playerPath", "fifo", "format", "container"] o
+    strict ["playerPort", "playerPath", "fifo", "format", "container", "renderer"] o
     fmt <- either fail pure . parseStreamFormat =<< o .: "format"
     box <- o .: "container" >>= \case
       ("s32" :: Text) -> pure FullScale32
       "s24in32" -> pure Low24In32
       other -> fail ("sendspin.container is s32 or s24in32, not " <> Text.unpack other)
-    SendspinConfig <$> o .: "playerPort" <*> o .: "playerPath" <*> o .: "fifo" <*> pure fmt <*> pure box
+    SendspinConfig <$> o .: "playerPort" <*> o .: "playerPath" <*> o .: "fifo" <*> pure fmt <*> pure box <*> o .: "renderer"
+
+instance FromJSON RendererConfig where
+  parseJSON = withObject "renderer" $ \o -> do
+    strict ["fifo", "leadMs"] o
+    lead <- o .: "leadMs"
+    if lead >= 0 && lead <= 2000
+      then RendererConfig <$> o .: "fifo" <*> pure lead
+      else fail "sendspin.renderer.leadMs is 0 to 2000"
+
+-- | This room's zone, as the module writes it: its name, its leader and
+-- its rooms.
+zoneOf :: Value -> Parser Zone
+zoneOf = withObject "zone" $ \o -> do
+  strict ["name", "leader", "rooms"] o
+  name <- o .: "name" >>= \t -> maybe (fail ("bad zone name: " <> Text.unpack t)) pure (mkZoneName t)
+  leader <- roomKey =<< o .: "leader"
+  rooms <- traverse roomKey =<< o .: "rooms"
+  either fail pure (mkZone name leader (Set.fromList rooms))
 
 instance FromJSON RoomConfig where
   parseJSON = withObject "room.json" $ \o -> do
-    strict ["room", "peers", "acoustics", "timing", "listen", "mpd", "secrets", "sendspin"] o
+    strict ["room", "peers", "acoustics", "timing", "listen", "mpd", "secrets", "sendspin", "zone", "stateDir"] o
     r <- roomKey =<< o .: "room"
     ps <- roomMap parseJSON =<< o .: "peers"
     ac <- roomMap (roomMap (fmap Millis . parseJSON)) =<< o .: "acoustics"
+    z <- traverse zoneOf =<< o .: "zone"
     cfg <-
       RoomConfig r ps ac
         <$> o .: "timing"
@@ -192,7 +236,14 @@ instance FromJSON RoomConfig where
         <*> o .: "mpd"
         <*> o .: "secrets"
         <*> o .: "sendspin"
-    if Map.member r ps then pure cfg else fail "peers must include this room"
+        <*> pure z
+        <*> o .: "stateDir"
+    case z of
+      _ | not (Map.member r ps) -> fail "peers must include this room"
+      Just zn
+        | not (r `Set.member` zoneRooms zn) -> fail "zone must be this room's own: it does not list this room"
+        | not (zoneRooms zn `Set.isSubsetOf` Map.keysSet ps) -> fail "zone names a room that is not in peers"
+      _ -> pure cfg
 
 decodeConfig :: Lazy.ByteString -> Either String RoomConfig
 decodeConfig = eitherDecode
@@ -211,6 +262,7 @@ coordinatorConfig c =
     , maxSuspension = milliseconds (maxSuspensionMs t)
     , routing = mpdRouting (mpd c)
     , calibrationPatience = seconds 20
+    , zone = roomZone c
     }
   where
     t = timing c

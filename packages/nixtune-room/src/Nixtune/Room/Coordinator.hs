@@ -10,6 +10,25 @@
 -- not be held came on 2026-12-14, with switching through the deck's
 -- Conductor ("Nixtune.Room.Outputs"). MOVE and the shared library come
 -- in a later stage.
+--
+-- ZONES, 2026-12-27. A zone is declared ("Nixtune.Room.Zone"): its
+-- leader plays its own queue and the other rooms follow it, always,
+-- with nobody asking. Nothing new is stored for that and no room tells
+-- another what to be. A zone's follower keeps itself where it belongs
+-- by the same reconciliation every follower already runs: it probes
+-- its zone's leader at every tick and follows whatever the leader is
+-- playing ('homeProbed'), which is the leader itself, or the room the
+-- leader follows when the whole zone has been grouped with another. A
+-- room that restarts therefore comes back into its zone by itself, and
+-- so does one whose leader was away. A page cannot send such a room
+-- elsewhere (refused InZone); it can ask it to stand apart from its
+-- zone ('ReqZoneLeave'), which is the one thing kept across restarts.
+--
+-- A RENDERER FOR THE GROUP, the same day. A zone's own AirPlay receiver
+-- does not take one room's card the way a room's receiver does (an
+-- interruption). Its sound goes onto the room's stream in the place of
+-- the room's own music ('ReqRendererStarts'), so the room's speaker
+-- and every room it feeds play it, in time, each at its own level.
 module Nixtune.Room.Coordinator
   ( Config (..)
   , PeerView (..)
@@ -18,12 +37,14 @@ module Nixtune.Room.Coordinator
   , step
   , focusMembers
   , clickLeads
+  , zoneLeaderFor
+  , atHome
   )
 where
 
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Nixtune.Room.Clock (Duration, Instant, Millis (..), after)
@@ -32,6 +53,7 @@ import Nixtune.Room.Name (RoomName)
 import Nixtune.Room.Outputs (Action (..), Routing (..), plan)
 import Nixtune.Room.Protocol (Interrupter, PlayerFault (..), Refusal (..), ReplyTo, Request (..))
 import Nixtune.Room.State
+import Nixtune.Room.Zone (Zone, zoneLeader)
 
 data Config = Config
   { peers :: Map RoomName Millis
@@ -48,13 +70,21 @@ data Config = Config
   -- Conductor or by turning MPD's outputs on and off.
   , calibrationPatience :: Duration
   -- ^ How long a calibration runs after it was last asked for.
+  , zone :: Maybe Zone
+  -- ^ The zone this room is declared in, if any.
   }
   deriving stock (Eq, Show)
 
--- | What a probe of a source's status returns that the coordinator uses.
+-- | What a probe of a room's status returns that the coordinator uses.
 data PeerView = PeerView
   { viewAudience :: Set RoomName
   , viewMovedTo :: Maybe RoomName
+  , viewSource :: Maybe RoomName
+  -- ^ The room it follows, when it follows one. A zone's follower
+  -- follows what its leader follows.
+  , viewApart :: Bool
+  -- ^ Whether it stands apart from its zone. Said by a zone's leader,
+  -- it means the zone is split.
   }
   deriving stock (Eq, Show)
 
@@ -95,6 +125,12 @@ data Effect
     -- how long before the focus room's click its own leaves its
     -- speakers; Nothing for the music again.
     ServerClicks (Maybe (Map RoomName Millis))
+  | -- | Whether the room's stream carries a renderer's sound in the
+    -- place of the room's own.
+    ServerRenderer Bool
+  | -- | Keep, across restarts, whether this room stands apart from its
+    -- zone.
+    PersistApart Bool
   | Probe RoomName
   | StatusChanged
   deriving stock (Eq, Show)
@@ -201,7 +237,7 @@ handle :: Config -> Instant -> Event -> RoomState -> (RoomState, Out)
 handle cfg now ev st = case ev of
   Requested r req -> request cfg now r req st
   HoldAnswered src result -> holdAnswered src result st
-  PeerProbed src view -> probed now src view st
+  PeerProbed src view -> probed cfg now src view st
   PlayerAvailable f -> playerAvailable cfg f st
   PlayerGone f -> playerGone now f st
   PlayerFailing f fault -> case Map.lookup f (members st) of
@@ -218,7 +254,12 @@ handle cfg now ev st = case ev of
       -- once and then, when a fade outlasted the two seconds the server
       -- discards for, played them the end of it: heard on 2026-12-14.
       -- The stream is left alone and every room hears the fade.
-      afterwards [FlushAndSeekBack | mpdPlaying st, not b, streaming st, routing cfg == ByOutputs]
+      afterwards [FlushAndSeekBack | mpdPlaying st, not b, streaming st, routing cfg == ByOutputs, isNothing (rendering st)]
+        -- THE RENDERER WINS, as it does on a room alone. While a
+        -- renderer plays to the group the stream is its sound, and the
+        -- room's own music started under it would run on unheard; it is
+        -- paused again where it is.
+        <> afterwards [PauseMpd | b, isJust (rendering st)]
     )
   Tick -> tick cfg now st
 
@@ -230,7 +271,81 @@ known cfg r = Map.member r (peers cfg)
 dropPending :: RoomState -> (RoomState, Out)
 dropPending st = case pendingFollow st of
   Nothing -> (st, mempty)
-  Just p -> (st {pendingFollow = Nothing}, reply (pendingReply p) (Left Busy))
+  Just p -> (st {pendingFollow = Nothing}, answer p (Left Busy))
+
+-- | The answer to whoever is owed one for a follow, which is nobody
+-- when the room set out by itself to follow its zone.
+answer :: PendingFollow -> Either Refusal () -> Out
+answer p x = maybe mempty (`reply` x) (pendingReply p)
+
+-- | The leader of this room's zone, when the room is declared in one,
+-- is not its leader, and has not been asked to stand apart: the room
+-- it keeps an eye on.
+zoneLeaderFor :: Config -> RoomState -> Maybe RoomName
+zoneLeaderFor cfg st = case zone cfg of
+  Just z | not (apart st), zoneLeader z /= self st -> Just (zoneLeader z)
+  _ -> Nothing
+
+-- | Whether this room's speaker is its zone's: it has a leader to
+-- follow, and that leader has not split the zone. Such a room follows
+-- by itself and is not a page's to send elsewhere.
+atHome :: Config -> RoomState -> Bool
+atHome cfg st = isJust (zoneLeaderFor cfg st) && not (leaderApart st)
+
+-- | This room's speaker goes to another room's server (rule
+-- FollowRequested), for a page that asked or for the room's own zone.
+follow :: Config -> Instant -> Maybe ReplyTo -> RoomName -> RoomState -> (RoomState, Out)
+follow cfg now r t st =
+  ( st
+      { intent = Following t
+      , pendingFollow = Just (PendingFollow r t (intent st))
+      , sourceUnreachableSince = Nothing
+      , -- THE LEAD CHANGES HANDS. A room asked to follow one of
+        -- its own followers lets that follower go first. Kept, the
+        -- two rooms each held the other's player, and each room's
+        -- own server and the other's took its player from one
+        -- another every two seconds: on nixtune and labtunes on
+        -- 2026-12-14, for three minutes, with no sound.
+        members = swapped
+      , audienceEmptySince = if leads then emptiedAt now swapped (audienceEmptySince st) else audienceEmptySince st
+      }
+  , (if leads then supersede t st <> before [ServerRelease t] else mempty)
+      <>
+    -- Where MPD writes the card, MPD is paused first, which is
+    -- what frees the card. Where the deck does, the deck is asked
+    -- for the card first and gives it up over the handover ramp,
+    -- and MPD is paused behind it: paused first, the room would
+    -- sit through the listener's whole fade out before it joined.
+    (if routing cfg == ByConductor then afterwards else before)
+      -- A source that hands the lead over has nobody left to hear
+      -- its own music, so that is paused too.
+      [PauseMpd | mpdPlaying st, not (streaming st) || leads]
+  )
+  where
+    -- Whether the room asked for is one of this room's own followers,
+    -- and this room's audience without it.
+    leads = Map.member t (members st)
+    swapped = Map.delete t (members st)
+
+-- | This room's speaker plays this room's own music again.
+goOwn :: RoomState -> RoomState
+goOwn st = st {intent = Own, sourceUnreachableSince = Nothing}
+
+-- | The room stops following, whoever has its speaker. With the speaker
+-- the room's own to move, the change of path lets its source know
+-- ("Nixtune.Room.Outputs"). During an interruption nothing moves until
+-- it ends, so what the room goes back to then is changed as well, and
+-- the source, which is keeping a place for it, is told to let go.
+unfollow :: RoomState -> (RoomState, Out)
+unfollow st = case interruption st of
+  Nothing -> (if isJust (currentSource st) then goOwn st else st, mempty)
+  Just i ->
+    let back = resumeIntent (resumption i)
+        sources = [src | Following src <- [intent st, back]]
+        st' = if isJust (currentSource st) then goOwn st else st
+     in ( st' {interruption = Just i {resumption = (resumption i) {resumeIntent = if null sources then back else Own}}}
+        , afterwards [Act (AskRelease src) | src <- take 1 sources]
+        )
 
 -- | A member's earlier pending reply, if any, answered Busy.
 supersede :: RoomName -> RoomState -> Out
@@ -245,43 +360,22 @@ request cfg now r req st = case req of
     | not (known cfg t) -> refuse UnknownRoom
     | t == self st -> refuse IsSelf
     | isInterrupted st -> refuse RoomInterrupted
+    | atHome cfg st -> refuse InZone
+    | isJust (rendering st) -> refuse RendererPlaying
     | isJust (pendingFollow st) -> refuse Busy
     | intent st == Following t -> ok st
-    | otherwise ->
-        ( st
-            { intent = Following t
-            , pendingFollow = Just (PendingFollow r t (intent st))
-            , sourceUnreachableSince = Nothing
-            , -- THE LEAD CHANGES HANDS. A room asked to follow one of
-              -- its own followers lets that follower go first. Kept, the
-              -- two rooms each held the other's player, and each room's
-              -- own server and the other's took its player from one
-              -- another every two seconds: on nixtune and labtunes on
-              -- 2026-12-14, for three minutes, with no sound.
-              members = swapped
-            , audienceEmptySince = if leads then emptiedAt now swapped (audienceEmptySince st) else audienceEmptySince st
-            }
-        , (if leads then supersede t st <> before [ServerRelease t] else mempty)
-            <>
-          -- Where MPD writes the card, MPD is paused first, which is
-          -- what frees the card. Where the deck does, the deck is asked
-          -- for the card first and gives it up over the handover ramp,
-          -- and MPD is paused behind it: paused first, the room would
-          -- sit through the listener's whole fade out before it joined.
-          (if routing cfg == ByConductor then afterwards else before)
-            -- A source that hands the lead over has nobody left to hear
-            -- its own music, so that is paused too.
-            [PauseMpd | mpdPlaying st, not (streaming st) || leads]
-        )
+    | otherwise -> follow cfg now (Just r) t st
   -- OwnRequested
   ReqOwn
     | isInterrupted st -> refuse RoomInterrupted
+    | atHome cfg st -> refuse InZone
     | otherwise ->
         let (st', out) = dropPending st
-         in (st' {intent = Own, sourceUnreachableSince = Nothing}, out <> reply r (Right ()))
+         in (goOwn st', out <> reply r (Right ()))
   -- SilenceRequested
   ReqSilence
     | isInterrupted st -> refuse RoomInterrupted
+    | atHome cfg st -> refuse InZone
     | otherwise ->
         let (st', out) = dropPending st
          in (st' {intent = Silent, sourceUnreachableSince = Nothing}, out <> reply r (Right ()))
@@ -367,16 +461,38 @@ request cfg now r req st = case req of
          in ( st {trims = if Map.null forFocus' then Map.delete f (trims st) else Map.insert f forFocus' (trims st)}
             , reply r (Right ())
             )
+  -- ZoneLeft. The room's speaker is its own again, paused where its
+  -- own queue was, and it stays apart through restarts. A zone's leader
+  -- that stands apart has split the zone: its followers see it at
+  -- their next probe and go back to themselves.
+  ReqZoneLeave
+    | isNothing (zone cfg) -> refuse NoZone
+    | apart st -> ok st
+    | otherwise ->
+        let (st', out)
+              | atHome cfg st =
+                  let (a, o1) = dropPending st
+                      (b, o2) = unfollow a
+                   in (b, o1 <> o2)
+              | otherwise = (st, mempty)
+         in (st' {apart = True, leaderApart = False}, out <> afterwards [PersistApart True] <> reply r (Right ()))
+  -- ZoneRejoined. The room looks to its zone's leader at once, and its
+  -- next probes take it home.
+  ReqZoneRejoin
+    | isNothing (zone cfg) -> refuse NoZone
+    | not (apart st) -> ok st
+    | otherwise ->
+        let st' = st {apart = False, leaderApart = False}
+         in ( st'
+            , afterwards (PersistApart False : [Probe l | Just l <- [zoneLeaderFor cfg st']]) <> reply r (Right ())
+            )
+  -- RendererStarts
+  ReqRendererStarts by -> rendererStarts cfg r by st
+  -- RendererEnds
+  ReqRendererEnds by -> rendererEnds r by st
   where
     refuse why = (st, reply r (Left why))
     ok s = (s, reply r (Right ()))
-    -- For ReqFollow: whether the room asked for is one of this room's
-    -- own followers, and this room's audience without it.
-    target = case req of
-      ReqFollow t -> Just t
-      _ -> Nothing
-    leads = maybe False (`Map.member` members st) target
-    swapped = maybe id Map.delete target (members st)
 
 -- | Restart the grace period when the last member has just gone.
 emptiedAt :: Instant -> Map RoomName Member -> Maybe Instant -> Maybe Instant
@@ -397,7 +513,7 @@ interruptionStarts r by st = case interruption st of
           Nothing -> (st, mempty)
           Just p ->
             ( st {pendingFollow = Nothing, intent = pendingPrevious p}
-            , reply (pendingReply p) (Left RoomInterrupted)
+            , answer p (Left RoomInterrupted)
                 <> afterwards [Act (AskRelease (pendingTarget p))]
             )
         alone = intent st1 == Own && not (streaming st1)
@@ -412,31 +528,139 @@ interruptionEnds r by st = case interruption st of
   Just i
     | interruptedBy i == by ->
         let saved = resumption i
-         in ( st
+            st' =
+              st
                 { interruption = Nothing
                 , intent = resumeIntent saved
                 , sourceUnreachableSince = Nothing
                 }
-            , afterwards [ResumeMpd | resumeMpdPlaying saved] <> reply r (Right ())
+         in case rendering st of
+              -- A renderer is still playing to the group, on a stream
+              -- the room's own music must stay off: what the
+              -- interruption owed the music, the renderer owes it now.
+              Just rd ->
+                ( st' {rendering = Just rd {renderResume = renderResume rd || resumeMpdPlaying saved}}
+                , reply r (Right ())
+                )
+              Nothing -> (st', afterwards [ResumeMpd | resumeMpdPlaying saved] <> reply r (Right ()))
+  _ -> (st, reply r (Right ()))
+
+-- | RendererStarts: a renderer that plays to this room's group is
+-- about to send sound. The room's own music is cut at once, with no
+-- fade (the same cut AirPlay gets on a room alone), and the stream is
+-- the renderer's from here: 'streaming' is true while it plays, so the
+-- room's own speaker plays the stream like any room of the group, even
+-- a room that feeds nobody else.
+--
+-- A room that was following another leaves it for this: the renderer
+-- is this room's, and what it plays is heard where this room leads.
+-- For a zone's leader that had taken its zone into another group, the
+-- zone comes back to it, since its followers follow what it does.
+rendererStarts :: Config -> ReplyTo -> Interrupter -> RoomState -> (RoomState, Out)
+rendererStarts cfg r by st = case rendering st of
+  Just rd
+    | renderedBy rd == by -> (st, reply r (Right ()))
+    | otherwise -> (st, reply r (Left Busy))
+  Nothing
+    | atHome cfg st -> (st, reply r (Left InZone))
+    | otherwise ->
+        let -- A follow still waiting on its source is abandoned. The
+            -- source is not told: this room's own server takes its
+            -- player in the same step, which displaces any other
+            -- (Sendspin's multiple-server rule), and the hook that
+            -- asked must be answered at once (HooksAnswerFast).
+            (st1, out1) = case pendingFollow st of
+              Nothing -> (st, mempty)
+              Just p -> (st {pendingFollow = Nothing, intent = pendingPrevious p}, answer p (Left Busy))
+            (st2, out2) = unfollow st1
+            playing = mpdPlaying st2
+         in ( st2 {rendering = Just (Rendering by playing)}
+            , out1 <> before [YieldMpd | playing] <> afterwards [ServerRenderer True] <> reply r (Right ()) <> out2
             )
+
+-- | RendererEnds: the stream is the room's own again, and its music
+-- plays again if the renderer cut it. While something else has the
+-- room's speaker (an interruption), the music waits for that to end.
+rendererEnds :: ReplyTo -> Interrupter -> RoomState -> (RoomState, Out)
+rendererEnds r by st = case rendering st of
+  Just rd
+    | renderedBy rd == by ->
+        let st' = st {rendering = Nothing}
+            off = afterwards [ServerRenderer False]
+         in case interruption st' of
+              Just i
+                | renderResume rd ->
+                    ( st' {interruption = Just i {resumption = (resumption i) {resumeMpdPlaying = True}}}
+                    , off <> reply r (Right ())
+                    )
+              _ -> (st', off <> afterwards [ResumeMpd | renderResume rd] <> reply r (Right ()))
   _ -> (st, reply r (Right ()))
 
 holdAnswered :: RoomName -> Either Refusal () -> RoomState -> (RoomState, Out)
 holdAnswered src result st = case pendingFollow st of
   Just p
     | pendingTarget p == src -> case result of
-        Right () -> (st {pendingFollow = Nothing}, reply (pendingReply p) (Right ()))
+        Right () -> (st {pendingFollow = Nothing}, answer p (Right ()))
         Left why ->
           ( st {pendingFollow = Nothing, intent = pendingPrevious p}
-          , reply (pendingReply p) (Left why)
+          , answer p (Left why)
           )
   _ -> (st, mempty)
 
--- | FollowerReconciles, from a probe's result.
-probed :: Instant -> RoomName -> Maybe PeerView -> RoomState -> (RoomState, Out)
-probed now src view st
-  | currentSource st /= Just src = (st, mempty)
+-- | A probe's result: of the room this one follows (FollowerReconciles),
+-- or of its zone's leader (ZoneFollowerReconciles), which is often the
+-- same room.
+probed :: Config -> Instant -> RoomName -> Maybe PeerView -> RoomState -> (RoomState, Out)
+probed cfg now src view st
   | isInterrupted st || isJust (pendingFollow st) = (st, mempty)
+  | zoneLeaderFor cfg st == Just src = homeProbed cfg now src view st
+  | otherwise = sourceProbed now src view st
+
+-- | ZoneFollowerReconciles: what this room's zone leader says of
+-- itself decides where this room's speaker belongs.
+--
+--   the leader stands apart      the zone is split: this room is on
+--                                its own, its speaker its own again
+--   the leader follows a room    so does this room, since the whole
+--                                zone was grouped with another; if
+--                                that room is this one, this room
+--                                leads its zone for now
+--   otherwise                    this room follows the leader
+--
+-- A leader that does not answer changes nothing: the room stays where
+-- it is and looks again at the next tick, for as long as it takes. A
+-- zone's follower is never orphaned (rule ListenerOrphaned): it has no
+-- other place to be.
+homeProbed :: Config -> Instant -> RoomName -> Maybe PeerView -> RoomState -> (RoomState, Out)
+homeProbed cfg now leader view st = case view of
+  Nothing -> sourceProbed now leader view st
+  Just v
+    | viewApart v ->
+        -- Only a room that was in the zone until now goes back to
+        -- itself: one already on its own may be following another room
+        -- because somebody asked it to.
+        ( if not (leaderApart st) && isJust (currentSource st) then (goOwn st) {leaderApart = True} else st {leaderApart = True}
+        , mempty
+        )
+    | otherwise ->
+        let st' = st {leaderApart = False}
+            wanted = case viewSource v of
+              Just s | s /= leader, known cfg s -> s
+              _ -> leader
+         in if wanted == self st'
+              then (if isJust (currentSource st') then goOwn st' else st', mempty)
+              else
+                if currentSource st' == Just wanted
+                  then (if wanted == leader then sourceProbed now leader view st' else (st', mempty))
+                  else
+                    -- A renderer playing to this room's own group keeps
+                    -- the room where it is until it stops.
+                    if isJust (rendering st') then (st', mempty) else follow cfg now Nothing wanted st'
+
+-- | FollowerReconciles, from a probe of the room this one follows.
+sourceProbed :: Instant -> RoomName -> Maybe PeerView -> RoomState -> (RoomState, Out)
+sourceProbed now src view st
+  | currentSource st /= Just src = (st, mempty)
   | otherwise = case view of
       Nothing ->
         (st {sourceUnreachableSince = Just (fromMaybe now (sourceUnreachableSince st))}, mempty)
@@ -496,16 +720,23 @@ tick cfg now st0 =
   let (st1, out1) = expireMembers cfg now st0
       (st2, out2) = endGrace cfg now st1
       (st3, out3) = orphan cfg now st2
+      quiet = not (isInterrupted st3) && not (isJust (pendingFollow st3))
       out4 = case currentSource st3 of
-        Just src
-          | not (isInterrupted st3) && not (isJust (pendingFollow st3)) -> afterwards [Probe src]
+        Just src | quiet -> afterwards [Probe src]
+        _ -> mempty
+      -- A room declared in a zone looks to its zone's leader at every
+      -- tick, whatever it is doing: that is how it comes into the zone
+      -- after a restart, follows its leader into another group and
+      -- back, and learns that the zone was split or put together again.
+      out4' = case zoneLeaderFor cfg st3 of
+        Just l | quiet, currentSource st3 /= Just l -> afterwards [Probe l]
         _ -> mempty
       -- A calibration nobody has asked for lately is over: its page went
       -- away.
       (st4, out5) = case calibration st3 of
         Just c | calUntil c <= now -> endCalibration st3
         _ -> (st3, mempty)
-   in (st4, out1 <> out2 <> out3 <> out4 <> out5)
+   in (st4, out1 <> out2 <> out3 <> out4 <> out4' <> out5)
 
 -- | Joining members past their deadline are refused PlayerNotReady;
 -- suspended members past maxSuspension are dropped.
@@ -539,11 +770,12 @@ endGrace cfg now st = case audienceEmptySince st of
          in (st {audienceEmptySince = Nothing}, before [PauseMpd | following, mpdPlaying st])
   _ -> (st, mempty)
 
--- | ListenerOrphaned.
+-- | ListenerOrphaned. Not for a zone's follower, whose place is its
+-- zone: it waits for its leader for as long as it takes.
 orphan :: Config -> Instant -> RoomState -> (RoomState, Out)
 orphan cfg now st = case (currentSource st, sourceUnreachableSince st) of
   (Just _, Just since)
-    | not (isInterrupted st) && after (orphanTimeout cfg) since <= now ->
+    | not (isInterrupted st) && not (atHome cfg st) && after (orphanTimeout cfg) since <= now ->
         ( st {intent = Own, sourceUnreachableSince = Nothing}
         , before [PauseMpd | mpdPlaying st, not (streaming st)]
         )

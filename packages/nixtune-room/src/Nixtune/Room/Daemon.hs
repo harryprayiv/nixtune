@@ -7,6 +7,11 @@
 -- next starts, except peer calls whose answer arrives later as an event
 -- (AskHold, Probe): those run on their own thread so the coordinator
 -- never waits on another room (HooksAnswerFast, AnswersFromMemory).
+--
+-- One thing is kept across restarts: whether the room stands apart from
+-- the zone it is declared in, as an empty file named "apart" in the
+-- room's state directory. It is read once, as the coordinator's loop
+-- begins, and written when the coordinator says so ('PersistApart').
 module Nixtune.Room.Daemon
   ( Daemon
   , start
@@ -47,11 +52,12 @@ import Nixtune.Sendspin.Connection (nowMicros)
 import Nixtune.Room.Peer qualified as Peer
 import Nixtune.Room.Protocol (Refusal (..), ReplyTo (..), Request (..))
 import Nixtune.Room.Server (SendspinServer (..))
-import Nixtune.Room.State (RoomState, initialState)
+import Nixtune.Room.State (RoomState (apart), initialState)
 import Nixtune.Room.Status (peerView, statusOf)
 import Nixtune.Room.Sync (catchSync, describe, trySync)
 import Nixtune.Room.Wire
-import System.Directory (doesPathExist, removeFile)
+import System.Directory (createDirectoryIfMissing, doesFileExist, doesPathExist, removeFile)
+import System.FilePath ((</>))
 import System.Timeout (timeout)
 import System.Posix.Files (setFileMode)
 
@@ -129,15 +135,46 @@ connectMpd cfg = go (30 :: Int)
           | otherwise -> fail ("cannot reach MPD: " <> describe e)
 
 run :: Daemon -> IO ()
-run d =
+run d = do
+  stood <- readApart d
+  -- The first tick at once, not a reconcile interval from now: a room
+  -- of a zone looks to its leader as soon as it is up.
+  postEvent d Tick
   mapConcurrently_
     id
-    [ coordinatorLoop d (initialState (room (config d)))
+    [ coordinatorLoop d (initialState (room (config d))) {apart = stood}
     , ticker d
     , mpdWatcher d
     , websocketServer d
     , controlServer d
     ]
+
+-- | Where the room keeps whether it stands apart from its zone.
+apartFile :: Daemon -> Maybe FilePath
+apartFile d = (</> "apart") <$> stateDir (config d)
+
+readApart :: Daemon -> IO Bool
+readApart d = case apartFile d of
+  Nothing -> pure False
+  Just path -> doesFileExist path `catchSync` \e -> do
+    say d ("could not read " <> Text.pack path <> ": " <> Text.pack (describe e))
+    pure False
+
+-- | A failure is journalled and the room carries on: it is apart, or
+-- back, for as long as it runs, and says so in its status either way.
+writeApart :: Daemon -> Bool -> IO ()
+writeApart d stood = case apartFile d of
+  Nothing -> pure ()
+  Just path ->
+    ( if stood
+        then do
+          mapM_ (createDirectoryIfMissing True) (stateDir (config d))
+          writeFile path ""
+        else do
+          there <- doesFileExist path
+          when there (removeFile path)
+    )
+      `catchSync` \e -> say d ("could not keep that the room is " <> (if stood then "apart from" else "back in") <> " its zone: " <> Text.pack (describe e))
 
 coordinatorLoop :: Daemon -> RoomState -> IO ()
 coordinatorLoop d = go
@@ -298,6 +335,8 @@ runEffect d = \case
   ServerRelease r -> serverRelease (server d) r
   SendDelays m -> serverSetDelays (server d) m
   ServerClicks leads -> serverClicks (server d) leads
+  ServerRenderer on -> serverRenderer (server d) on
+  PersistApart stood -> writeApart d stood
   Probe r -> void . forkIO $ do
     view <- case peerOf (config d) r of
       Nothing -> pure Nothing
@@ -309,10 +348,16 @@ runEffect d = \case
     mapM_ ($ line) sinks
 
 -- | Handle one line from any client. 'send' writes a line back to it;
--- 'onSubscribe' registers it for pushed status lines.
-handleLine :: Daemon -> (Text -> IO ()) -> (Int -> IO ()) -> Text -> IO ()
-handleLine d send onSubscribe line = case parseCommand line of
+-- 'onSubscribe' registers it for pushed status lines. 'local' is
+-- whether the line came in on the control socket, which only this
+-- machine's own services can reach: a renderer's hooks are taken from
+-- there and from nowhere else, so no page or peer can cut a room's
+-- music by claiming to be one.
+handleLine :: Daemon -> Bool -> (Text -> IO ()) -> (Int -> IO ()) -> Text -> IO ()
+handleLine d local send onSubscribe line = case parseCommand line of
   Left e -> send ("error " <> e)
+  Right (CmdRequest (ReqRendererStarts _)) | not local -> send "error renderer-starts is for the control socket"
+  Right (CmdRequest (ReqRendererEnds _)) | not local -> send "error renderer-ends is for the control socket"
   Right CmdStatus -> send . renderStatus =<< currentStatus d
   -- The clock the server stamps audio with, and lays the click track of
   -- a calibration on.
@@ -349,7 +394,7 @@ websocketServer d =
           atomically (modifyTVar' (subscribers d) (\m -> foldr Map.delete m ns))
         loop = forever $ do
           msg <- WS.receiveData conn
-          mapM_ (handleLine d send (\n -> atomically (modifyTVar' subs (n :)))) (filter (not . Text.null) (Text.lines msg))
+          mapM_ (handleLine d False send (\n -> atomically (modifyTVar' subs (n :)))) (filter (not . Text.null) (Text.lines msg))
     WS.withPingThread conn 30 (pure ()) (loop `catch` \(_ :: WS.ConnectionException) -> pure ())
       `finally` unsubscribe
   where
@@ -379,7 +424,7 @@ controlServer d = do
         Right (CmdPlayerOutput open) -> do
           atomically (writeTVar (playerOutput d) open)
           send "ok"
-        _ -> handleLine d send (\_ -> pure ()) line
+        _ -> handleLine d True send (\_ -> pure ()) line
       -- A request's reply may come from the coordinator thread. A follow
       -- is answered when its source answers the hold, so every request is
       -- answered within the hold timeout; this one is a second guard.

@@ -25,7 +25,7 @@ let
 in
 hp.mkDerivation {
   pname = "nixtune-room";
-  version = "0.3.0.0";
+  version = "0.4.0.0";
   src = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [

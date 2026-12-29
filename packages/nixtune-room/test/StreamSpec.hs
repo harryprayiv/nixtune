@@ -1,8 +1,10 @@
 -- | The server's pure parts: packing the room's samples, timestamps, the
 -- group's send-ahead, buffer accounting, the format a player gets, the
--- click track of a calibration, and the wire framing.
+-- click track of a calibration, steering a renderer's sound onto the
+-- server's clock, and the wire framing.
 module StreamSpec (spec) where
 
+import Data.Bits (shiftR)
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Char8 qualified as Char8
 import Data.Maybe (fromJust, isJust, isNothing)
@@ -150,6 +152,67 @@ spec = do
       isNothing (admit 100 500 60 2000 one) `shouldBe` True
     it "frees what has finished playing" $
       isJust (admit 100 1000 60 2000 one) `shouldBe` True
+  describe "steering a renderer's sound" $ do
+    let -- Samples as bytes, little-endian; fromIntegral keeps the low byte.
+        s16 xs = ByteString.pack (concatMap (\x -> [fromIntegral x, fromIntegral (x `shiftR` 8)]) (xs :: [Int]))
+        -- Six stereo frames whose left channel counts up in hundreds
+        -- and whose right counts down.
+        ramp = s16 (concat [[100 * i, negate (100 * i)] | i <- [0 .. 5]])
+    it "leaves a chunk alone when there is nothing to correct" $
+      nudge 2 2 Keep ramp `shouldBe` ramp
+    it "puts in a frame half way between its neighbours" $
+      nudge 2 2 Insert ramp `shouldBe` s16 (concat [[v, negate v] | v <- [0, 100, 200, 250, 300, 400, 500]])
+    it "takes a frame out and leaves the one before it half way to the one that went" $
+      nudge 2 2 Drop ramp `shouldBe` s16 (concat [[v, negate v] | v <- [0, 100, 250, 400, 500]])
+    it "does the same to 32-bit samples" $ do
+      let s32 xs = ByteString.pack (concatMap (\x -> [fromIntegral (x `shiftR` (8 * b)) | b <- [0 .. 3]]) (xs :: [Int]))
+          wide = s32 [v * 65536 | i <- [0 .. 5], v <- [100 * i, negate (100 * i)]]
+      nudge 2 4 Insert wide `shouldBe` s32 [x * 65536 | v <- [0, 100, 200, 250, 300, 400, 500], x <- [v, negate v]]
+      nudge 2 4 Drop wide `shouldBe` s32 [x * 65536 | v <- [0, 100, 250, 400, 500], x <- [v, negate v]]
+    it "changes a chunk by exactly one frame, or not at all when it is too short to have a middle" $
+      property $
+        forAll (chooseInt (0, 400)) $ \frames ->
+          let chunk = ByteString.replicate (frames * 8) 7
+              grown = ByteString.length (nudge 2 4 Insert chunk) `div` 8
+              shrunk = ByteString.length (nudge 2 4 Drop chunk) `div` 8
+           in if frames < 4 then (grown, shrunk) === (frames, frames) else (grown, shrunk) === (frames + 1, frames - 1)
+    it "does nothing while the renderer's clock and the server's agree" $ do
+      let turns = scanl (\(_, st) _ -> steer 0 960 st) (Keep, unsteered) [1 .. 5000 :: Int]
+      [n | (n, _) <- turns, n /= Keep] `shouldBe` []
+    it "holds a renderer whose clock runs fast or slow within a few milliseconds, a frame at a time" $
+      property $
+        forAll (chooseInt (-150, 150)) $ \ppm ->
+          let frameUs = 1000000 / 48000 :: Double
+              -- Ten minutes of 20 ms chunks. Each chunk the renderer has
+              -- delivered its 20 ms in a little more or less than that;
+              -- a frame taken out or put in moves the error back by one
+              -- frame's time.
+              go :: (Double, Steering, Double, Int) -> Int -> (Double, Steering, Double, Int)
+              go (err, st, most, count) _ =
+                let drifted = err + fromIntegral ppm * 0.02
+                    (how, st') = steer (round drifted) 960 st
+                    err' = case how of
+                      Keep -> drifted
+                      Drop -> drifted - frameUs
+                      Insert -> drifted + frameUs
+                 in (err', st', max most (abs err'), count + (if how == Keep then 0 else 1))
+              (final, _, worst, moved) = foldl go (0, unsteered, 0, 0 :: Int) [1 .. 30000 :: Int]
+              -- What the gain settles at for this drift, and the frames
+              -- the two clocks differ by in ten minutes.
+              settles = abs (fromIntegral ppm) / steerGain
+              owed = abs (fromIntegral ppm) * 600 * 48000 / 1000000 :: Double
+           in counterexample (show (final, worst, moved)) $
+                conjoin
+                  [ property (worst <= settles * 1.2 + 200)
+                  , property (abs (abs final - settles) <= settles * 0.2 + 200)
+                  , property (abs (fromIntegral moved - owed) <= owed * 0.2 + 4)
+                  ]
+    it "never changes the rate by more than its limit, however far off it finds the stream" $ do
+      let turns = scanl (\(_, st) _ -> steer 10000000 960 st) (Keep, unsteered) [1 .. 50000 :: Int]
+          moved = length [() | (n, _) <- turns, n /= Keep]
+      -- 500 ppm of 50000 chunks of 960 frames is 24000 frames.
+      moved `shouldSatisfy` (<= 24000)
+
   describe "framing" $ do
     it "lays out an audio chunk as the player role defines it" $
       audioFrame 0x0102030405060708 0x0a0b0c0d (Char8.pack "pcm")

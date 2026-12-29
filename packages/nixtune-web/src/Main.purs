@@ -525,6 +525,8 @@ perform = case _ of
   RoomBring origin -> drive (Core.RoomBrought origin)
   RoomSilence name -> drive (Core.RoomSilenced name)
   RoomEverywhere -> drive Core.RoomsEverywhere
+  RoomZoneLeave name -> drive (Core.RoomZoneLeft name)
+  RoomZoneMaster zone raw -> drive (Core.RoomZoneMasterMoved zone raw)
   RoomDeckOpened name serial -> drive (Core.RoomDeckUp name serial)
   RoomDeckClosed name serial -> drive (Core.RoomDeckDown name serial)
   RoomDeckChunk name serial raw -> drive (Core.RoomDeckSaid name serial raw)

@@ -30,8 +30,12 @@
 #                  hooks
 #   upnp.nix       upmpdcli
 #   multiroom.nix  services.nixtune.multiroom: the coordinator, the room's
-#                  Sendspin server and player. It declares its own
-#                  options, being one subsystem that nothing here reads.
+#                  Sendspin server and player, and the zones rooms are
+#                  declared in. It declares its own options, being one
+#                  subsystem that nothing here reads.
+#   zone-airplay.nix
+#                  a zone's own AirPlay receiver, on the zone's leader,
+#                  which plays in every room of the zone
 #
 # The module knows nothing about where its inputs come from. The wifi
 # passphrase is a path to an environment file; how that file gets onto the
@@ -91,6 +95,7 @@ in
     ./airplay.nix
     ./upnp.nix
     ./multiroom.nix
+    ./zone-airplay.nix
   ];
 
   options.services.nixtune = {

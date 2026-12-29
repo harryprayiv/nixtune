@@ -14,6 +14,9 @@
 -- |   pin <room> | unpin   where the group's timing is centred
 -- |   calibrate <focus> <room> <ms> | calibrate off
 -- |                        the click track to two rooms of a group
+-- |   zone leave | zone rejoin
+-- |                        this room stands apart from the zone it is
+-- |                        declared in, or is part of it again
 -- |   clock                the leader's clock, which the clicks are on
 -- |
 -- | and answers `ok`, `refused <reason>` or `error <text>`. There is no
@@ -40,6 +43,16 @@
 -- | for as long as it is wanted, and the leader ends it by itself when
 -- | the asking stops.
 -- |
+-- | A ZONE is rooms declared to play together (capabilities.json's
+-- | zones, from services.nixtune.multiroom.zones): a leader and the
+-- | rooms that follow it by themselves. Nothing here forms one. What the
+-- | page does is draw it as one listing, move every room standing in it
+-- | with one fader (the master's arithmetic over the zone's rooms), ask
+-- | a room to stand apart from it or rejoin it, and send any request
+-- | that would move a room of the zone to the zone's leader instead,
+-- | since the zone goes where its leader goes and such a room refuses
+-- | to be sent anywhere by itself (`headOf`).
+-- |
 -- | Not offered, because the coordinator's wire does not carry it yet:
 -- | moving a queue to another room.
 -- |
@@ -61,6 +74,15 @@ module Rooms
   , silenced
   , armDue
   , everywhere
+  , zoneLeft
+  , zoneMasterMoved
+  , zoneMasterOf
+  , zonesOf
+  , zoneOf
+  , apartOf
+  , atHome
+  , headOf
+  , standingOf
   , deckUp
   , deckDown
   , deckRetry
@@ -98,7 +120,7 @@ import Prelude
 
 import Control.Monad.State (gets)
 import Data.Array as Array
-import Caps (Preset)
+import Caps (Preset, Zone)
 import Data.Foldable (for_, lookup, maximum)
 import Data.Int (fromString, round, toNumber) as Int
 import Data.Maybe (Maybe(..), fromMaybe, isJust, isNothing, maybe)
@@ -107,7 +129,7 @@ import Data.String (Pattern(..), indexOf, joinWith, split, trim)
 import Data.String as String
 import Data.Tuple (Tuple(..))
 import Flow (Command(..), Flow, Msg(..), change, emit, later, now)
-import Types (RoomCal, RoomLink, RoomStatus, State, View(..), calLeast, calMost, clearConfirmMs, clickMs)
+import Types (Armed(..), RoomCal, RoomLink, RoomStatus, State, View(..), calLeast, calMost, clearConfirmMs, clickMs)
 
 -- | This room's name, on a host built with multiroom.
 here :: State -> Maybe String
@@ -133,6 +155,42 @@ groupOf :: State -> Array String
 groupOf st = case leaderOf st >>= \g -> linkOf g st >>= _.status of
   Just s | not (Array.null s.audience) -> (if s.path == "own-server" then [ s.room ] else []) <> s.audience
   _ -> []
+
+-- | The zones this home declares.
+zonesOf :: State -> Array Zone
+zonesOf st = maybe [] _.zones (st.caps >>= _.multiroom)
+
+-- | The zone a room is declared in, if any.
+zoneOf :: String -> State -> Maybe Zone
+zoneOf name st = Array.find (\z -> Array.elem name z.rooms) (zonesOf st)
+
+-- | Whether a room has said it stands apart from its zone. A room that
+-- | has not been heard from has not said so.
+apartOf :: String -> State -> Boolean
+apartOf name st = maybe false _.apart (linkOf name st >>= _.status)
+
+-- | Whether a room's speaker is its zone's: it is declared in a zone,
+-- | is not that zone's leader, has not been asked to stand apart, and
+-- | the leader has not split the zone. Such a room follows its leader
+-- | by itself and refuses to be sent anywhere else.
+atHome :: String -> State -> Boolean
+atHome name st = case zoneOf name st of
+  Just z -> z.leader /= name && not (apartOf name st) && not (apartOf z.leader st)
+  Nothing -> false
+
+-- | The room to ask when a room's speaker is to go somewhere: the room
+-- | itself, or its zone's leader while its speaker is the zone's.
+headOf :: String -> State -> String
+headOf name st = case zoneOf name st of
+  Just z | atHome name st -> z.leader
+  _ -> name
+
+-- | The rooms standing in a zone: its leader and the rooms that follow
+-- | it as the zone's. None while the zone is split.
+standingOf :: Zone -> State -> Array String
+standingOf z st =
+  if apartOf z.leader st then []
+  else Array.filter (\r -> r == z.leader || atHome r st) z.rooms
 
 -- | The view opened: a socket to every declared room's coordinator, and
 -- | one to its deck.
@@ -248,6 +306,9 @@ parseStatus line = case Array.uncons (String.split (Pattern " ") line) of
       , focus: one "focus"
       , calibrating: one "calibrating" >>= calibration
       , travel: Array.mapMaybe travelOf (many "travel")
+      -- Neither is said by a room still running the build before zones.
+      , apart: lookup "apart" kv == Just "yes"
+      , rendering: one "rendering"
       }
   _ -> Nothing
   where
@@ -275,6 +336,9 @@ refusal = case _ of
   "player-unpaired" -> "This room's player turned the leader's keys away. The two rooms' multiroom secrets do not match."
   "not-in-group" -> "Both rooms have to be playing in this group before they can be calibrated."
   "source-unreachable" -> "The room it would follow cannot be reached."
+  "in-zone" -> "This room's speaker is its zone's, and goes where the zone's leader goes. Ask the leader, or take the room out of the zone first."
+  "no-zone" -> "This room is not declared in any zone."
+  "renderer-playing" -> "AirPlay is playing to this room's group. Stop it at the sender first."
   other -> "Refused: " <> other
 
 -- | One request to one room's coordinator.
@@ -299,7 +363,8 @@ brought origin = do
     let
       source = sourceOf s
     change _ { roomBring = Just { origin, source } }
-    asked me ("follow " <> source)
+    -- A room of a zone is brought by its leader, and the zone with it.
+    asked (headOf me st) ("follow " <> source)
     later 20000 (BringDue origin source)
 
 bringDue :: String -> String -> Flow Unit
@@ -493,26 +558,41 @@ ballDelay stamp offset lead = negate (a - clickMs * Number.floor (a / clickMs))
 -- | Silence a room, in two presses, like every other press on this page
 -- | that stops music somebody may be listening to.
 silenced :: String -> Flow Unit
-silenced name = do
+silenced name = twice name ToSilence "silence"
+
+-- | A room asked to stand apart from its zone, in two presses for the
+-- | same reason: its music stops. Asked of a zone's leader it splits the
+-- | zone, and every room of it goes back to itself.
+zoneLeft :: String -> Flow Unit
+zoneLeft name = twice name ToLeave "zone leave"
+
+-- | A request that takes two presses: the first arms it, and lapses;
+-- | the second, of the same room for the same thing, sends it.
+twice :: String -> Armed -> String -> Flow Unit
+twice name what line = do
   st <- gets _.state
-  if map _.room st.roomArmed == Just name then do
+  if map (\a -> a.room == name && a.what == what) st.roomArmed == Just true then do
     change _ { roomArmed = Nothing }
-    asked name "silence"
+    asked name line
   else do
     let
       press = st.roomTick + 1
-    change _ { roomArmed = Just { room: name, press }, roomTick = press }
+    change _ { roomArmed = Just { room: name, press, what }, roomTick = press }
     later (Int.round clearConfirmMs) (RoomArmDue press)
 
 armDue :: Int -> Flow Unit
 armDue press = change \s -> if map _.press s.roomArmed == Just press then s { roomArmed = Nothing } else s
 
--- | Every other room follows this one.
+-- | Every other room follows this one. A room whose speaker is its
+-- | zone's is not asked: its zone's leader is, once, and the zone comes
+-- | with it. That holds for this room's own zone too, whose leader then
+-- | follows this room for as long as it is left to.
 everywhere :: Flow Unit
 everywhere = do
   st <- gets _.state
   for_ (here st) \me ->
-    for_ (Array.filter (\k -> k.name /= me) st.rooms) \k -> asked k.name ("follow " <> me)
+    for_ (Array.nub (map (\k -> headOf k.name st) (Array.filter (\k -> k.name /= me) st.rooms))) \h ->
+      when (h /= me) (asked h ("follow " <> me))
 
 -- ---------------------------------------------------------------------
 -- The mixer: the master, a channel's timing, and the presets
@@ -537,7 +617,15 @@ levelNow k = if not k.deckReady then Nothing else case k.wanted of
 -- | it is that room's level, shown again, and moving it moves every
 -- | room of the group by the same number of decibels.
 masterOf :: State -> Maybe Int
-masterOf st = maximum (Array.mapMaybe (\n -> linkOf n st >>= levelNow) (mixOf st))
+masterOf st = loudestOf (mixOf st) st
+
+-- | A ZONE'S FADER is the same thing over the rooms standing in the
+-- | zone, whatever they are playing: the loudest of them, shown again.
+zoneMasterOf :: Zone -> State -> Maybe Int
+zoneMasterOf z st = loudestOf (standingOf z st) st
+
+loudestOf :: Array String -> State -> Maybe Int
+loudestOf names st = maximum (Array.mapMaybe (\n -> linkOf n st >>= levelNow) names)
 
 -- | The master moved under a hand. The deck reads a level as
 -- | percent = 10^(dB/60), so the same number of decibels for every room
@@ -550,14 +638,27 @@ masterOf st = maximum (Array.mapMaybe (\n -> linkOf n st >>= levelNow) (mixOf st
 masterMoved :: String -> Flow Unit
 masterMoved raw = do
   st <- gets _.state
+  movedOver (mixOf st) raw
+
+-- | A zone's fader moved under a hand: the same, over the rooms
+-- | standing in that zone. One hand holds one fader, so the two share
+-- | what is remembered of the hold, and are let go the same way.
+zoneMasterMoved :: String -> String -> Flow Unit
+zoneMasterMoved zone raw = do
+  st <- gets _.state
+  for_ (Array.find (\z -> z.name == zone) (zonesOf st)) \z -> movedOver (standingOf z st) raw
+
+movedOver :: Array String -> String -> Flow Unit
+movedOver names raw = do
+  st <- gets _.state
   for_ (Int.fromString raw) \v0 -> do
     let
       v = clamp 0 100 v0
       held = case st.roomMaster of
         Just h -> h
         Nothing ->
-          { from: fromMaybe 0 (masterOf st)
-          , rooms: Array.mapMaybe (\n -> linkOf n st >>= \k -> levelNow k <#> \level -> { name: n, level }) (mixOf st)
+          { from: fromMaybe 0 (loudestOf names st)
+          , rooms: Array.mapMaybe (\n -> linkOf n st >>= \k -> levelNow k <#> \level -> { name: n, level }) names
           }
       goes level
         | held.from <= 0 = v

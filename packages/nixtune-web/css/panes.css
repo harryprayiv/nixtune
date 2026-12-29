@@ -36,7 +36,8 @@
 .dest select { font: inherit; color: var(--fg); background: var(--raised); border: 1px solid var(--line); border-radius: 8px; padding: .45rem .5rem; max-width: 13rem; }
 .dest.pl select { color: var(--pl); border-color: var(--pl); }
 
-/* The rooms, as a mixing board: one strip a room, the master last. */
+/* The rooms, as a mixing board: one strip a room, a frame a zone, the
+   master last. */
 .board { display: flex; gap: .6rem; align-items: stretch; overflow-x: auto; padding: .75rem; scroll-snap-type: x proximity; }
 .strip { flex: 0 0 9.5rem; display: flex; flex-direction: column; align-items: center; gap: .55rem; padding: .7rem .55rem .65rem; border: 1px solid var(--line); border-radius: 10px; background: var(--raised); scroll-snap-align: start; }
 .strip.mine { border-color: var(--room); }
@@ -46,6 +47,19 @@
 .stripname { font: 600 .95rem var(--mono); letter-spacing: .02em; }
 .tag { font: .68rem var(--mono); color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 0 .45rem; }
 .tag.focus { color: var(--room); border-color: var(--room); }
+
+/* A zone: rooms declared to play together, in one frame behind a strip
+   of the zone's own, whose fader moves all of them. Split, the frame
+   is dashed and its rooms are rooms like any other; so is the strip of
+   a room standing apart from its zone. */
+.zone { flex: 0 0 auto; display: flex; gap: .6rem; align-items: stretch; padding: .45rem; border: 1px solid var(--room); border-radius: 14px; scroll-snap-align: start; }
+.zone.split { border-style: dashed; border-color: var(--line); }
+.strip.zonestrip { background: transparent; border-color: var(--room); }
+.zone.split .strip.zonestrip { border-color: var(--line); }
+.strip.zonestrip .vfader { accent-color: var(--room); }
+.strip.zonestrip .slotnum { color: inherit; }
+.strip.apart { border-style: dashed; }
+.tag.apart { opacity: .7; }
 
 /* What a room is: leader, follower, alone, or off (silent, taken over). */
 .tag.role { text-transform: uppercase; letter-spacing: .04em; }
@@ -82,6 +96,7 @@
    the channels scroll under the master, which stays at the right. */
 @media (max-width: 40rem) {
   .board { gap: .4rem; padding: .5rem; }
+  .zone { gap: .4rem; padding: .3rem; }
   .strip { flex-basis: 6.9rem; padding: .6rem .35rem .5rem; }
   .stripname { font-size: .85rem; }
   .timing button { padding: .15rem .4rem; }

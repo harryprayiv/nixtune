@@ -21,13 +21,15 @@ import Nixtune.Room.Clock (Millis (..))
 import Nixtune.Room.Config
 import Nixtune.Room.Coordinator (Event (..))
 import Nixtune.Room.Daemon qualified as Daemon
-import Nixtune.Room.Name (RoomName)
+import Nixtune.Room.Name (RoomName, roomNameText)
 import Nixtune.Room.Outputs (Routing (..))
 import Nixtune.Room.Peer qualified as Peer
 import Nixtune.Room.Protocol
 import Nixtune.Room.Server (SendspinServer (..))
 import Nixtune.Room.Wire (WireStatus (..))
+import Nixtune.Room.Zone (Zone)
 import Nixtune.Sendspin.Audio (Container (..), StreamFormat (..))
+import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.FilePath ((</>))
 import System.Timeout (timeout)
 import TempDir (withTempDir)
@@ -54,6 +56,7 @@ fakeServer delay post =
       , serverSetDelays = \_ -> pure ()
       , serverFlushAndSeekBack = pure ()
       , serverClicks = \_ -> pure ()
+      , serverRenderer = \_ -> pure ()
       }
 
 data Home = Home
@@ -63,7 +66,13 @@ data Home = Home
   , dirOf :: FilePath
   , peerMs :: Int64
   , homeRouting :: Routing
+  , homeZone :: Maybe Zone
+  -- ^ The zone the kitchen and the lab are both declared in, if any.
   }
+
+-- | Where a room keeps what outlasts a restart.
+stateOf :: Home -> RoomName -> FilePath
+stateOf h r = dirOf h </> ("state-" <> Text.unpack (roomNameText r))
 
 configFor :: Home -> RoomName -> FakeMpd -> RoomConfig
 configFor h r m =
@@ -77,7 +86,9 @@ configFor h r m =
     , listen = Listen "127.0.0.1" (Map.findWithDefault 0 r (ports h)) (dirOf h </> ("control-" <> show (Map.findWithDefault 0 r (ports h)) <> ".sock"))
     , mpd = MpdConfig "127.0.0.1" (fakePort m) "dac" "multiroom" (homeRouting h)
     , secrets = Secrets "" "" Map.empty Map.empty
-    , sendspin = SendspinConfig 8928 "/sendspin" (dirOf h </> "fifo") (StreamFormat 44100 24 2) FullScale32
+    , sendspin = SendspinConfig 8928 "/sendspin" (dirOf h </> "fifo") (StreamFormat 44100 24 2) FullScale32 Nothing
+    , roomZone = homeZone h
+    , stateDir = Just (stateOf h r)
     }
 
 quiet :: Text -> IO ()
@@ -96,13 +107,23 @@ withConductors :: (Home -> Daemon.Daemon -> Daemon.Daemon -> IO a) -> IO a
 withConductors = withHomeBy ByConductor 50000 2000
 
 withHomeBy :: Routing -> Int -> Int64 -> (Home -> Daemon.Daemon -> Daemon.Daemon -> IO a) -> IO a
-withHomeBy how delay timeoutMs act = withTempDir "nixtune-room" $ \dir -> do
+withHomeBy how delay timeoutMs = withHomeIn how delay timeoutMs Nothing (\_ -> pure ())
+
+-- | Two daemons on rooms whose deck carries the sound, both declared in
+-- the zone the lab leads. What is to be there before they start (a
+-- room that was left standing apart) is put there first.
+withZone :: (Home -> IO ()) -> (Home -> Daemon.Daemon -> Daemon.Daemon -> IO a) -> IO a
+withZone = withHomeIn ByConductor 50000 2000 (Just house)
+
+withHomeIn :: Routing -> Int -> Int64 -> Maybe Zone -> (Home -> IO ()) -> (Home -> Daemon.Daemon -> Daemon.Daemon -> IO a) -> IO a
+withHomeIn how delay timeoutMs zoned prepare act = withTempDir "nixtune-room" $ \dir -> do
   km <- startFakeMpd True
   lm <- startFakeMpd True
   kp <- freePort
   lp <- freePort
   lv <- freePort
-  let h = Home km lm (Map.fromList [(kitchen, kp), (lab, lp), (livingRoom, lv)]) dir timeoutMs how
+  let h = Home km lm (Map.fromList [(kitchen, kp), (lab, lp), (livingRoom, lv)]) dir timeoutMs how zoned
+  prepare h
   -- The daemons' log goes nowhere: a refused or unanswered request is
   -- logged, and hspec's report is the output that matters here.
   kd <- Daemon.start quiet (configFor h kitchen km) (fakeServer delay)
@@ -242,6 +263,56 @@ spec = describe "two daemons" $ do
       wsPath l `shouldBe` "interrupted"
       controlRequest path "interruption-ends airplay" `shouldReturn` "ok"
       has "pause 0" (labMpd h) `shouldReturn` True
+  it "brings a room of a zone to its leader by itself, lets it stand apart, and takes it back" $
+    withZone (\_ -> pure ()) $ \h kd ld -> do
+      -- Nobody asked for anything: the kitchen looked to the lab.
+      k <- eventually kd ((== "peer-server") . wsPath)
+      wsSource k `shouldBe` Just lab
+      l <- eventually ld ((== Set.fromList [kitchen]) . wsAudience)
+      wsPath l `shouldBe` "own-server"
+      askRoom h kitchen (ReqFollow livingRoom) `shouldReturn` Right (Left InZone)
+      askRoom h kitchen ReqZoneLeave `shouldReturn` Right (Right ())
+      k' <- eventually kd ((== "direct") . wsPath)
+      wsApart k' `shouldBe` True
+      settled (doesFileExist (stateOf h kitchen </> "apart")) id `shouldReturn` True
+      -- Several reconciles later it is still on its own.
+      threadDelay 400000
+      fmap wsPath (Daemon.currentStatus kd) `shouldReturn` "direct"
+      askRoom h kitchen ReqZoneRejoin `shouldReturn` Right (Right ())
+      k'' <- eventually kd ((== "peer-server") . wsPath)
+      wsApart k'' `shouldBe` False
+      settled (doesFileExist (stateOf h kitchen </> "apart")) not `shouldReturn` False
+  it "starts a room apart from its zone when that is how it was left" $
+    withZone (\h -> createDirectoryIfMissing True (stateOf h kitchen) >> writeFile (stateOf h kitchen </> "apart") "") $ \_ kd _ -> do
+      threadDelay 500000
+      k <- Daemon.currentStatus kd
+      (wsPath k, wsApart k) `shouldBe` ("direct", True)
+  it "splits a zone when its leader stands apart, and puts it together when the leader is back" $
+    withZone (\_ -> pure ()) $ \h kd ld -> do
+      _ <- eventually kd ((== "peer-server") . wsPath)
+      askRoom h lab ReqZoneLeave `shouldReturn` Right (Right ())
+      k <- eventually kd ((== "direct") . wsPath)
+      wsApart k `shouldBe` False
+      l <- eventually ld ((== Set.empty) . wsAudience)
+      wsApart l `shouldBe` True
+      askRoom h lab ReqZoneRejoin `shouldReturn` Right (Right ())
+      k' <- eventually kd ((== "peer-server") . wsPath)
+      wsSource k' `shouldBe` Just lab
+  it "takes a renderer's hooks from the control socket and from nowhere else" $
+    withZone (\_ -> pure ()) $ \h _ ld -> do
+      _ <- eventually ld ((== Set.fromList [kitchen]) . wsAudience)
+      let path = dirOf h </> ("control-" <> show (Map.findWithDefault 0 lab (ports h)) <> ".sock")
+      -- Over the websocket, where pages and peers are, it is no request.
+      askRoom h lab (ReqRendererStarts AirPlay) `shouldReturn` Left (Peer.Garbled "not a reply: error renderer-starts is for the control socket")
+      fmap wsRendering (Daemon.currentStatus ld) `shouldReturn` Nothing
+      controlRequest path "renderer-starts airplay" `shouldReturn` "ok"
+      l <- eventually ld ((== Just AirPlay) . wsRendering)
+      wsPath l `shouldBe` "own-server"
+      -- The room's own music was cut for it.
+      settled (has "pause 1" (labMpd h)) id `shouldReturn` True
+      controlRequest path "renderer-ends airplay" `shouldReturn` "ok"
+      _ <- eventually ld ((== Nothing) . wsRendering)
+      settled (has "pause 0" (labMpd h)) id `shouldReturn` True
 
 controlRequest :: FilePath -> Text -> IO Text
 controlRequest path line = do

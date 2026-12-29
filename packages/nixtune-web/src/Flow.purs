@@ -347,6 +347,10 @@ data Msg
   | RoomSilenced String
   | RoomArmDue Int
   | RoomsEverywhere
+  -- A room asked to stand apart from its zone, which takes two presses
+  -- like a silence; and a zone's fader moved to a value.
+  | RoomZoneLeft String
+  | RoomZoneMasterMoved String String
   -- The rooms' sockets have been closed: what they said goes too.
   | RoomsForgotten
   -- A room's deck: its socket opened, closed, is due to be tried again,

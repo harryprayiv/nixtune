@@ -1400,10 +1400,22 @@ external entity Browser {
 -- Value Types
 ------------------------------------------------------------
 
--- The rooms, for the Rooms view: names and addresses only.
+-- The rooms, for the Rooms view: names and addresses only; and the
+-- zones they are declared in (P97).
 value Multiroom {
     room: String
     peers: List<RoomAddress>
+    zones: List<ZoneDeclared>
+}
+
+-- A zone as capabilities.json lists it. airplay is the name of the
+-- zone's own AirPlay receiver, or null for a zone declared without one.
+value ZoneDeclared {
+    name: String
+    title: String
+    leader: String
+    rooms: List<String>
+    airplay: String?
 }
 
 value RoomAddress {
@@ -4656,7 +4668,7 @@ deferred Nixtune.system             -- see: nixtune.allium
 --   it; the reply is read a path a line and looked up in; a rule's
 --   request always has the line). A new expectation broken on purpose
 --   failed the run.
-
+--
 -- P91  Kissaten mode plays an album as it first came out (2026-12-17).
 --      AMENDS P39a. Built. The core's cases pass; not yet used on a
 --      player.
@@ -4895,6 +4907,55 @@ deferred Nixtune.system             -- see: nixtune.allium
 --   core's cases pass, among them one for this note and one for
 --   reading the reply. Not seen: on a player, or against the real
 --   catalog.
+--
+-- P97  A zone is one listing on the Rooms view (2026-12-27). ADDS to
+--   P84's Rooms rules and the Rooms view; nixtune-multiroom.allium M21
+--   to M23 say what a zone is, and its surface RoomsPanel what is
+--   drawn.
+--   a. WHAT THE PAGE IS TOLD. capabilities.json's multiroom.zones, and
+--      in every room's status line `apart` and `rendering`. A room
+--      built before zones sends neither and is read as not apart and
+--      playing no renderer.
+--   b. WHAT THE PAGE WORKS OUT, from those and from nothing it keeps
+--      (Rooms.atHome, headOf, standingOf): a room's speaker is its
+--      zone's while it is declared in a zone, is not the leader, has
+--      not said it stands apart, and its leader has not said so either;
+--      the room to ask when such a room is to go somewhere is its
+--      zone's leader; the rooms standing in a zone are its leader and
+--      the rooms at home in it, and none while it is split. A room not
+--      heard from has not said it stands apart.
+--   c. ONE FADER FOR A ZONE (rule ZoneFaderMoves there). RoomMaster's
+--      arithmetic over the rooms standing in the zone, on the zone's
+--      own strip. One hand holds one fader, so it shares the master's
+--      hold (roomMaster) and is let go the same way.
+--   d. TWO PRESSES TO TAKE A ROOM OUT, as for a silence: music stops.
+--      roomArmed now says what the first press was for (Armed:
+--      ToSilence, ToLeave), so a press for one does not confirm the
+--      other. Of a zone's leader the request splits the zone. Rejoining
+--      and re-forming are one press.
+--   e. A ZONE GOES WHERE ITS LEADER GOES. Lead all asks every room
+--      that is not at home, once each, so a zone's leader is asked once
+--      for its zone, this room's own zone included; Bring here asks
+--      this room's zone's leader when this room is at home in one.
+--   f. THE REFUSALS in-zone, no-zone and renderer-playing are said in
+--      words on the room's strip.
+--   NOT BUILT: a zone's name on the bar or the header of a page served
+--   by a room of it; the zone's fader anywhere but the Rooms view;
+--   choosing a zone's rooms from the page (they are declared).
+--   Tried 2026-12-28, on the mixer branch: 183 cases of the core
+--   pass, six of them for this (the status's
+--   two new fields, read and absent; who is at home and who is asked,
+--   with the zone whole, a room apart and the zone split; the two
+--   presses, their lapse, a press for a silence between them, the
+--   leader's split and the one-press rejoin; the zone's fader moving
+--   its standing rooms and no other, from a page in a room outside it;
+--   Lead all from a follower, from the leader and from outside, and
+--   Bring here from a follower; the three refusals in words). A new
+--   expectation broken on purpose failed the run. The page was driven
+--   in Chrome against three pretend rooms (a coordinator and a deck
+--   socket each), with the zone whole, playing its AirPlay, split, with
+--   a room apart, and grouped with the room outside it, at 1400 and 390
+--   pixels wide, with no error on the console.
 
 
 --

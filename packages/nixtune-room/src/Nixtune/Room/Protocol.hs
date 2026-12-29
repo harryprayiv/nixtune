@@ -18,7 +18,8 @@ import Nixtune.Room.Name (RoomName)
 newtype ReplyTo = ReplyTo Int
   deriving stock (Eq, Ord, Show)
 
--- | What can take a room's speaker away from its group for a while.
+-- | What can take a room's speaker away from its group for a while, or,
+-- as a zone's renderer, play to the whole of a room's group.
 data Interrupter
   = AirPlay
   | Upnp
@@ -57,6 +58,22 @@ data Request
     -- with Nothing, go back to the declared one. The mixer's timing for
     -- a channel, and what a preset recalls.
     ReqTravel RoomName RoomName (Maybe Millis)
+  | -- | This room stands apart from the zone it is declared in, until it
+    -- is asked to rejoin. Asked of a zone's leader, it splits the zone:
+    -- a zone has no music without the room that leads it. Kept across
+    -- restarts.
+    ReqZoneLeave
+  | -- | This room is part of its declared zone again.
+    ReqZoneRejoin
+  | -- | A renderer that plays to this room's group (a zone's AirPlay
+    -- receiver) is about to send sound: the room's own music is cut at
+    -- once and the room's stream carries the renderer's sound instead,
+    -- to its own speaker and to every room it feeds. From the
+    -- renderer's hook, on the control socket only.
+    ReqRendererStarts Interrupter
+  | -- | That renderer has stopped: the room's own music comes back
+    -- where it was cut, if it was playing.
+    ReqRendererEnds Interrupter
   deriving stock (Eq, Show)
 
 -- | Why a room's player cannot be held, as far as the server that tried
@@ -84,4 +101,12 @@ data Refusal
     PlayerUnpaired
   | -- | A calibration names a room that is not playing in this group.
     NotInGroup
+  | -- | The room's speaker is its zone's: it follows its zone's leader
+    -- and cannot be sent anywhere else until it leaves the zone.
+    InZone
+  | -- | The room is not declared in any zone.
+    NoZone
+  | -- | A renderer is playing to this room's group, and the room stays
+    -- where it is until the renderer stops.
+    RendererPlaying
   deriving stock (Eq, Ord, Show, Enum, Bounded)

@@ -8,6 +8,7 @@ module Caps
   , Peer
   , Multiroom
   , Preset
+  , Zone
   , fetch
   ) where
 
@@ -35,7 +36,20 @@ type Preset =
   , travel :: Array { focus :: String, room :: String, ms :: Int }
   }
 
-type Multiroom = { room :: String, peers :: Array Peer, presets :: Array Preset }
+-- | Rooms declared to play together (services.nixtune.multiroom.zones):
+-- | the zone's name and title, the room that leads it, every room of it
+-- | (the leader among them), and the name of the zone's own AirPlay
+-- | receiver, or null for a zone declared without one. A room is in one
+-- | zone at most.
+type Zone =
+  { name :: String
+  , title :: String
+  , leader :: String
+  , rooms :: Array String
+  , airplay :: Maybe String
+  }
+
+type Multiroom = { room :: String, peers :: Array Peer, presets :: Array Preset, zones :: Array Zone }
 
 type Caps =
   { hostname :: String

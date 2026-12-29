@@ -220,7 +220,20 @@ type RoomStatus =
   -- On a room that leads: each room of its group and the travel time in
   -- force from it to the focus, in ms, declared or set from a mixer.
   , travel :: Array { room :: String, ms :: Int }
+  -- Whether the room stands apart from the zone it is declared in. Said
+  -- by a zone's leader, it means the zone is split.
+  , apart :: Boolean
+  -- The renderer playing to this room's group, if one is ("airplay"):
+  -- its sound is on the room's stream in the place of the room's own.
+  , rendering :: Maybe String
   }
+
+-- | What a first press on the Rooms view is waiting to be confirmed as:
+-- | a room silenced, or a room taken out of its zone. Both stop music
+-- | somebody may be listening to.
+data Armed = ToSilence | ToLeave
+
+derive instance eqArmed :: Eq Armed
 
 -- | One room, as the Rooms view holds it: which socket its coordinator
 -- | is on (the sockets are in Wires), the last status it pushed, and
@@ -675,7 +688,7 @@ type State =
   -- is silenced, and a Silence waiting for its second press.
   , rooms :: Array RoomLink
   , roomBring :: Maybe { origin :: String, source :: String }
-  , roomArmed :: Maybe { room :: String, press :: Int }
+  , roomArmed :: Maybe { room :: String, press :: Int, what :: Armed }
   , roomTick :: Int
   -- A calibration this page is running, if one is.
   , roomCal :: Maybe RoomCal
@@ -1001,6 +1014,13 @@ data Action
   | RoomBring String
   | RoomSilence String
   | RoomEverywhere
+  -- A zone: a room asked to stand apart from its zone (two presses; of
+  -- the zone's leader it splits the zone), and the zone's own fader
+  -- moved, which moves every room standing in it together. Rejoining
+  -- is one request (RoomAsk), and the fader is let go as the master is
+  -- (RoomMasterDone).
+  | RoomZoneLeave String
+  | RoomZoneMaster String String
   -- A room's deck: its socket opening and closing, a line off it; a
   -- room's fader on this page moved, and let go.
   | RoomDeckOpened String Int

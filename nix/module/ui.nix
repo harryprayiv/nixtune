@@ -89,6 +89,14 @@ let
                 ) p.acoustics
               );
             }) cfg.multiroom.presets;
+            # The zones (multiroom.zones), which the Rooms view draws as
+            # one listing each. airplay is the name of the zone's own
+            # AirPlay receiver, or null for a zone declared without one.
+            zones = lib.mapAttrsToList (name: z: {
+              inherit name;
+              inherit (z) title leader rooms;
+              airplay = if z.airplay.enable then z.airplay.name else null;
+            }) cfg.multiroom.zones;
           }
         else
           null;

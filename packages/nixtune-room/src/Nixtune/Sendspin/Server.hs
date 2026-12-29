@@ -3,7 +3,11 @@
 -- by the room's deck, or by MPD's multiroom fifo output where no deck is
 -- in the sample path), and sends every streaming player the same audio
 -- with the same timestamps. During a calibration it sends two rooms a
--- click track of its own instead.
+-- click track of its own instead. On a room with a renderer for its
+-- group (a zone's AirPlay receiver), it sends the renderer's sound in
+-- the place of the room's own whenever the coordinator says so, read
+-- from the renderer's pipe and steered onto this server's clock
+-- ('Nixtune.Sendspin.Audio.steer').
 --
 -- Spec: github.com/Sendspin/spec at the commit 'specCommit' names.
 -- Implemented: core messages version 1, Noise KKpsk2 with provisioned
@@ -29,7 +33,7 @@ import Data.Int (Int64)
 import Data.List (nub)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8Lenient)
@@ -77,6 +81,9 @@ data Env = Env
   , clicks :: TVar (Maybe (Map RoomName Int64))
   -- ^ During a calibration: the rooms that get the click track, each
   -- with its lead in microseconds.
+  , rendering :: TVar Bool
+  -- ^ Whether the stream carries the renderer's sound: what the room's
+  -- own stream delivers meanwhile is read and not sent.
   }
 
 fmt :: Env -> StreamFormat
@@ -114,9 +121,11 @@ start logTo c postEvent = do
       <*> newTVarIO Nothing
       <*> newTVarIO Map.empty
       <*> newTVarIO Nothing
+      <*> newTVarIO False
   logTo ("sendspin server " <> sid <> ", spec " <> specCommit)
   void (forkIO (fifoLoop env))
   void (forkIO (clickLoop env))
+  forM_ (renderer (sendspin c)) (void . forkIO . rendererLoop env)
   pure
     SendspinServer
       { serverHold = hold env False
@@ -126,6 +135,7 @@ start logTo c postEvent = do
       , serverSetDelays = setDelays env
       , serverFlushAndSeekBack = flush env
       , serverClicks = setClicks env
+      , serverRenderer = setRenderer env
       }
 
 credentialsFor :: Env -> RoomName -> Either Text (PeerConfig, Credentials)
@@ -342,14 +352,17 @@ readFifo env = do
   ensureFifo path
   bracket (openBinaryFile path ReadWriteMode) hClose $ \h -> do
     lastData <- newIORef =<< nowMicros
-    let loop pending = do
+    let -- Whether the stream's sound is coming from somewhere else: the
+        -- click track of a calibration, or a renderer.
+        elsewhere = (||) <$> (isJust <$> readTVarIO (clicks env)) <*> readTVarIO (rendering env)
+        loop pending = do
           r <- timeout 50000 (ByteString.hGetSome h 65536)
           now <- nowMicros
           case r of
             Nothing -> do
               quietFor <- (now -) <$> readIORef lastData
               drain <- readTVarIO (draining env)
-              clicking <- isJust <$> readTVarIO (clicks env)
+              clicking <- elsewhere
               case drain of
                 Just (_, unheard) -> finishDrain env unheard
                 Nothing -> unless (ByteString.null pending || clicking) (emit env pending)
@@ -369,13 +382,14 @@ readFifo env = do
                     else atomically (writeTVar (draining env) (Just (began, unheard')))
                   loop ByteString.empty
                 Nothing -> do
-                  clicking <- isJust <$> readTVarIO (clicks env)
+                  clicking <- elsewhere
                   let buf = pending <> bytes
                       whole = (ByteString.length buf `div` chunkBytes) * chunkBytes
                       (ready, rest) = ByteString.splitAt whole buf
                   -- During a calibration the click track is the only
-                  -- sound: the room's own is read, to keep its frames
-                  -- aligned, and not sent.
+                  -- sound, and while a renderer plays to the group its
+                  -- sound is: the room's own is read, to keep its
+                  -- frames aligned, and not sent.
                   unless clicking $ do
                     setFlowing env True
                     mapM_ (emit env) (splitEvery chunkBytes ready)
@@ -421,23 +435,30 @@ setFlowing env b = atomically $ do
       when (csActivated st && not (csReleased st)) $
         writeTQueue (pcControl pc) (OutJson False (const (groupUpdate b (name env))))
 
+-- | Stamp one chunk of the room's own stream and queue it for every
+-- streaming player.
+emit :: Env -> ByteString -> IO ()
+emit env = emitWith env (container (sendspin (cfg env))) 0
+
 -- | Stamp one chunk of whole frames and queue it for every streaming
 -- player, in its format. The streaming check and the queueing are one
 -- transaction, so no chunk lands behind a stream/end or stream/clear.
-emit :: Env -> ByteString -> IO ()
-emit env raw = do
+-- The chunk's 24-bit samples sit in their four bytes as the container
+-- says, and it plays no sooner than `least` microseconds from now.
+emitWith :: Env -> Container -> Int64 -> ByteString -> IO ()
+emitWith env box least raw = do
   let f = fmt env
       frames = fromIntegral (ByteString.length raw `div` inputFrameBytes f)
   now <- nowMicros
   pcs <- Map.elems <$> readTVarIO (conns env)
   streaming <- filterM (fmap (\s -> csStreaming s && not (csReleased s)) . readTVarIO . pcState) pcs
   formats <- nub . mapMaybe csFormat <$> mapM (readTVarIO . pcState) streaming
-  payloads <- Map.fromList <$> traverse (\pf -> (pf,) <$> evaluate (pack (container (sendspin (cfg env))) f pf raw)) formats
+  payloads <- Map.fromList <$> traverse (\pf -> (pf,) <$> evaluate (pack box f pf raw)) formats
   let dur = framesDuration (sRate f) frames
   dropped <- atomically $ do
     timings <- mapMaybe csPlayer <$> mapM (readTVar . pcState) streaming
     tl <- readTVar (timeline env)
-    let ahead = sendAhead [(minBufferMs t, outputDelayMs t) | t <- timings]
+    let ahead = max least (sendAhead [(minBufferMs t, outputDelayMs t) | t <- timings])
         (ts, tl') = stamp (sRate f) ahead now frames tl
     writeTVar (timeline env) (Just tl')
     concat <$> traverse (queue ts dur payloads) pcs
@@ -462,6 +483,126 @@ emit env raw = do
               pure []
         _ -> pure []
 -- ---------------------------------------------------------------------
+-- A renderer for the group
+-- ---------------------------------------------------------------------
+
+-- | Every streaming player drops what it has buffered, so a change of
+-- what the stream carries is heard at once and not a send-ahead later,
+-- and the timeline starts afresh.
+restart :: Env -> STM ()
+restart env = do
+  writeTVar (timeline env) Nothing
+  pcs <- Map.elems <$> readTVar (conns env)
+  forM_ pcs $ \pc -> do
+    st <- readTVar (pcState pc)
+    when (csStreaming st && not (csReleased st)) $ do
+      void (flushTBQueue (pcAudio pc))
+      writeTQueue (pcControl pc) (OutJson True streamClear)
+
+-- | The stream carries the renderer's sound, or the room's own again.
+-- Either change is a cut, as AirPlay's is on a room alone: the
+-- players' buffers are cleared.
+setRenderer :: Env -> Bool -> IO ()
+setRenderer env on = do
+  switched <- atomically $ do
+    was <- readTVar (rendering env)
+    writeTVar (rendering env) on
+    when (was /= on) (restart env)
+    pure (was /= on)
+  when switched $
+    say env (if on then "the stream carries the renderer's sound" else "the stream carries the room's own sound again")
+
+rendererLoop :: Env -> RendererConfig -> IO ()
+rendererLoop env rc = forever $ do
+  readRenderer env rc `catchSync` \e -> say env ("renderer pipe: " <> Text.pack (describe e))
+  threadDelay 5000000
+
+-- | How far the stream may be stamped from where the renderer's sound
+-- belongs before it is started afresh instead of steered, in
+-- microseconds: behind, where the timeline would be started again
+-- anyway ('stamp'), and ahead, where only a stall of the renderer or a
+-- burst from it can have put it.
+steerBehind, steerAhead :: Int64
+steerBehind = 40000
+steerAhead = 150000
+
+-- | Read the renderer's pipe for as long as this process runs. The pipe
+-- is held open read-write, as the room's stream is, so the renderer
+-- always finds a reader and never blocks on one, and what it writes
+-- while the stream is not its own is read and dropped. Its sound is in
+-- the stream's format, whole frames to a write.
+--
+-- Each sample is to be heard a fixed time after the renderer writes it
+-- (its lead), or the group's send-ahead after, if that is longer. How
+-- far the stream's end is stamped from there is measured at every read
+-- and steered towards nothing, a frame at a time.
+readRenderer :: Env -> RendererConfig -> IO ()
+readRenderer env rc = do
+  let path = rendererFifo rc
+      f = fmt env
+      frameBytes = inputFrameBytes f
+      width = frameBytes `div` sChannels f
+      chunkBytes = chunkFrames f * frameBytes
+      lead = rendererLeadMs rc * 1000
+  ensureFifo path
+  bracket (openBinaryFile path ReadWriteMode) hClose $ \h -> do
+    lastData <- newIORef =<< nowMicros
+    steering <- newIORef unsteered
+    let loop pending = do
+          r <- timeout 50000 (ByteString.hGetSome h 65536)
+          now <- nowMicros
+          on <- readTVarIO (rendering env)
+          clicking <- isJust <$> readTVarIO (clicks env)
+          case r of
+            Nothing -> do
+              quietFor <- (now -) <$> readIORef lastData
+              -- The end of what was playing is less than a chunk: its
+              -- whole frames are sent as they are.
+              let (tail', rest) = ByteString.splitAt ((ByteString.length pending `div` frameBytes) * frameBytes) pending
+              when (on && not clicking && not (ByteString.null tail')) (emitWith env FullScale32 lead tail')
+              when (on && not clicking && quietFor >= 500000) (setFlowing env False)
+              -- After a stretch of quiet the next sound starts at the
+              -- start of a write, which is the start of a frame, and
+              -- is steered from scratch.
+              if quietFor >= 150000
+                then writeIORef steering unsteered >> loop ByteString.empty
+                else loop rest
+            Just bytes -> do
+              writeIORef lastData now
+              let buf = pending <> bytes
+                  whole = (ByteString.length buf `div` chunkBytes) * chunkBytes
+                  (ready, rest) = ByteString.splitAt whole buf
+              -- Read either way, to keep the frames aligned; sent only
+              -- while the stream is the renderer's.
+              when (on && not clicking) $ do
+                measured <- atomically $ do
+                  ahead <- aheadNow env lead
+                  tl <- readTVar (timeline env)
+                  let unstamped = framesDuration (sRate f) (fromIntegral (ByteString.length buf `div` frameBytes))
+                      err = maybe 0 (\t -> timelineEnd (sRate f) t + unstamped - (now + ahead)) tl
+                  if err < negate steerBehind || err > steerAhead
+                    then restart env >> pure Nothing
+                    else pure (Just err)
+                when (isNothing measured) (writeIORef steering unsteered)
+                setFlowing env True
+                forM_ (splitEvery chunkBytes ready) $ \chunk -> do
+                  st <- readIORef steering
+                  let (how, st') = steer (fromMaybe 0 measured) (chunkFrames f) st
+                  writeIORef steering st'
+                  emitWith env FullScale32 lead (nudge (sChannels f) width how chunk)
+              loop rest
+    loop ByteString.empty
+
+-- | How far ahead of now the stream is stamped: the group's send-ahead,
+-- and no less than what is asked.
+aheadNow :: Env -> Int64 -> STM Int64
+aheadNow env least = do
+  pcs <- Map.elems <$> readTVar (conns env)
+  sts <- mapM (readTVar . pcState) pcs
+  let timings = [t | st <- sts, csStreaming st, not (csReleased st), Just t <- [csPlayer st]]
+  pure (max least (sendAhead [(minBufferMs t, outputDelayMs t) | t <- timings]))
+
+-- ---------------------------------------------------------------------
 -- The click track of a calibration
 -- ---------------------------------------------------------------------
 
@@ -475,14 +616,7 @@ setClicks env leads = do
     was <- readTVar (clicks env)
     writeTVar (clicks env) wanted
     let changed = isJust was /= isJust wanted
-    when changed $ do
-      writeTVar (timeline env) Nothing
-      pcs <- Map.elems <$> readTVar (conns env)
-      forM_ pcs $ \pc -> do
-        st <- readTVar (pcState pc)
-        when (csStreaming st && not (csReleased st)) $ do
-          void (flushTBQueue (pcAudio pc))
-          writeTQueue (pcControl pc) (OutJson True streamClear)
+    when changed (restart env)
     pure changed
   when switched $ do
     say env (if isJust wanted then "calibration: the click track is on" else "calibration: the click track is off")

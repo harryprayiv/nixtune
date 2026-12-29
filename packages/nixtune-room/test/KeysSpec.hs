@@ -57,7 +57,9 @@ kitchenConfig hk dir = do
       , listen = Listen "127.0.0.1" 0 (dir </> "control.sock")
       , mpd = MpdConfig "127.0.0.1" 6600 "dac" "multiroom" ByConductor
       , secrets = Secrets serverKey playerKey Map.empty playerPsks
-      , sendspin = SendspinConfig 8928 "/sendspin" (dir </> "fifo") (StreamFormat 44100 24 2) FullScale32
+      , sendspin = SendspinConfig 8928 "/sendspin" (dir </> "fifo") (StreamFormat 44100 24 2) FullScale32 Nothing
+      , roomZone = Nothing
+      , stateDir = Nothing
       }
 
 serverIdsIn :: Value -> [Text]

@@ -288,7 +288,7 @@ idleSent r = catMaybes (map one r.commands)
 -- | A host built with multiroom: this room is the kitchen, and the lab
 -- | is the other.
 housed :: State
-housed = (withCatalog host) { caps = map (_ { multiroom = Just { room: "kitchen", peers: [ { name: "kitchen", host: "nixtune.lan", port: 80 }, { name: "lab", host: "labtunes.lan", port: 80 } ], presets: [ { name: "quiet", levels: [ { room: "kitchen", level: 12 }, { room: "lab", level: 9 } ], travel: [ { focus: "kitchen", room: "lab", ms: 28 } ] } ] } }) (withCatalog host).caps, view = Rooms }
+housed = (withCatalog host) { caps = map (_ { multiroom = Just { room: "kitchen", peers: [ { name: "kitchen", host: "nixtune.lan", port: 80 }, { name: "lab", host: "labtunes.lan", port: 80 } ], presets: [ { name: "quiet", levels: [ { room: "kitchen", level: 12 }, { room: "lab", level: 9 } ], travel: [ { focus: "kitchen", room: "lab", ms: 28 } ] } ], zones: [] } }) (withCatalog host).caps, view = Rooms }
 
 -- | The same with a socket open to each room, both ready.
 inRooms :: State
@@ -306,6 +306,42 @@ grouped =
       ]
       inRooms
   ).state
+
+-- | A home of three rooms with a zone, the house, which the lab leads
+-- | and the kitchen is the other room of; the den is in no zone. Seen
+-- | from the room named, with a socket open to each room and each
+-- | having said what it is: the zone whole, the kitchen following the
+-- | lab, the den alone.
+zoned :: String -> State
+zoned me =
+  ( did
+      [ RoomSaid "kitchen" 1 "status room=kitchen intent=following source=lab audience=- suspended=- moved-to=- path=peer-server interrupted-by=- focus=- calibrating=- travel=- apart=no rendering=-"
+      , RoomSaid "lab" 2 "status room=lab intent=own source=- audience=kitchen suspended=- moved-to=- path=own-server interrupted-by=- focus=lab calibrating=- travel=- apart=no rendering=-"
+      , RoomSaid "den" 3 "status room=den intent=own source=- audience=- suspended=- moved-to=- path=direct interrupted-by=- focus=- calibrating=- travel=- apart=no rendering=-"
+      ]
+      ( housed
+          { caps = map
+              ( _
+                  { multiroom = Just
+                      { room: me
+                      , peers: [ { name: "kitchen", host: "nixtune.lan", port: 80 }, { name: "lab", host: "labtunes.lan", port: 80 }, { name: "den", host: "dentunes.lan", port: 80 } ]
+                      , presets: []
+                      , zones: [ { name: "house", title: "House", leader: "lab", rooms: [ "kitchen", "lab" ], airplay: Just "House" } ]
+                      }
+                  }
+              )
+              housed.caps
+          , rooms = [ room "kitchen" 1 11, room "lab" 2 12, room "den" 3 13 ]
+          }
+      )
+  ).state
+  where
+  room name serial deckSerial = (roomLink name serial) { ready = true, deckSerial = deckSerial, deckReady = true }
+
+-- | What a room of that home says once it has been asked to stand
+-- | apart from its zone: on its own, and saying so.
+apartLine :: String -> String
+apartLine name = "status room=" <> name <> " intent=own source=- audience=- suspended=- moved-to=- path=direct interrupted-by=- focus=- calibrating=- travel=- apart=yes rendering=-"
 
 levelOf :: String -> State -> Maybe Int
 levelOf name st = join (map _.level (head (filter (\k -> k.name == name) st.rooms)))
@@ -1182,6 +1218,55 @@ cases =
       r = step RoomsEverywhere inRooms
     in
       check "everywhere asks every other room to follow this one" (handed r == [ "lab: follow kitchen" ])
+  -- ---- zones (Rooms) ----
+  , let
+      old = parseStatus "status room=lab intent=own source=- audience=- suspended=- moved-to=- path=direct interrupted-by=- focus=- calibrating=- travel=-"
+      new = parseStatus "status room=lab intent=own source=- audience=kitchen suspended=- moved-to=- path=own-server interrupted-by=- focus=lab calibrating=- travel=- apart=yes rendering=airplay"
+    in
+      check "a status says whether the room stands apart from its zone and what renderer is playing to its group; a room built before zones says neither" (map _.apart old == Just false && map _.rendering old == Just Nothing && map _.apart new == Just true && map _.rendering new == Just (Just "airplay"))
+  , let
+      whole = zoned "kitchen"
+      house = Rooms.zoneOf "kitchen" whole
+      kitchenOut = (step (RoomSaid "kitchen" 1 (apartLine "kitchen")) whole).state
+      split = (step (RoomSaid "lab" 2 (apartLine "lab")) whole).state
+      standing st = map (\z -> Rooms.standingOf z st) house
+    in
+      check "a room's speaker is its zone's while neither it nor its zone's leader stands apart, and what would move it is asked of its leader; the leader, a room standing apart and a room in no zone are asked themselves" (map _.name house == Just "house" && isNothing (Rooms.zoneOf "den" whole) && Rooms.atHome "kitchen" whole && not (Rooms.atHome "lab" whole) && not (Rooms.atHome "den" whole) && Rooms.headOf "kitchen" whole == "lab" && Rooms.headOf "lab" whole == "lab" && Rooms.headOf "den" whole == "den" && standing whole == Just [ "kitchen", "lab" ] && not (Rooms.atHome "kitchen" kitchenOut) && Rooms.headOf "kitchen" kitchenOut == "kitchen" && standing kitchenOut == Just [ "lab" ] && not (Rooms.atHome "kitchen" split) && Rooms.headOf "kitchen" split == "kitchen" && standing split == Just [])
+  , let
+      whole = zoned "kitchen"
+      first = step (RoomZoneLeft "kitchen") whole
+      second' = step (RoomZoneLeft "kitchen") first.state
+      lapsed = step (RoomZoneLeft "kitchen") (step (RoomArmDue first.state.roomTick) first.state).state
+      other = step (RoomSilenced "kitchen") first.state
+      splitting = step (RoomZoneLeft "lab") (step (RoomZoneLeft "lab") whole).state
+      back = step (RoomAsked "kitchen" "zone rejoin") whole
+    in
+      check "a room is taken out of its zone on the second press, the first lapses, and a press for something else does not confirm it; the zone's leader is asked the same to split the zone; rejoining is one press" (null (handed first) && handed second' == [ "kitchen: zone leave" ] && null (handed lapsed) && null (handed other) && handed splitting == [ "lab: zone leave" ] && handed back == [ "kitchen: zone rejoin" ])
+  , let
+      levels = did [ RoomDeckSaid "kitchen" 11 "level 20 20 0", RoomDeckSaid "lab" 12 "level 40 40 0", RoomDeckSaid "den" 13 "level 60 60 0" ] (zoned "den")
+      house = Rooms.zoneOf "lab" levels.state
+      up' = step (RoomZoneMasterMoved "house" "80") levels.state
+      down' = step (RoomZoneMasterMoved "house" "20") up'.state
+      gone = step RoomMasterSettled down'.state
+      kitchenOut = step (RoomSaid "kitchen" 1 (apartLine "kitchen")) levels.state
+      fewer = step (RoomZoneMasterMoved "house" "80") kitchenOut.state
+      nowhere = step (RoomZoneMasterMoved "attic" "80") levels.state
+    in
+      check "a zone's fader is the loudest room standing in the zone, and moving it moves those rooms in the same ratio and no other room, whichever room the page is in; a room standing apart is not moved" ((house >>= \z -> Rooms.zoneMasterOf z levels.state) == Just 40 && handed up' == [ "kitchen deck: level 40", "lab deck: level 80" ] && handed down' == [ "kitchen deck: level 10", "lab deck: level 20" ] && isNothing gone.state.roomMaster && isNothing (wantedOf "lab" gone.state) && levelOf "den" down'.state == Just 60 && handed fewer == [ "lab deck: level 80" ] && null (handed nowhere))
+  , let
+      fromFollower = step RoomsEverywhere (zoned "kitchen")
+      fromOutside = step RoomsEverywhere (zoned "den")
+      fromLeader = step RoomsEverywhere (zoned "lab")
+      brought = step (RoomBrought "den") (zoned "kitchen")
+    in
+      check "a zone goes where its leader goes: everywhere asks a zone's leader once and never a room whose speaker is the zone's, and a room of a zone brings another room's music to its zone by asking its leader" (handed fromFollower == [ "lab: follow kitchen", "den: follow kitchen" ] && handed fromOutside == [ "lab: follow den" ] && handed fromLeader == [ "den: follow lab" ] && handed brought == [ "lab: follow den" ])
+  , let
+      inZone = step (RoomSaid "kitchen" 1 "refused in-zone") (zoned "kitchen")
+      noZone = step (RoomSaid "den" 3 "refused no-zone") (zoned "kitchen")
+      rendering = step (RoomSaid "lab" 2 "refused renderer-playing") (zoned "kitchen")
+      says name r = fromMaybe "" (noteOf name r.state)
+    in
+      check "what a zone refuses is said in words: a room whose speaker is its zone's, a room in no zone, and a leader AirPlay is playing through" (contains (Pattern "zone's leader") (says "kitchen" inZone) && contains (Pattern "not declared in any zone") (says "den" noZone) && contains (Pattern "AirPlay is playing") (says "lab" rendering))
   , let
       unreachable = step (RoomSaid "lab" 2 "refused player-unreachable") inRooms
       unpaired = step (RoomSaid "lab" 2 "refused player-unpaired") inRooms

@@ -7,12 +7,21 @@
 -- fields, so they cannot disagree with them. That is how the Room
 -- entity's invariants in nixtune-multiroom.allium (AlsaOutputOnlyWhenDirect,
 -- HeldByMatchesPath, SourceOnlyWhenFollowing) hold by construction.
+--
+-- A ZONE adds two facts and no more. The zone itself is a declaration
+-- ("Nixtune.Room.Zone"), in the coordinator's 'Config' and not here.
+-- What a room keeps is whether it stands apart from its zone ('apart',
+-- the one fact here that outlasts a restart), and what its zone's
+-- leader last said of itself ('leaderApart'). That the room's speaker
+-- is its zone's follows from those and the declaration, in
+-- "Nixtune.Room.Coordinator".
 module Nixtune.Room.State
   ( Intent (..)
   , Member (..)
   , Resumption (..)
   , Interruption (..)
   , PendingFollow (..)
+  , Rendering (..)
   , RoomState (..)
   , Path (..)
   , Holder (..)
@@ -73,9 +82,11 @@ data Interruption = Interruption
   }
   deriving stock (Eq, Show)
 
--- | A follow request whose source has not answered yet.
+-- | A follow whose source has not answered yet.
 data PendingFollow = PendingFollow
-  { pendingReply :: ReplyTo
+  { pendingReply :: Maybe ReplyTo
+  -- ^ Who is owed the answer: a page or a peer that asked, or nobody
+  -- when the room set out by itself, to follow its zone.
   , pendingTarget :: RoomName
   , pendingPrevious :: Intent
   }
@@ -93,6 +104,16 @@ data Calibration = Calibration
   -- not leave the house clicking.
   , calResume :: Bool
   -- ^ Whether MPD was playing when it began, to play again after.
+  }
+  deriving stock (Eq, Show)
+
+-- | A renderer playing to this room's group: its sound is on the room's
+-- stream in place of the room's own music.
+data Rendering = Rendering
+  { renderedBy :: Interrupter
+  , renderResume :: Bool
+  -- ^ Whether the room's own music was playing when the renderer cut
+  -- it, to play again when the renderer stops.
   }
   deriving stock (Eq, Show)
 
@@ -122,6 +143,16 @@ data RoomState = RoomState
   -- ^ trims.<focus>.<room>: travel times set while the room runs, from
   -- the mixer, laid over the declared acoustics. Gone at a restart: the
   -- declaration is what lasts.
+  , apart :: Bool
+  -- ^ The room stands apart from the zone it is declared in, by
+  -- request. The one fact a coordinator keeps across restarts: a zone
+  -- that was split stays split through a reboot, and one that was not
+  -- comes back together by itself.
+  , leaderApart :: Bool
+  -- ^ As this room's zone leader last said of itself: it stands apart,
+  -- so the zone is split and this room is on its own until the leader
+  -- is back.
+  , rendering :: Maybe Rendering
   }
   deriving stock (Eq, Show)
 
@@ -143,6 +174,9 @@ initialState name =
     , calibration = Nothing
     , trims = Map.empty
     , travelInForce = Map.empty
+    , apart = False
+    , leaderApart = False
+    , rendering = Nothing
     }
 
 -- | What feeds the DAC.
@@ -159,9 +193,11 @@ data Path
   deriving stock (Eq, Show)
 
 -- | Whether this room's server is feeding anyone, or is within the grace
--- period after the last member left.
+-- period after the last member left, or carries a renderer's sound,
+-- which the room's own speaker plays from the stream like any other
+-- room of the group.
 streaming :: RoomState -> Bool
-streaming st = not (Map.null (members st)) || isJust (audienceEmptySince st)
+streaming st = not (Map.null (members st)) || isJust (audienceEmptySince st) || isJust (rendering st)
 
 isInterrupted :: RoomState -> Bool
 isInterrupted = isJust . interruption
