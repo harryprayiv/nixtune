@@ -597,6 +597,20 @@
 --      The patch applies to 5.6.2, whose tag is byte for byte the source
 --      nixpkgs fetches (NAR hash checked), and to upstream's development
 --      branch at e8f3217. Whether to offer it upstream is Harry's call.
+--      SPLIT IN TWO, 2026-12-29. The fleet's nixpkgs moved to
+--      shairport-sync 5.9 and the build failed on the patch's rtsp.c
+--      hunk: 5.9 closes the event and data listening sockets itself, at
+--      the place the patch did. airplay-2-port-range.patch is now the
+--      port range alone (common.c, common.h, shairport.c) and goes on
+--      every release; close-listening-sockets.patch is the rtsp.c hunk
+--      and goes on releases before 5.9 only (packages/shairport-sync
+--      chooses by version). Checked with patch(1) against upstream's
+--      tags 5.6.2, 5.6.3, 5.8, 5.8.1, 5.8.2 and 5.9, and by evaluating
+--      the package as 5.6.3 and as 5.9. Not built, and 5.9 not yet
+--      heard. The settings both receivers use (the pipe section's
+--      name, output_rate, output_format and output_channels, the
+--      sessioncontrol hooks, output_backend) read the same in 5.9's
+--      source as in 5.6.3's.
 --      Considered and not taken: an LD_PRELOAD shim setting
 --      IP_LOCAL_PORT_RANGE on shairport-sync's sockets, which the kernel
 --      only lets narrow inside the system's ephemeral range
