@@ -83,10 +83,6 @@ type Caps =
   -- is (Canon), or null when no machine keeps one for this library. A
   -- path on this host, proxied to that machine (nix/module/ui.nix).
   , catalogPath :: Maybe String
-  -- Where the player serves the lyrics it keeps, one file a song at
-  -- the song's own path with .json added, or null when it keeps none
-  -- (nix/module/lyrics.nix).
-  , lyricsPath :: Maybe String
   -- This room and every declared room, or null without multiroom. Each
   -- room's coordinator answers on a websocket at /room on its own page's
   -- port (nix/module/multiroom.nix).

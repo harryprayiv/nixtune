@@ -25,7 +25,6 @@ import Mpd (PlayState(..))
 import Facts as Facts
 import Mpd as Mpd
 import Near as Near
-import LyricsView (lyrics)
 import NowView (nowInfo)
 import Player (playerBar, qualityBadges, record, seekRow)
 import PlaylistView as PlaylistView
@@ -190,8 +189,6 @@ deck st =
     , line "deck-album" _.album (fromMaybe "" (st.current >>= _.album))
     -- And everything else that is known about it (NowView).
     , nowInfo st
-    -- And its words, when the player has them (LyricsView).
-    , lyrics st
     ]
   where
   wrapped :: forall w i. (Morph -> String) -> String -> HH.HTML w i

@@ -57,7 +57,6 @@ import Arranging as Arranging
 import Flow (Command(..), Fetch, Flow, Msg(..), RuleFor(..), Step, change, fault)
 import Heard (morphMs, voicesOf)
 import Links as Links
-import Lyrics as Lyrics
 import Near as Near
 import Rooms as Rooms
 import Saved as Saved
@@ -204,8 +203,6 @@ rule = case _ of
   ModeSet m -> Links.modeSet m
   Resized -> Links.resized
   FactsSaid sign got -> Facts.said sign got
-  LyricsSaid file got -> Lyrics.said file got
-  LyricsAgain file -> Lyrics.again file
   RowsSeen first last height -> Near.rowsSeen first last height
   Began s -> Arranging.began s
   ColGrabbed axis x -> Arranging.colGrabbed axis x
