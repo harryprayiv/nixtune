@@ -428,38 +428,6 @@ in
           guest's add; the host's add is unchanged.
         '';
       };
-      requests = {
-        limit = mkOption {
-          type = types.ints.unsigned;
-          default = 10;
-          description = ''
-            How many tracks a guest's browser may ask for before it has
-            to wait. 0 is no limit. Kept by the page in that browser's
-            storage: a courtesy, like the votes, and not a control.
-          '';
-        };
-        refillMinutes = mkOption {
-          type = types.ints.positive;
-          default = 2;
-          description = "Minutes until one request comes back.";
-        };
-      };
-      boosts = {
-        limit = mkOption {
-          type = types.ints.unsigned;
-          default = 1;
-          description = ''
-            How many boosts a guest's browser holds. A boost moves a
-            track that is waiting in the queue to play next. 0 offers
-            guests no boosts.
-          '';
-        };
-        refillMinutes = mkOption {
-          type = types.ints.positive;
-          default = 20;
-          description = "Minutes until one boost comes back.";
-        };
-      };
     };
 
     catalog = {

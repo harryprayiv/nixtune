@@ -101,13 +101,6 @@ type Caps =
   -- Whether a guest's add in party mode goes next, behind the requests
   -- already waiting, and not to the end of the queue (Party).
   , requestsNext :: Boolean
-  -- A guest's allowance in party mode: how many requests and how many
-  -- boosts, and the minutes until one comes back. A limit of 0 is no
-  -- limit for requests, and no boosts at all.
-  , requestLimit :: Int
-  , requestRefill :: Int
-  , boostLimit :: Int
-  , boostRefill :: Int
   , vetoes :: Int
   }
 

@@ -10,8 +10,6 @@ module Types where
 import Prelude
 
 import Browse (Axis, Browser, Widths, emptyBrowser, tagOf)
-import Bucket (Bucket)
-import Bucket as Bucket
 import Canon (Fact, Sort)
 import Lrc as Lrc
 import Caps (Caps, Preset, Station)
@@ -648,12 +646,6 @@ type State =
   -- they have come (Lyrics); Nothing for a stream, with nothing
   -- playing, and on a host that keeps none.
   , lyrics :: Maybe { file :: String, got :: Lrc.Got }
-  -- Party mode's allowances, this browser's own: what is left of its
-  -- requests and of its boosts (Party, Bucket). And the time, in
-  -- milliseconds since 1970, as last read before one was used.
-  , asks :: Bucket
-  , boosts :: Bucket
-  , nowMs :: Number
   -- The rows of a long queue that are drawn in full, first and last,
   -- and the height given to the place of each of the others, in
   -- pixels; 0 until a row has been measured (Near).
@@ -796,9 +788,6 @@ initial =
   , known: []
   , knownFor: ""
   , lyrics: Nothing
-  , asks: Bucket.full
-  , boosts: Bucket.full
-  , nowMs: 0.0
   -- The top of the list, which is where a page opens (Near.start).
   , near: { first: 0, last: 80 }
   , farPx: 0.0
@@ -908,8 +897,6 @@ data Action
   -- The page scrolled: a long queue may have new rows on screen (Near).
   | PageScrolled
   | Veto String (Maybe Int)
-  -- A guest's boost of a queued track: its file and its song id.
-  | Boost String Int
   | AddFilter
   | PlayFilter
   -- A keystroke in the search box, a pause after one, Enter, and the
@@ -1256,14 +1243,6 @@ layoutKey = "nixtune.layout"
 -- | The key for the lock on what is playing.
 lockKey :: String
 lockKey = "nixtune.lock"
-
--- | Where this browser keeps what is left of its party requests and of
--- | its boosts.
-asksKey :: String
-asksKey = "nixtune.party.asks"
-
-boostsKey :: String
-boostsKey = "nixtune.party.boosts"
 
 -- | The stickers a saved playlist carries: its colour, and its rule if
 -- | it was made from one.

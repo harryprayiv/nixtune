@@ -108,10 +108,6 @@ let
       # build-time facts, like everything else here.
       party = cfg.party.enable;
       requestsNext = cfg.party.requestsNext;
-      requestLimit = cfg.party.requests.limit;
-      requestRefill = cfg.party.requests.refillMinutes;
-      boostLimit = cfg.party.boosts.limit;
-      boostRefill = cfg.party.boosts.refillMinutes;
       vetoes = cfg.party.vetoes;
       publicUrl = cfg.ui.publicUrl;
       hostPath = cfg.ui.hostPath;
