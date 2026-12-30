@@ -52,7 +52,7 @@ import Nixtune.Sendspin.Connection (nowMicros)
 import Nixtune.Room.Peer qualified as Peer
 import Nixtune.Room.Protocol (Refusal (..), ReplyTo (..), Request (..))
 import Nixtune.Room.Server (SendspinServer (..))
-import Nixtune.Room.State (RoomState (apart), heardFrom, initialState)
+import Nixtune.Room.State (RoomState (apart), initialState)
 import Nixtune.Room.Status (peerView, statusOf)
 import Nixtune.Room.Sync (catchSync, describe, trySync)
 import Nixtune.Room.Wire
@@ -177,43 +177,15 @@ writeApart d stood = case apartFile d of
       `catchSync` \e -> say d ("could not keep that the room is " <> (if stood then "apart from" else "back in") <> " its zone: " <> Text.pack (describe e))
 
 coordinatorLoop :: Daemon -> RoomState -> IO ()
-coordinatorLoop d = go Nothing
+coordinatorLoop d = go
   where
-    go told st = do
+    go st = do
       ev <- atomically (readTQueue (events d))
       now <- monotonicNow
       let (st', effects) = step (coordinator d) now ev st
       atomically (writeTVar (status d) (statusOf st'))
       mapM_ (\e -> runEffect d e `catchSync` \x -> say d ("effect " <> Text.pack (show e) <> " failed: " <> Text.pack (describe x))) effects
-      told' <- tellHeard d told (heardFrom st')
-      go told' st'
-
--- | Tell the deck's Conductor whose queue the room is hearing
--- (nixtune-deck's nixtune_follow), when that is not what it was last
--- told: the Conductor of the room this one follows, or off. A client at
--- the room's port (Home Assistant, Music Assistant) is then answered by
--- the room that is playing. The first argument is what the Conductor
--- was last told, Nothing while it has been told nothing, which is so
--- when the coordinator starts: it then says even "off", since a deck
--- that outlived the last coordinator may still hold a room. A line that
--- fails is journalled and said again after the next event.
-tellHeard :: Daemon -> Maybe (Maybe RoomName) -> Maybe RoomName -> IO (Maybe (Maybe RoomName))
-tellHeard d told heard
-  | mpdRouting (mpd (config d)) /= ByConductor = pure told
-  | told == Just heard = pure told
-  | otherwise = case heard of
-      Nothing -> said "nixtune_follow off"
-      Just r -> case Map.lookup r (peerConfigs (config d)) of
-        Just p -> said ("nixtune_follow " <> peerHost p <> ":" <> Text.pack (show (mpdPeerPort (mpd (config d)))))
-        -- Not a room this one knows: nothing to connect a client to.
-        Nothing -> said "nixtune_follow off"
-  where
-    said line = do
-      r <- trySync (Mpd.command (mpdCommands d) line)
-      case r of
-        Right (Done _) -> pure (Just heard)
-        Right (Failed e) -> say d (line <> " was refused: " <> e) >> pure Nothing
-        Left e -> say d (line <> " failed: " <> Text.pack (describe e)) >> pure Nothing
+      go st'
 
 ticker :: Daemon -> IO ()
 ticker d = forever $ do

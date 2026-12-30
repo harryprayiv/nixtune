@@ -84,7 +84,7 @@ configFor h r m =
     , acousticsMs = Map.empty
     , timing = Timing 300 2000 2000 10000 100 (peerMs h)
     , listen = Listen "127.0.0.1" (Map.findWithDefault 0 r (ports h)) (dirOf h </> ("control-" <> show (Map.findWithDefault 0 r (ports h)) <> ".sock"))
-    , mpd = MpdConfig "127.0.0.1" (fakePort m) "dac" "multiroom" 6611 (homeRouting h)
+    , mpd = MpdConfig "127.0.0.1" (fakePort m) "dac" "multiroom" (homeRouting h)
     , secrets = Secrets "" "" Map.empty Map.empty
     , sendspin = SendspinConfig 8928 "/sendspin" (dirOf h </> "fifo") (StreamFormat 44100 24 2) FullScale32 Nothing
     , roomZone = homeZone h
@@ -245,31 +245,6 @@ spec = describe "two daemons" $ do
       kl' <- mpdLog (kitchenMpd h)
       ll' <- mpdLog (labMpd h)
       filter (\l -> "enableoutput" `Text.isPrefixOf` l || "disableoutput" `Text.isPrefixOf` l) (kl' <> ll') `shouldBe` []
-  it "tells the Conductor whose queue the room is hearing, and only when that changes" $
-    withConductors $ \h kd ld -> do
-      -- A coordinator that has just started says so even when it is
-      -- nobody's: a deck that outlived the last one may still hold a room.
-      _ <- settled (mpdLog (kitchenMpd h)) (elem "nixtune_follow off")
-      _ <- settled (mpdLog (labMpd h)) (elem "nixtune_follow off")
-      askRoom h kitchen (ReqFollow lab) `shouldReturn` Right (Right ())
-      _ <- eventually kd ((== "peer-server") . wsPath)
-      _ <- eventually ld ((== "own-server") . wsPath)
-      kl <- settled (mpdLog (kitchenMpd h)) (elem "nixtune_follow 127.0.0.1:6611")
-      kl `shouldContain` ["nixtune_follow 127.0.0.1:6611"]
-      -- The room that is followed is hearing its own queue.
-      ll <- mpdLog (labMpd h)
-      filter ("nixtune_follow" `Text.isPrefixOf`) ll `shouldBe` ["nixtune_follow off"]
-      askRoom h kitchen ReqOwn `shouldReturn` Right (Right ())
-      _ <- eventually kd ((== "direct") . wsPath)
-      kl' <- settled (mpdLog (kitchenMpd h)) ((== 3) . length . filter ("nixtune_follow" `Text.isPrefixOf`))
-      filter ("nixtune_follow" `Text.isPrefixOf`) kl'
-        `shouldBe` ["nixtune_follow off", "nixtune_follow 127.0.0.1:6611", "nixtune_follow off"]
-  it "says nothing about whom the room follows where no deck carries the sound" $
-    withHome $ \h kd _ -> do
-      askRoom h kitchen (ReqFollow lab) `shouldReturn` Right (Right ())
-      _ <- eventually kd ((== "peer-server") . wsPath)
-      kl <- mpdLog (kitchenMpd h)
-      filter ("nixtune_follow" `Text.isPrefixOf`) kl `shouldBe` []
   it "answers the clock a page draws a calibration by" $
     withHome $ \h _ _ -> do
       let path = dirOf h </> ("control-" <> show (Map.findWithDefault 0 lab (ports h)) <> ".sock")

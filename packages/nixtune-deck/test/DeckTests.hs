@@ -11,7 +11,6 @@ import MixerSpec qualified
 import MpdLinkSpec qualified
 import MuteSpec qualified
 import RequestsSpec qualified
-import RoomDoorSpec qualified
 import StreamOutSpec qualified
 import Test.Hspec
 import TranslateSpec qualified
@@ -29,5 +28,4 @@ main = hspec $ do
   describe "A room in a group" GroupSpec.spec
   describe "The room's stream" StreamOutSpec.spec
   describe "Conductor" ConductorSpec.spec
-  describe "The room's door" RoomDoorSpec.spec
   describe "MpdLink" MpdLinkSpec.spec
