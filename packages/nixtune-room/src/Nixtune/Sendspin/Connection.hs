@@ -20,15 +20,14 @@ module Nixtune.Sendspin.Connection
   )
 where
 
-import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (race_)
 import Control.Concurrent.STM
-import Control.Monad (forM_, forever, unless, when)
+import Control.Monad (unless, when)
 import Data.Aeson (Value)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Lazy qualified as Lazy
-import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
@@ -36,7 +35,7 @@ import Data.Text qualified as Text
 import GHC.Clock (getMonotonicTimeNSec)
 import Network.Socket (Socket)
 import Network.WebSockets qualified as WS
-import Nixtune.Net (websocketOverPong)
+import Nixtune.Net (websocketOver)
 import Nixtune.Room.Name (RoomName, roomNameText)
 import Nixtune.Sendspin.Audio (Outstanding, StreamFormat, admit, choosePcm, noOutstanding)
 import Nixtune.Sendspin.Message
@@ -106,39 +105,21 @@ data Events = Events
   , evRefused :: PlayerConn -> IO ()
   -- ^ The handshake with the player failed: its keys or its pairing
   -- secret are not the ones this server was given for it.
-  , evTrip :: PlayerConn -> Int64 -> IO ()
-  -- ^ A keep-alive's round trip to the player, in microseconds, or how
-  -- long one not yet answered has been out ("Nixtune.Sendspin.Margin").
   }
 
 -- | Runs over a socket already connected to the player's host until the
 -- connection ends; throws when the websocket fails. It does not close the
 -- socket.
 runPlayer :: Events -> Text -> StreamFormat -> Socket -> Text -> Int -> Text -> Credentials -> PlayerConn -> IO ()
-runPlayer ev serverName fmt sock host port path cr pc = do
-  -- When the keep-alive not yet answered was sent, if there is one.
-  out <- newIORef (Nothing :: Maybe Int64)
-  let answered = do
-        sent <- atomicModifyIORef' out (\o -> (Nothing, o))
-        forM_ sent $ \t -> nowMicros >>= \now -> evTrip ev pc (now - t)
-      -- A keep-alive a second, one out at a time, each timed: the answer
-      -- comes back down the connection the audio goes out on, so what
-      -- holds the audio up holds it up too. One still out a second later
-      -- is reported as having taken this long so far.
-      keepAlive conn = forever $ do
-        threadDelay 1000000
-        now <- nowMicros
-        waiting <- readIORef out
-        case waiting of
-          Just t -> evTrip ev pc (now - t)
-          Nothing -> writeIORef out (Just now) >> WS.sendPing conn ByteString.empty
-  websocketOverPong answered sock host port path $ \conn -> do
+runPlayer ev serverName fmt sock host port path cr pc =
+  websocketOver sock host port path $ \conn -> do
     r <- timeout 30000000 (bringUp conn)
     case r of
       Nothing -> say "no answer within 30 seconds during the handshake"
       Just (Left why) -> say why >> evRefused ev pc
       Just (Right (sendC, recvC, frags)) ->
-        race_ (keepAlive conn) (race_ (sendLoop conn sendC) (recvLoop conn recvC frags))
+        WS.withPingThread conn 10 (pure ()) $
+          race_ (sendLoop conn sendC) (recvLoop conn recvC frags)
   where
     room = pcRoom pc
     say t = evLog ev (roomNameText room <> "'s player: " <> t)

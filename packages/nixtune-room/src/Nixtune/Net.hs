@@ -11,7 +11,6 @@ module Nixtune.Net
   ( connectFirst
   , connectHost
   , websocketOver
-  , websocketOverPong
   )
 where
 
@@ -52,12 +51,8 @@ connectHost host port = do
 -- | A websocket client over a connected socket, with the Host header
 -- websockets' runClient sends. It does not close the socket.
 websocketOver :: Socket.Socket -> Text -> Int -> Text -> WS.ClientApp a -> IO a
-websocketOver = websocketOverPong (pure ())
-
--- | The same, running an action each time the other end answers a ping.
-websocketOverPong :: IO () -> Socket.Socket -> Text -> Int -> Text -> WS.ClientApp a -> IO a
-websocketOverPong onPong s host port path =
-  WS.runClientWithSocket s hostHeader (Text.unpack path) WS.defaultConnectionOptions {WS.connectionOnPong = onPong} []
+websocketOver s host port path =
+  WS.runClientWithSocket s hostHeader (Text.unpack path) WS.defaultConnectionOptions []
   where
     hostHeader
       | port == 80 = Text.unpack host

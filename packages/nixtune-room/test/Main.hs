@@ -11,7 +11,6 @@ import NoiseSpec qualified
 import OutputsSpec qualified
 import RendererSpec qualified
 import SendspinSpec qualified
-import MarginSpec qualified
 import StreamSpec qualified
 import SyncSpec qualified
 import Test.Hspec
@@ -29,7 +28,6 @@ main = hspec $ do
   describe "Keys" KeysSpec.spec
   describe "Noise" NoiseSpec.spec
   describe "Stream" StreamSpec.spec
-  describe "The send-ahead a link needs" MarginSpec.spec
   describe "Renderer" RendererSpec.spec
   describe "Sync" SyncSpec.spec
   describe "Net" NetSpec.spec
