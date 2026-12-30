@@ -7,11 +7,13 @@ import EngineSpec qualified
 import FadesSpec qualified
 import GroupSpec qualified
 import LevelSpec qualified
+import LyricsSpec qualified
 import MixerSpec qualified
 import MpdLinkSpec qualified
 import MuteSpec qualified
 import RequestsSpec qualified
 import RoomDoorSpec qualified
+import ScrobbleSpec qualified
 import StreamOutSpec qualified
 import Test.Hspec
 import TranslateSpec qualified
@@ -22,6 +24,8 @@ main = hspec $ do
   describe "Fades" FadesSpec.spec
   describe "Level" LevelSpec.spec
   describe "Requests" RequestsSpec.spec
+  describe "Listens for ListenBrainz" ScrobbleSpec.spec
+  describe "Lyrics from LRCLIB" LyricsSpec.spec
   describe "Translate" TranslateSpec.spec
   describe "Mixer" MixerSpec.spec
   describe "Engine" EngineSpec.spec

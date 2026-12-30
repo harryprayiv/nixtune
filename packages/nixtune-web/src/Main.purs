@@ -89,6 +89,7 @@ import Prelude
 import Browse (axisOrder, emptyBrowser)
 import Cache as Cache
 import Canon as Canon
+import Lrc as Lrc
 import Caps as Caps
 import Data.Array (length, uncons)
 import Data.Array as Array
@@ -635,6 +636,9 @@ run = case _ of
   Core.AskAbout path files sign -> void $ H.fork do
     got <- H.liftAff (Canon.about path files)
     drive (Core.FactsSaid sign got)
+  Core.AskLyrics url file -> void $ H.fork do
+    got <- H.liftAff (Lrc.fetch url)
+    drive (Core.LyricsSaid file got)
   Core.MeasureQueue -> measureQueue
   Core.Connect conn -> connect conn
   Core.ConnectDeck -> do
