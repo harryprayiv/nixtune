@@ -59,6 +59,7 @@ library
     Nixtune.Room.Wire
     Nixtune.Room.Zone
     Nixtune.Sendspin.Audio
+    Nixtune.Sendspin.Margin
     Nixtune.Sendspin.Connection
     Nixtune.Sendspin.Message
     Nixtune.Sendspin.Noise
@@ -119,6 +120,7 @@ test-suite nixtune-room-test
     OutputsSpec
     RendererSpec
     SendspinSpec
+    MarginSpec
     StreamSpec
     SyncSpec
     TempDir
@@ -139,3 +141,4 @@ test-suite nixtune-room-test
     , stm
     , text
     , unix
+    , websockets

@@ -79,6 +79,7 @@ hp.mkDerivation {
     stm
     text
     unix
+    websockets
   ];
   testFlags = [ "--qc-max-success=1000" ];
   homepage = "https://github.com/harryprayiv/nixtune";

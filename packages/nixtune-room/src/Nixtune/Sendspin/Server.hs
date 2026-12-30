@@ -49,6 +49,7 @@ import Nixtune.Room.Keys (decodeBase64Url)
 import Nixtune.Room.Name (RoomName, roomNameText)
 import Nixtune.Room.Server (SendspinServer (..))
 import Nixtune.Room.Sync (catchSync, describe, trySync)
+import Nixtune.Sendspin.Margin (Link, margin, noLink, sample)
 import Nixtune.Sendspin.Audio
 import Nixtune.Sendspin.Connection
 import Nixtune.Sendspin.Message
@@ -84,6 +85,9 @@ data Env = Env
   , rendering :: TVar Bool
   -- ^ Whether the stream carries the renderer's sound: what the room's
   -- own stream delivers meanwhile is read and not sent.
+  , links :: TVar (Map RoomName Link)
+  -- ^ How long each room's link has lately taken, kept by room so a
+  -- player that reconnects starts with what was learned.
   }
 
 fmt :: Env -> StreamFormat
@@ -122,6 +126,7 @@ start logTo c postEvent = do
       <*> newTVarIO Map.empty
       <*> newTVarIO Nothing
       <*> newTVarIO False
+      <*> newTVarIO Map.empty
   logTo ("sendspin server " <> sid <> ", spec " <> specCommit)
   void (forkIO (fifoLoop env))
   void (forkIO (clickLoop env))
@@ -252,7 +257,40 @@ events env =
     , evPlaying = readTVarIO (flowing env)
     , evState = onState env
     , evRefused = \pc -> unless (pcOwn pc) (post env (PlayerFailing (pcRoom pc) FaultUnpaired))
+    , evTrip = onTrip env
     }
+
+-- | A keep-alive's round trip to a room's player. It is kept, and when
+-- the send-ahead that room's link needs has changed the journal says
+-- so, with the round trip that changed it.
+onTrip :: Env -> PlayerConn -> Int64 -> IO ()
+onTrip env pc trip = do
+  now <- nowMicros
+  (was, is) <- atomically $ do
+    m <- readTVar (links env)
+    let l = Map.findWithDefault noLink (pcRoom pc) m
+        l' = sample now trip l
+    writeTVar (links env) (Map.insert (pcRoom pc) l' m)
+    pure (margin now l, margin now l')
+  when (is /= was) $
+    say env $
+      roomNameText (pcRoom pc)
+        <> "'s link: "
+        <> ( if is > was
+               then "a round trip took " <> millis trip <> " ms, so a group with it is sent " <> millis is <> " ms ahead"
+               else
+                 if is == 0
+                   then "quick for two minutes, so it needs no more send-ahead than its player asks for"
+                   else "now needs " <> millis is <> " ms of send-ahead"
+           )
+  where
+    millis v = Text.pack (show (v `div` 1000))
+
+-- | The send-ahead the links of these rooms need now, in microseconds.
+linkNeed :: Env -> Int64 -> [RoomName] -> STM Int64
+linkNeed env now rooms = do
+  m <- readTVar (links env)
+  pure (maximum (0 : [margin now l | r <- rooms, Just l <- [Map.lookup r m]]))
 
 -- | A client/state: start the stream when the player first reports
 -- itself available with its player object, end it when it reports
@@ -458,7 +496,8 @@ emitWith env box least raw = do
   dropped <- atomically $ do
     timings <- mapMaybe csPlayer <$> mapM (readTVar . pcState) streaming
     tl <- readTVar (timeline env)
-    let ahead = max least (sendAhead [(minBufferMs t, outputDelayMs t) | t <- timings])
+    need <- linkNeed env now (map pcRoom streaming)
+    let ahead = maximum [least, need, sendAhead [(minBufferMs t, outputDelayMs t) | t <- timings]]
         (ts, tl') = stamp (sRate f) ahead now frames tl
     writeTVar (timeline env) (Just tl')
     concat <$> traverse (queue ts dur payloads) pcs
@@ -576,7 +615,7 @@ readRenderer env rc = do
               -- while the stream is the renderer's.
               when (on && not clicking) $ do
                 measured <- atomically $ do
-                  ahead <- aheadNow env lead
+                  ahead <- aheadNow env now lead
                   tl <- readTVar (timeline env)
                   let unstamped = framesDuration (sRate f) (fromIntegral (ByteString.length buf `div` frameBytes))
                       err = maybe 0 (\t -> timelineEnd (sRate f) t + unstamped - (now + ahead)) tl
@@ -595,12 +634,14 @@ readRenderer env rc = do
 
 -- | How far ahead of now the stream is stamped: the group's send-ahead,
 -- and no less than what is asked.
-aheadNow :: Env -> Int64 -> STM Int64
-aheadNow env least = do
+aheadNow :: Env -> Int64 -> Int64 -> STM Int64
+aheadNow env now least = do
   pcs <- Map.elems <$> readTVar (conns env)
   sts <- mapM (readTVar . pcState) pcs
-  let timings = [t | st <- sts, csStreaming st, not (csReleased st), Just t <- [csPlayer st]]
-  pure (max least (sendAhead [(minBufferMs t, outputDelayMs t) | t <- timings]))
+  let live = [(pc, st) | (pc, st) <- zip pcs sts, csStreaming st, not (csReleased st)]
+      timings = [t | (_, st) <- live, Just t <- [csPlayer st]]
+  need <- linkNeed env now (map (pcRoom . fst) live)
+  pure (maximum [least, need, sendAhead [(minBufferMs t, outputDelayMs t) | t <- timings]])
 
 -- ---------------------------------------------------------------------
 -- The click track of a calibration
@@ -671,7 +712,8 @@ emitClicks env leads = do
   atomically $ do
     timings <- mapMaybe csPlayer <$> mapM (\(pc, _, _) -> readTVar (pcState pc)) targets
     tl <- readTVar (timeline env)
-    let ahead = sendAhead [(minBufferMs t, outputDelayMs t) | t <- timings]
+    need <- linkNeed env now [pcRoom pc | (pc, _, _) <- targets]
+    let ahead = max need (sendAhead [(minBufferMs t, outputDelayMs t) | t <- timings])
         (ts, tl') = stamp (sRate f) ahead now frames tl
     writeTVar (timeline env) (Just tl')
     forM_ targets $ \(pc, pf, lead) -> do
