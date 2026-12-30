@@ -45,22 +45,22 @@ spec = do
          in ByteString.length (pack FullScale32 cd24 (pcm 24) raw) === frames * 6
 
   describe "a player's first sound" $ do
-    let fadeFrames = fadeInFrames (pcm 16)
+    let total = fadeInFrames (pcm 16)
         s16 bytes i = let lo = fromIntegral (ByteString.index bytes i) :: Int; hi = fromIntegral (ByteString.index bytes (i + 1)) in (lo + hi * 256 + 32768) `mod` 65536 - 32768
         s24 bytes i = let b n = fromIntegral (ByteString.index bytes (i + n)) :: Int in (b 0 + b 1 * 256 + b 2 * 65536 + 8388608) `mod` 16777216 - 8388608
         -- A steady 16-bit sample of 20000 (0x4e20), and its negative.
         steady n = ByteString.concat (replicate (n * 2) (ByteString.pack [0x20, 0x4e]))
         steadyDown n = ByteString.concat (replicate (n * 2) (ByteString.pack [0xe0, 0xb1]))
-    it "takes 300 ms" $ fadeFrames `shouldBe` 13230
+    it "takes 300 ms" $ total `shouldBe` 13230
     it "starts from nothing and rises without a step to the whole sample" $ do
-      let out = fadeIn (pcm 16) 0 (steady fadeFrames)
-          left = [s16 out (i * 4) | i <- [0 .. fadeFrames - 1]]
+      let out = fadeIn (pcm 16) 0 (steady total)
+          left = [s16 out (i * 4) | i <- [0 .. total - 1]]
       take 1 left `shouldBe` [0]
       and (zipWith (<=) left (drop 1 left)) `shouldBe` True
       maximum (zipWith (flip (-)) left (drop 1 left)) `shouldSatisfy` (<= 4)
       last left `shouldSatisfy` (>= 19999)
     it "keeps the sign of a sample and treats both channels alike" $ do
-      let out = fadeIn (pcm 16) (fadeFrames `div` 2) (steadyDown 4)
+      let out = fadeIn (pcm 16) (total `div` 2) (steadyDown 4)
       [s16 out (i * 2) | i <- [0 .. 7]] `shouldSatisfy` all (\v -> v < -9000 && v > -11000)
     it "carries on across chunks from the frames already sent" $ do
       let whole = fadeIn (pcm 16) 0 (steady 882)
@@ -75,15 +75,13 @@ spec = do
     it "leaves the samples alone once it is over" $
       property $ \ws ->
         let raw = ByteString.pack (take (4 * (length ws `div` 4)) ws)
-         in fadeIn (pcm 16) fadeFrames raw === raw
+         in fadeIn (pcm 16) total raw === raw
 
   describe "the click track" $ do
     let left16 bytes i = let lo = fromIntegral (ByteString.index bytes (i * 4)) :: Int; hi = fromIntegral (ByteString.index bytes (i * 4 + 1)) in (lo + hi * 256 + 32768) `mod` 65536 - 32768
         -- The bed never passes 128 of 16383; the click does within its
         -- first few samples.
-        firstSound bytes = case [i | i <- [0 .. ByteString.length bytes `div` 4 - 1], abs (left16 bytes i) > 600] of
-          (i : _) -> i
-          [] -> -1
+        firstSound bytes = head ([i | i <- [0 .. ByteString.length bytes `div` 4 - 1], abs (left16 bytes i) > 600] <> [-1])
     it "puts the focus room's click on the whole multiples of the period" $ do
       -- 20 ms from 5 ms before a multiple: the click starts at frame
       -- 221, the first whose time is at or after it (220.5 frames in).
@@ -101,7 +99,7 @@ spec = do
       maximum (map abs ls) `shouldSatisfy` (\m -> m > 100 && m <= 128)
       length (filter (== 0) ls) `shouldSatisfy` (< 20)
       -- No run of zeros long enough for a sink to call silence.
-      maximum (0 : map length (filter (all (== 0) . take 1) (group' ls))) `shouldSatisfy` (< 4)
+      maximum (0 : map length (filter ((== 0) . head) (group' ls))) `shouldSatisfy` (< 4)
       abs (fromIntegral (sum ls) / 882 :: Double) `shouldSatisfy` (< 12)
     it "has the same bed whatever chunks it is cut into" $ do
       let whole = clickChunk (pcm 24) 1000000 882 0

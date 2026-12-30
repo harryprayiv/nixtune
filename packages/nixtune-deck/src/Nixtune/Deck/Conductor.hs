@@ -100,7 +100,6 @@ import Network.Socket qualified as Net
 import Nixtune.Deck.Engine
 import Nixtune.Deck.Lines
 import Nixtune.Deck.MpdLink (Addr (..), Reply (..), connectTcp, lineMost, readReply)
-import System.IO (hPutStrLn, stderr)
 import Text.Read (readMaybe)
 import Nixtune.Deck.MpdText
 import Nixtune.Deck.Requests (Request (..), readInt, timedMost, verbOf)
@@ -186,14 +185,8 @@ serveConductor door (Addr host port) con = do
           readTVar (cdFollow con)
       r <- try (connectTcp (fromMaybe (cdBackend con) far) >>= wrap)
       case r of
-        Left (e :: SomeException) -> do
+        Left (_ :: SomeException) -> do
           atomically $ modifyTVar' (cdRoomConns con) (M.delete cid)
-          -- A client turned away with no word is a client whose owner
-          -- cannot tell why. The journal says which room was not there.
-          case far of
-            Just (Addr h p) ->
-              hPutStrLn stderr ("nixtune-deck: the room's port: this room follows the room at " <> h <> ":" <> show p <> ", whose Conductor could not be reached, so a client was turned away: " <> show e <> ". That room needs mpd.exposeOnLan too.")
-            Nothing -> pure ()
           closeConn client
         Right backend ->
           serveClient con door (isJust far) cid client backend

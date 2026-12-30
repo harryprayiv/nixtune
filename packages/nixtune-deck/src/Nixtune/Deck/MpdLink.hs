@@ -5,8 +5,6 @@
 module Nixtune.Deck.MpdLink
   ( Addr (..)
   , connectTcp
-  , ipv4First
-  , firstThatWorks
   , openMpd
   , ask
   , Reply (..)
@@ -46,43 +44,18 @@ data Addr = Addr
 lineMost :: Int
 lineMost = 1024 * 1024
 
--- | A TCP connection to the host: each address it resolves to is tried
--- in turn, the IPv4 ones first, and the first that connects is the
--- connection. A name on a network that also hands out IPv6 addresses
--- resolves to both kinds, often IPv6 first, and the Conductor of another
--- room listens on IPv4 only, so taking the first address alone was
--- refused there (2026-12-30: the room's port closed every client while
--- the room followed another). With no address that connects, the error
--- is the last one's.
+-- | A TCP connection to the first address the host resolves to.
 connectTcp :: Addr -> IO Socket
 connectTcp (Addr host port) = do
   let hints = defaultHints {addrSocketType = Stream}
   infos <- getAddrInfo (Just hints) (Just host) (Just (show port))
-  case ipv4First infos of
+  case infos of
     [] -> ioError (userError ("no address for " <> host))
-    ais -> firstThatWorks (map dial ais)
-  where
-    dial ai =
+    (ai : _) ->
       bracketOnError (socket (addrFamily ai) (addrSocketType ai) (addrProtocol ai)) close $ \s -> do
         setSocketOption s NoDelay 1
         connect s (addrAddress ai)
         pure s
-
--- | The same addresses with the IPv4 ones moved to the front, each kind
--- in the order it came.
-ipv4First :: [AddrInfo] -> [AddrInfo]
-ipv4First ais = filter ((== AF_INET) . addrFamily) ais <> filter ((/= AF_INET) . addrFamily) ais
-
--- | The result of the first action that does not fail. When all fail,
--- the failure is the last one's. The list is not empty.
-firstThatWorks :: [IO a] -> IO a
-firstThatWorks [] = ioError (userError "nothing to try")
-firstThatWorks [x] = x
-firstThatWorks (x : xs) = do
-  r <- try x
-  case r of
-    Right a -> pure a
-    Left (_ :: SomeException) -> firstThatWorks xs
 
 -- | A connection to MPD with its greeting read.
 openMpd :: Addr -> IO Conn
