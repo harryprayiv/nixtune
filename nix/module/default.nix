@@ -336,36 +336,6 @@ in
         type = types.port;
         default = 80;
       };
-      tls = {
-        certificateFile = mkOption {
-          type = types.nullOr types.str;
-          default = null;
-          example = "/var/lib/acme/kitchen.example.org/fullchain.pem";
-          description = ''
-            A runtime path to the certificate chain the page is also served
-            with over HTTPS, or null for HTTP only. Set together with
-            keyFile. HTTP on ui.port stays as it is either way: the rooms
-            reach each other there, and nothing is redirected.
-
-            The reason to want HTTPS is the browser. A page served over
-            plain HTTP is not given the microphone, which the measuring of
-            the rooms from a phone needs. Where the certificate comes from
-            is the consumer's business: an ACME client, or a certificate
-            authority of your own that the phones have been told to trust.
-          '';
-        };
-        keyFile = mkOption {
-          type = types.nullOr types.str;
-          default = null;
-          example = "/var/lib/acme/kitchen.example.org/key.pem";
-          description = "A runtime path to the certificate's private key, readable by nginx. Never a store path.";
-        };
-        port = mkOption {
-          type = types.port;
-          default = 443;
-          description = "The port the page answers HTTPS on, when tls.certificateFile is set.";
-        };
-      };
       publicUrl = mkOption {
         type = types.str;
         default = "http://${config.networking.hostName}.lan/";

@@ -21,8 +21,6 @@ module Nixtune.Deck.ScrobbleRun
   , outcomeOf
   , tokenOk
   , curlConfig
-  , Account (..)
-  , accountOf
   , Spool (..)
   , fileSpool
   , keep
@@ -127,55 +125,6 @@ curlConfig api token body =
     , "header = \"Content-Type: application/json\""
     , "data-binary = \"@" <> B.pack body <> "\""
     ]
-
--- | Whose token this is, as ListenBrainz's validate-token answers.
-data Account
-  = -- | The token is valid and belongs to this user.
-    SendingAs B.ByteString
-  | -- | ListenBrainz does not know the token.
-    NotValid
-  deriving stock (Eq, Show)
-
--- | Read ListenBrainz's answer to validate-token: JSON with "valid" and,
--- when it is, "user_name". Nothing for anything else, such as no answer.
-accountOf :: B.ByteString -> Maybe Account
-accountOf body
-  | says "true" = SendingAs <$> name
-  | says "false" = Just NotValid
-  | otherwise = Nothing
-  where
-    flat = B.filter (not . isSpace) body
-    says v = ("\"valid\":" <> v) `B.isInfixOf` flat
-    name = case B.breakSubstring "\"user_name\":\"" flat of
-      (_, rest)
-        | B.null rest -> Nothing
-        | otherwise ->
-            let n = B.takeWhile (/= '"') (B.drop 13 rest)
-             in if B.null n then Nothing else Just n
-
--- | Ask ListenBrainz whose token this is. The token goes to curl on its
--- standard input, as for a submission.
-whose :: Options -> B.ByteString -> IO (Maybe Account)
-whose o token = do
-  let args = ["--silent", "--max-time", "20", "--config", "-"]
-      cp = (proc (opCurl o) args) {std_in = CreatePipe, std_out = CreatePipe, std_err = Inherit}
-      config =
-        B.unlines
-          [ "url = \"" <> B.pack (opApi o) <> "/1/validate-token\""
-          , "header = \"Authorization: Token " <> token <> "\""
-          ]
-  r <- try $
-    withCreateProcess cp $ \mi mo _ ph -> case (mi, mo) of
-      (Just hin, Just hout) -> do
-        B.hPut hin config
-        hClose hin
-        out <- B.hGetContents hout
-        _ <- waitForProcess ph
-        pure out
-      _ -> pure ""
-  pure $ case r of
-    Left (_ :: IOException) -> Nothing
-    Right out -> accountOf out
 
 -- | Send one body to ListenBrainz.
 post :: Options -> B.ByteString -> B.ByteString -> IO Outcome
@@ -288,39 +237,19 @@ scrobbleMain args = case parseOptions args of
       exitFailure
     createDirectoryIfMissing True (opSpool o)
     hPutStrLn stderr ("nixtune-deck scrobble: watching " <> addrHost (opConductor o) <> ":" <> show (addrPort (opConductor o)))
-    -- Said once at each start, so the journal names the profile the
-    -- listens are going to. The name is public; the token is not shown.
-    who <- whose o token
-    hPutStrLn stderr $ case who of
-      Just (SendingAs n) -> "nixtune-deck scrobble: sending as the ListenBrainz user " <> B.unpack n
-      Just NotValid -> "nixtune-deck scrobble: ListenBrainz says this token is not valid; nothing sent will be kept"
-      Nothing -> "nixtune-deck scrobble: could not ask ListenBrainz whose token this is (no answer)"
     forever' (watch o token (fileSpool (opSpool o)))
   where
-    -- The unit starts as the deck does, a moment before the Conductor
-    -- listens, so the first tries at a start are expected to fail and
-    -- are not journalled. It is said once when it has gone on for half
-    -- a minute, and each time a connection that was up is lost.
-    forever' = go (0 :: Int)
-      where
-        go misses act = do
-          began <- getMonotonicTime
-          r <- try act
-          ended <- getMonotonicTime
-          let wasUp = ended - began > 10
-              misses' = if wasUp then 1 else misses + 1
-          case r of
-            Left (e :: SomeException) ->
-              when (wasUp || misses' == 6) (hPutStrLn stderr ("nixtune-deck scrobble: the Conductor is away: " <> show e))
-            Right () -> pure ()
-          threadDelay 5_000_000
-          go misses' act
+    forever' act = do
+      r <- try act
+      case r of
+        Left (e :: SomeException) -> hPutStrLn stderr ("nixtune-deck scrobble: the Conductor is away: " <> show e)
+        Right () -> pure ()
+      threadDelay 5_000_000
+      forever' act
 
 -- | Watch through one connection, until it ends.
 watch :: Options -> B.ByteString -> Spool -> IO ()
-watch o token sp = bracket (openMpd (opConductor o)) closeConn $ \c -> do
-  hPutStrLn stderr "nixtune-deck scrobble: connected to the Conductor"
-  loop c emptyTally 0 Nothing
+watch o token sp = bracket (openMpd (opConductor o)) closeConn (\c -> loop c emptyTally 0 Nothing)
   where
     send = post o token
     -- 'quiet' is the steady time before which nothing waiting is sent,
