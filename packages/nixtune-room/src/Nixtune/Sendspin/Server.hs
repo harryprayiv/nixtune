@@ -49,6 +49,7 @@ import Nixtune.Room.Keys (decodeBase64Url)
 import Nixtune.Room.Name (RoomName, roomNameText)
 import Nixtune.Room.Server (SendspinServer (..))
 import Nixtune.Room.Sync (catchSync, describe, trySync)
+import Nixtune.Sendspin.Margin (Held (..), Link, Moment (..), decide, margin, noLink, noneHeld, sample)
 import Nixtune.Sendspin.Audio
 import Nixtune.Sendspin.Connection
 import Nixtune.Sendspin.Message
@@ -87,6 +88,13 @@ data Env = Env
   , restarts :: TVar (Int64, Int)
   -- ^ For the journal only: when a restart of the timeline was last
   -- journalled, and how many have gone unjournalled since.
+  , links :: TVar (Map RoomName Link)
+  -- ^ The round trips lately seen to each room's player, kept by room
+  -- so a player that reconnects starts with what was learned.
+  , needs :: TVar (Map RoomName Int64)
+  -- ^ The send-ahead each room's link needed when it was last timed.
+  , held :: TVar Held
+  -- ^ What is held for the links while the timeline plays (Margin).
   }
 
 fmt :: Env -> StreamFormat
@@ -126,6 +134,9 @@ start logTo c postEvent = do
       <*> newTVarIO Nothing
       <*> newTVarIO False
       <*> newTVarIO (0, 0)
+      <*> newTVarIO Map.empty
+      <*> newTVarIO Map.empty
+      <*> newTVarIO noneHeld
   logTo ("sendspin server " <> sid <> ", spec " <> specCommit)
   void (forkIO (fifoLoop env))
   void (forkIO (clickLoop env))
@@ -256,7 +267,29 @@ events env =
     , evPlaying = readTVarIO (flowing env)
     , evState = onState env
     , evRefused = \pc -> unless (pcOwn pc) (post env (PlayerFailing (pcRoom pc) FaultUnpaired))
+    , evTrip = onTrip env
     }
+
+-- | A keep-alive's round trip to a room's player: kept, with the
+-- send-ahead that room's link now needs. Nothing is done with it here;
+-- the stream decides when it stamps (emitWith).
+onTrip :: Env -> PlayerConn -> Int64 -> IO ()
+onTrip env pc trip = do
+  now <- nowMicros
+  atomically $ do
+    m <- readTVar (links env)
+    let l = sample now trip (Map.findWithDefault noLink (pcRoom pc) m)
+    writeTVar (links env) (Map.insert (pcRoom pc) l m)
+    modifyTVar' (needs env) (Map.insert (pcRoom pc) (margin now l))
+
+-- | The send-ahead the links of these rooms needed when last timed, and
+-- the room that needs the most.
+linkNeed :: Env -> [RoomName] -> STM (Int64, Maybe RoomName)
+linkNeed env rooms = do
+  m <- readTVar (needs env)
+  pure $ case [(n, r) | r <- rooms, Just n <- [Map.lookup r m], n > 0] of
+    [] -> (0, Nothing)
+    found -> let (n, r) = maximum found in (n, Just r)
 
 -- | A client/state: start the stream when the player first reports
 -- itself available with its player object, end it when it reports
@@ -459,12 +492,29 @@ emitWith env box least raw = do
   formats <- nub . mapMaybe csFormat <$> mapM (readTVarIO . pcState) streaming
   payloads <- Map.fromList <$> traverse (\pf -> (pf,) <$> evaluate (pack box f pf raw)) formats
   let dur = framesDuration (sRate f) frames
-  (dropped, restarted) <- atomically $ do
+  (dropped, restarted, raised) <- atomically $ do
     timings <- mapMaybe csPlayer <$> mapM (readTVar . pcState) streaming
-    tl <- readTVar (timeline env)
-    let ahead = max least (sendAhead [(minBufferMs t, outputDelayMs t) | t <- timings])
+    tl0 <- readTVar (timeline env)
+    -- THE SEND-AHEAD AND THE LINKS (Margin; GroupStream in the spec).
+    -- What the players ask for, any floor, and what is held for the
+    -- links. What is held is chosen when a timeline starts and changes
+    -- under a playing one only by a raise, which restarts the timeline
+    -- for every player at once.
+    was <- readTVar (held env)
+    (need, slowest) <- linkNeed env (map pcRoom streaming)
+    let asked = max least (sendAhead [(minBufferMs t, outputDelayMs t) | t <- timings])
+        moment = case tl0 of
+          Nothing -> Fresh
+          Just _
+            | isJust (restartLate (sRate f) (max asked (hAhead was)) now tl0) -> Late
+            | otherwise -> Playing
+        (is, raise) = decide now need moment was
+        tl = if raise then Nothing else tl0
+        ahead = max asked (hAhead is)
         (ts, tl') = stamp (sRate f) ahead now frames tl
+    writeTVar (held env) is
     writeTVar (timeline env) (Just tl')
+    when raise (clearPlayers env)
     -- For the journal: whether that was the timeline starting again
     -- under players that are playing, and how late the chunk was. At
     -- most one line a second; the rest are counted into the next.
@@ -486,7 +536,18 @@ emitWith env box least raw = do
           else writeTVar (restarts env) (lastAt, held + 1) >> pure Nothing
       _ -> pure Nothing
     out <- concat <$> traverse (queue ts dur payloads) pcs
-    pure (out, told)
+    pure (out, told, if raise then Just (hAhead was, hAhead is, need, slowest) else Nothing)
+  forM_ raised $ \(wasAhead, isAhead, need, slowest) ->
+    say env $
+      "the stream was started again "
+        <> Text.pack (show (isAhead `div` 1000))
+        <> " ms ahead (it was "
+        <> Text.pack (show (wasAhead `div` 1000))
+        <> "): "
+        <> maybe "a link" (\r -> roomNameText r <> "'s link") slowest
+        <> " has needed "
+        <> Text.pack (show (need `div` 1000))
+        <> " ms. Every player was told to start afresh on it; no more than one such restart in two minutes"
   forM_ restarted $ \(late, ahead, held) ->
     say env $
       "the stream's timeline started again: a chunk came "
@@ -642,7 +703,8 @@ aheadNow env least = do
   pcs <- Map.elems <$> readTVar (conns env)
   sts <- mapM (readTVar . pcState) pcs
   let timings = [t | st <- sts, csStreaming st, not (csReleased st), Just t <- [csPlayer st]]
-  pure (max least (sendAhead [(minBufferMs t, outputDelayMs t) | t <- timings]))
+  h <- readTVar (held env)
+  pure (maximum [least, hAhead h, sendAhead [(minBufferMs t, outputDelayMs t) | t <- timings]])
 
 -- ---------------------------------------------------------------------
 -- The click track of a calibration
@@ -713,7 +775,8 @@ emitClicks env leads = do
   atomically $ do
     timings <- mapMaybe csPlayer <$> mapM (\(pc, _, _) -> readTVar (pcState pc)) targets
     tl <- readTVar (timeline env)
-    let ahead = sendAhead [(minBufferMs t, outputDelayMs t) | t <- timings]
+    h <- readTVar (held env)
+    let ahead = max (hAhead h) (sendAhead [(minBufferMs t, outputDelayMs t) | t <- timings])
         (ts, tl') = stamp (sRate f) ahead now frames tl
     writeTVar (timeline env) (Just tl')
     forM_ targets $ \(pc, pf, lead) -> do

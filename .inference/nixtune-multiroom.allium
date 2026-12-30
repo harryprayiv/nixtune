@@ -681,69 +681,15 @@
 --       follower is covered by the same rule, since its intent is to
 --       follow. Not in a VM rehearsal: the VM rooms have no deck.
 --
---   M25. Tried and taken out the same afternoon (2026-12-30): a
---      send-ahead that followed each room's link. The leader timed a
---      round trip a second to each player and raised the group's
---      send-ahead to cover the worst. The measuring worked on the rooms
---      (the lab journalled 290, 321, 525 and 644 ms round trips to the
---      kitchen on wifi). The raising did harm: each rise restarted the
---      timeline under players that were playing, seven times in twelve
---      minutes, and after each one BOTH players, the leader's own on
---      loopback included, logged "Sync error 5xx ms too large;
---      scheduling reanchor" at moments of their own (15:39:58 on the
---      kitchen, 15:40:04 on the lab), so the rooms were hundreds of
---      milliseconds apart in between. RULE LEARNED: nothing may move a
---      timeline that is playing. A send-ahead may only be chosen when a
---      stream starts.
---
---   M26. The server says when its timeline starts again (2026-12-30).
---      A journal line and nothing else: what is sent is unchanged. When
---      a chunk arrives so late that 'stamp' abandons the timeline
---      (timelineEnd < now + send-ahead - slack, slack 50 ms) while at
---      least one player is streaming, the server journals how many
---      milliseconds after its time the chunk came and the send-ahead in
---      force, at most one line a second with the count of those held
---      back. WHY: on the rooms, players re-anchor after every move of
---      the timeline, and three things move it: the delay control, a
---      change of send-ahead, and the leader's deck delivering a block
---      more than 50 ms late. The third was never journalled, so whether
---      it happens (for one, during an 8 second crossfade) could not be
---      told. Audio.restartLate (pure, the same test as stamp),
---      Server.emitWith. Tried: restartLate against stamp on fixed cases
---      and as a property over send-aheads and gaps; 207 pass, no
---      warnings (GHC 9.4.7). NOT TRIED: on a room.
---
---   M27. A timeline that starts again is told to the players
---      (2026-12-30). SEEN ON THE ROOMS with M26's line: at 16:30:34 the
---      timeline started again as the kitchen joined (a chunk 149 ms
---      late against a send-ahead that had just grown from the lab's
---      player's to the kitchen's), and at 16:40:02 when play resumed 44
---      s after the playlist ended (36838 ms late). Between them, nine
---      and a half minutes with an 8 second crossfade in it, there was
---      no restart and the kitchen's player logged no sync error, so the
---      leader's deck is not late at a crossfade. At 16:40:02 the
---      kitchen's player logged "Sync error 526.1 ms too large" and the
---      owner heard nothing there until he released the room and linked
---      it again; from 16:30:34 he heard the rooms far apart. The
---      player's own code (sendspin-cli 9.1.0, audio.py): it corrects a
---      sync error by at most 0.2 percent of speed, 2 ms a second, and
---      re-anchors only past 500 ms, each player by itself. So after any
---      restart of the timeline that is not announced, the players
---      already playing are off by the size of the jump, for as long as
---      2 ms a second takes or until they pass half a second, and not
---      together. CHANGED: when 'stamp' starts the timeline again while
---      players are streaming, the server first does to them what it
---      already did when a calibration or a renderer took the stream:
---      what is queued for each and not yet sent is taken back and each
---      is sent stream/clear, in the same transaction that queues the
---      first chunk of the new timeline, so every player lets go of the
---      old one and anchors on the new one together. COST: the audio a
---      player had buffered from the old timeline, at most the
---      send-ahead (about 250 ms), is not played; a restart was already
---      a hole of more than 50 ms. Server.clearPlayers, Server.emitWith.
---      Tried: compiles with no warnings, 207 pass (GHC 9.4.7). There is
---      no test that drives a player through a restart; none existed and
---      none was added. NOT TRIED: on a room.
+--   M25. The group's stream: its send-ahead and its timeline, written as
+--      rules (2026-12-30). After a day in which three changes to the
+--      stream were shipped as patches and judged by ear, the stream's
+--      timing is specified below: entity GroupStream, rules LinkTimed,
+--      TimelineStarts, ChunkStamped, TimelineStartsAgainLate,
+--      TimelineRaisedForALink, and invariants NoUnannouncedMove,
+--      HeldNeverFallsUnderPlayers and RaisesAreRare. What was seen on
+--      the rooms, and what was tried and withdrawn, is in the rules'
+--      guidance.
 --
 -- ============================================================================
 -- MODULE OPTIONS (services.nixtune.multiroom.*, nix/module/multiroom.nix)
@@ -1046,9 +992,11 @@ contract SendspinServer {
         -- handshake. No Sentinel-keyed session ever reaches playback.
 
     @invariant OneSendAheadForTheGroup
-        -- The send-ahead is the maximum over held players of
-        -- min_buffer_ms plus output_delay_ms, recomputed when a player
-        -- joins, leaves or reports new timing. MPD's fifo output paces
+        -- The send-ahead is the longer of what the players ask for (the
+        -- maximum over held players of min_buffer_ms plus
+        -- output_delay_ms, recomputed when a player joins, leaves or
+        -- reports new timing) and what is held for the links of the
+        -- rooms streaming (entity GroupStream). MPD's fifo output paces
         -- in real time, so the stream is live in the spec's sense.
 
     @invariant OnlyDelayCommands
@@ -1312,6 +1260,35 @@ entity CalibrationRun {
     finished: Timestamp?
 }
 
+entity GroupStream {
+    -- One per room, in its Sendspin server: the stream it sends when it
+    -- is a group's source.
+    source: Room
+    timeline_base: Timestamp?        -- null: no timeline, nothing stamped yet
+    frames_stamped: Integer
+    held: Duration                   -- held for the links while the timeline plays
+    raised_at: Timestamp?            -- the last raise under a playing timeline
+    round_trips: Map<Room, List<{ at: Timestamp, took: Duration }>>
+
+    -- Where the next chunk would be stamped.
+    stream_end: timeline_base + frames_stamped / config.stream_format.rate
+
+    -- The longest round trip to a room within the window.
+    worst(r): max(for t in round_trips[r] where t.at >= now - config.link_window: t.took) ?? 0.seconds
+
+    -- What a room's link needs: nothing while calm, else half again
+    -- its worst and 50 ms, in tenths of a second, at most link_most.
+    need(r):
+        if worst(r) < config.link_calm then 0.seconds
+        else min(config.link_most, RoundUp(worst(r) * 3 / 2 + 50.milliseconds, 100.milliseconds))
+
+    -- What the players streaming ask for (OneSendAheadForTheGroup).
+    asked: max(100.milliseconds, for p in source.held_players: p.min_buffer + p.output_delay)
+
+    -- The send-ahead in force.
+    ahead: max(asked, held)
+}
+
 entity PublishedDatabase {
     writer: Room
     path: String
@@ -1349,6 +1326,12 @@ config {
     zone_least_rooms: Integer = 2
     zone_most_rooms: Integer = 16
     renderer_lead: Duration = 1.seconds
+    timeline_slack: Duration = 50.milliseconds
+    link_probe_interval: Duration = 1.seconds
+    link_window: Duration = 30.minutes
+    link_calm: Duration = 100.milliseconds
+    link_most: Duration = 2.seconds
+    raise_cooldown: Duration = 2.minutes
     steer_gain_ppm_per_ms: Integer = 20
     steer_limit_ppm: Integer = 500
     steer_behind: Duration = 40.milliseconds
@@ -2118,6 +2101,150 @@ rule TimingSet {
         -- it found this way, so it is heard at once.
 }
 
+rule LinkTimed {
+    when: every config.link_probe_interval while Connected(stream.source, player)
+    ensures:
+        if PingOutstanding(stream.source, player):
+            -- Not answered yet: it has taken this long so far.
+            stream.round_trips[player.room] += { at: now, took: now - PingSent(stream.source, player) }
+        else:
+            PingSent(stream.source, player) = now
+    -- and when the answer comes:
+    --     stream.round_trips[player.room] += { at: now, took: now - PingSent }
+
+    @guidance
+        -- The server's own websocket ping, one out at a time, on the
+        -- connection the audio goes out on, so what holds the audio up
+        -- holds the answer up. It replaces an untimed ping every ten
+        -- seconds. A round trip is clamped to [0, 10 * link_most] and a
+        -- time that runs backwards is taken as the last one seen, so
+        -- nothing a clock does carries the arithmetic out of range.
+        -- TIMING ONLY: this rule never touches the timeline.
+        -- Seen on the rooms 2026-12-30, lab to kitchen on wifi: 290,
+        -- 321, 113, 189, 305, 525 and 644 ms within twelve minutes.
+}
+
+rule TimelineStarts {
+    when: ChunkArrives(stream, frames)
+    requires: stream.timeline_base = null
+    let need = max(for r in StreamingRooms(stream.source): stream.need(r)) ?? 0.seconds
+    ensures:
+        stream.held = min(config.link_most, 2 * need)
+        stream.raised_at = null
+        stream.timeline_base = now + stream.ahead
+        stream.frames_stamped = frames.count
+        FramesStamped(stream.source, frames, at: now + stream.ahead)
+
+    @guidance
+        -- The only moment the send-ahead is free to be anything. Twice
+        -- the need, so that a link has to get twice as bad as it has
+        -- been before a playing timeline is ever touched for it. A
+        -- group of rooms whose links are calm holds nothing and is sent
+        -- exactly as before this rule existed.
+        -- KNOWN GAP: round trips are only timed while a player is
+        -- connected, which it is from the moment it joins. A room that
+        -- has not been in a group within link_window starts with
+        -- nothing known, so its first timeline starts with held = 0,
+        -- and the first slow round trip brings rule
+        -- TimelineRaisedForALink.
+}
+
+rule ChunkStamped {
+    when: ChunkArrives(stream, frames)
+    requires:
+        stream.timeline_base != null
+        stream.stream_end >= now + stream.ahead - config.timeline_slack
+        not RaiseDue(stream)
+    ensures:
+        FramesStamped(stream.source, frames, at: stream.stream_end)
+        stream.frames_stamped += frames.count
+        -- stream.held and stream.timeline_base are unchanged.
+
+    @guidance
+        -- Timestamps come from the frame count, so they never drift
+        -- from the sample clock. While this rule fires, nothing about
+        -- the timeline moves, whatever the links do.
+}
+
+rule TimelineStartsAgainLate {
+    when: ChunkArrives(stream, frames)
+    requires:
+        stream.timeline_base != null
+        stream.stream_end < now + stream.ahead - config.timeline_slack
+    let need = max(for r in StreamingRooms(stream.source): stream.need(r)) ?? 0.seconds
+    ensures:
+        stream.held = max(stream.held, min(config.link_most, 2 * need))
+        for p in StreamingPlayers(stream.source):
+            QueuedAudioTakenBack(stream.source, p)
+            SendspinServerClears(stream.source, p)
+        stream.timeline_base = now + stream.ahead
+        stream.frames_stamped = frames.count
+        FramesStamped(stream.source, frames, at: now + stream.ahead)
+        Journalled(stream.source, late: now + stream.ahead - stream.stream_end, ahead: stream.ahead)
+
+    @guidance
+        -- The chunk came too late for the timeline to go on: after the
+        -- source stopped and started, or because a player joined that
+        -- asks for more than the timeline's lead.
+        -- SEEN ON THE ROOMS 2026-12-30 BEFORE THE CLEAR WAS THERE. At
+        -- 16:40:02 play resumed 44 s after the queue had ended; the
+        -- timeline restarted 36838 ms later and the chunks were simply
+        -- sent. sendspin-cli 9.1.0 fills a jump in timestamps with
+        -- silence of the same length (audio.py, submit), so the kitchen,
+        -- which had stayed in the group through the stop, played 37 s
+        -- of silence: "it didn't play until I released it and linked it
+        -- again". With the clear, every player drops the old timeline
+        -- and anchors on the new one together. COST: what a player had
+        -- buffered, at most the send-ahead, is not played.
+        -- The journal line is at most one a second, with a count of
+        -- those held back.
+        -- A change of a player's delay (rule ApplyFocus) that makes the
+        -- players ask for more than the timeline's lead arrives here
+        -- too, so moving the delay control is now announced as well.
+        -- KNOWN GAP: the click track of a calibration is stamped by its
+        -- own loop, which starts and ends with a clear but does not
+        -- clear if a click comes late in between.
+}
+
+rule TimelineRaisedForALink {
+    when: ChunkArrives(stream, frames)
+    requires:
+        stream.timeline_base != null
+        stream.stream_end >= now + stream.ahead - config.timeline_slack
+        RaiseDue(stream)
+    let need = max(for r in StreamingRooms(stream.source): stream.need(r))
+    ensures:
+        stream.held = min(config.link_most, 2 * need)
+        stream.raised_at = now
+        for p in StreamingPlayers(stream.source):
+            QueuedAudioTakenBack(stream.source, p)
+            SendspinServerClears(stream.source, p)
+        stream.timeline_base = now + stream.ahead
+        stream.frames_stamped = frames.count
+        FramesStamped(stream.source, frames, at: now + stream.ahead)
+        Journalled(stream.source, raised_from, raised_to, need, room)
+
+    @guidance
+        -- RaiseDue(stream): the need of some streaming room has grown
+        -- past stream.held, and stream.raised_at is null or at least
+        -- raise_cooldown ago.
+        -- WHAT WAS TRIED FIRST AND WITHDRAWN THE SAME AFTERNOON: the
+        -- send-ahead followed the need at once, with no clear. On the
+        -- rooms the timeline moved seven times in twelve minutes
+        -- (15:39:57 to 15:51:58), and after each move both players,
+        -- the leader's own on loopback included, were left to find
+        -- their place alone: "Sync error 505.6 ms" on the kitchen at
+        -- 15:39:58, "501.0 ms" on the lab at 15:40:04, the rooms
+        -- hundreds of milliseconds apart in between. Replayed against
+        -- this rule, that same journal gives two restarts, each
+        -- announced: 0 to 1000 ms at the first, 1000 to 2000 ms twelve
+        -- minutes later.
+        -- COST, the owner's to weigh: in a group with a slow link every
+        -- room, the leader included, hears play, pause and skip later
+        -- by stream.ahead, and each raise is a short dropout in every
+        -- room together.
+}
+
 rule MasterIsTheLoudestRoom {
     when: MasterMoves(page, to)
     ensures:
@@ -2741,6 +2868,33 @@ rule PageSetsGroupVolume {
 ------------------------------------------------------------
 -- Invariants
 ------------------------------------------------------------
+
+invariant NoUnannouncedMove {
+    -- A timeline that players are playing from is never moved without
+    -- every one of them being told in the same step. The only rules
+    -- that set timeline_base while players stream are
+    -- TimelineStartsAgainLate and TimelineRaisedForALink, and both
+    -- clear every streaming player before the first chunk of the new
+    -- timeline is queued.
+    for s in GroupStreams:
+        Changed(s.timeline_base) and StreamingPlayers(s.source).count > 0
+            implies (for p in StreamingPlayers(s.source): ClearedBefore(p, FirstChunkOf(s.timeline_base)))
+}
+
+invariant HeldNeverFallsUnderPlayers {
+    -- What is held for the links falls only when a timeline starts from
+    -- nothing (rule TimelineStarts).
+    for s in GroupStreams:
+        Decreased(s.held) implies Previous(s.timeline_base) = null
+}
+
+invariant RaisesAreRare {
+    -- No two raises under a playing timeline within raise_cooldown, and
+    -- what is held never exceeds link_most.
+    for s in GroupStreams:
+        s.held <= config.link_most
+        and (Raised(s) implies (Previous(s.raised_at) = null or now - Previous(s.raised_at) >= config.raise_cooldown))
+}
 
 invariant OneThingOnTheDac {
     -- Extends nixtune.allium's SingleOutputOwner.
