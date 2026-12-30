@@ -180,14 +180,8 @@
 -- reason was journalled once; with it back both listens arrived with
 -- listened_at one second and 41 s after play began (two 40 s songs); a
 -- title holding a double quote arrived as valid JSON; an untagged WAV
--- was not submitted.
--- SEEN ON LABTUNES, 2026-12-30, built by Nix on the Pi and run by its
--- systemd unit with the token from sops: the unit started 12:16:05,
--- logged the Conductor away once (it starts before the deck listens and
--- tries again after 5 s), and the real ListenBrainz accepted a listen at
--- 12:27:51 and another at 12:31:18 ("1 sent" each). Nothing failed on
--- either room. NOT SEEN: the listens on the ListenBrainz profile itself,
--- a listen made with the network away on a room, nixtune (the kitchen).
+-- was not submitted. NOT TRIED: the real ListenBrainz, the systemd unit,
+-- a Nix build.
 --
 -- ADDED 2026-12-30: LYRICS. `nixtune-deck lyrics` is a second separate
 -- process of the same program, on the same terms as `scrobble`: it sends
@@ -212,11 +206,9 @@
 -- without its album was kept at a path holding a space, "#" and "?"; the
 -- next song was looked up before it played and kept as the marker;
 -- nothing more was asked while both stood; with the stand-in away
--- nothing was kept and the journal said so once.
--- SEEN ON LABTUNES, 2026-12-30, built by Nix on the Pi and run by its
--- systemd unit: the real LRCLIB answered and the journal has "kept
--- Amber" at 12:25:30. NOT SEEN: nginx serving the file, the page drawing
--- it in a browser, a song LRCLIB does not have, nixtune (the kitchen).
+-- nothing was kept and the journal said so once. NOT TRIED: the real
+-- LRCLIB, nginx serving the cache, a browser, the systemd unit, a Nix
+-- build.
 
 ------------------------------------------------------------
 -- Entities
