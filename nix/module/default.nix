@@ -412,6 +412,22 @@ in
           leaves the queue.
         '';
       };
+      requestsNext = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          Where a guest's track goes in party mode. True: straight after
+          the track that is playing, behind the requests already waiting
+          there, so requests are heard in the order they were asked for
+          and the rest of the queue carries on after them. False: at the
+          end of the queue, as outside party mode. With MPD's random on,
+          a request is also given a priority, so it comes before the rest
+          of the queue, though requests are then not in the order they
+          were asked for. A track already waiting to be played is not
+          added a second time. Read only in party mode, and only for a
+          guest's add; the host's add is unchanged.
+        '';
+      };
     };
 
     catalog = {
