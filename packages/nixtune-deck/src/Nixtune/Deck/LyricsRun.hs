@@ -166,24 +166,13 @@ lyricsMain args = case parseOptions args of
     hPutStrLn stderr ("nixtune-deck lyrics: watching " <> addrHost (opConductor o) <> ":" <> show (addrPort (opConductor o)))
     forever' (watch o)
   where
-    -- The unit starts as the deck does, a moment before the Conductor
-    -- listens, so the first tries at a start are expected to fail and
-    -- are not journalled. It is said once when it has gone on for half
-    -- a minute, and each time a connection that was up is lost.
-    forever' = go (0 :: Int)
-      where
-        go misses act = do
-          began <- getMonotonicTime
-          r <- try act
-          ended <- getMonotonicTime
-          let wasUp = ended - began > 10
-              misses' = if wasUp then 1 else misses + 1
-          case r of
-            Left (e :: SomeException) ->
-              when (wasUp || misses' == 6) (hPutStrLn stderr ("nixtune-deck lyrics: the Conductor is away: " <> show e))
-            Right () -> pure ()
-          threadDelay 5_000_000
-          go misses' act
+    forever' act = do
+      r <- try act
+      case r of
+        Left (e :: SomeException) -> hPutStrLn stderr ("nixtune-deck lyrics: the Conductor is away: " <> show e)
+        Right () -> pure ()
+      threadDelay 5_000_000
+      forever' act
 
 -- | The songs to have lyrics for: the one the room hears and the next.
 songsNow :: Conn -> IO (Either B.ByteString [Song])
@@ -201,9 +190,7 @@ songsNow c = do
       pure (either (const Nothing) (songOf . pairs) r)
 
 watch :: Options -> IO ()
-watch o = bracket (openMpd (opConductor o)) closeConn $ \c -> do
-  hPutStrLn stderr "nixtune-deck lyrics: connected to the Conductor"
-  loop c 0
+watch o = bracket (openMpd (opConductor o)) closeConn (\c -> loop c 0)
   where
     -- 'quiet' is the steady time before which LRCLIB is not asked,
     -- after it could not be reached.
