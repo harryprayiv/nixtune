@@ -25,20 +25,11 @@ module Party
   , comingUp
   , commands
   , priority
-  , limited
-  , askWait
-  , boostOn
-  , boostWait
-  , boostCommands
-  , boostPriority
-  , minutes
   ) where
 
 import Prelude
 
-import Bucket as Bucket
 import Data.Array as Array
-import Data.Int as Int
 import Data.Foldable (lookup)
 import Data.Maybe (Maybe(..), isJust, maybe)
 import Mpd as Mpd
@@ -79,46 +70,3 @@ commands :: State -> String -> Int -> Array String
 commands st file at =
   [ "add " <> Mpd.quote file <> " " <> show at ]
     <> (if st.status.random then [ "prio " <> show priority <> " " <> show at <> ":" <> show (at + 1) ] else [])
-
--- | Whether this page's adds come out of an allowance: a guest's, in
--- | party mode, on a host that sets a limit.
-limited :: State -> Boolean
-limited st = st.role == Guest && partyOn st && maybe 0 _.requestLimit st.caps > 0
-
--- | How long until this browser may ask for another track, in
--- | milliseconds; 0 when it may now.
-askWait :: State -> Number
-askWait st = case st.caps of
-  Just c | limited st -> Bucket.waitMs c.requestLimit c.requestRefill st.nowMs st.asks
-  _ -> 0.0
-
--- | Whether a guest is offered boosts at all.
-boostOn :: State -> Boolean
-boostOn st = st.role == Guest && partyOn st && maybe 0 _.boostLimit st.caps > 0
-
--- | How long until this browser may boost again; 0 when it may now.
-boostWait :: State -> Number
-boostWait st = case st.caps of
-  Just c | boostOn st -> Bucket.waitMs c.boostLimit c.boostRefill st.nowMs st.boosts
-  _ -> 0.0
-
--- | The priority a boosted track is given while random is on: above a
--- | request's.
-boostPriority :: Int
-boostPriority = 20
-
--- | What MPD is sent to boost a queued track: moved to straight after
--- | the one playing (MPD's "+0"), and with random on given the higher
--- | priority. By song id, so it is the same entry whatever has moved.
-boostCommands :: State -> Int -> Array String
-boostCommands st id =
-  [ "moveid " <> show id <> " +0" ]
-    <> (if st.status.random then [ "prioid " <> show boostPriority <> " " <> show id ] else [])
-
--- | A wait in whole minutes, rounded up, for a note.
-minutes :: Number -> String
-minutes ms =
-  let
-    n = max 1 (Int.ceil (ms / 60000.0))
-  in
-    show n <> (if n == 1 then " minute" else " minutes")
