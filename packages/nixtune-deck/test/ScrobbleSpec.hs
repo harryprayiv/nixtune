@@ -200,6 +200,13 @@ spec = do
       outcomeOf 429 `shouldSatisfy` isLater
       outcomeOf 503 `shouldSatisfy` isLater
 
+    it "reads whose token it is" $ do
+      accountOf "{\"code\": 200, \"message\": \"Token valid.\", \"valid\": true, \"user_name\": \"calm-otter\"}" `shouldBe` Just (SendingAs "calm-otter")
+      accountOf "{\"code\":200,\"message\":\"Token invalid.\",\"valid\":false}" `shouldBe` Just NotValid
+      accountOf "" `shouldBe` Nothing
+      accountOf "<html>a captive portal</html>" `shouldBe` Nothing
+      accountOf "{\"valid\": true}" `shouldBe` Nothing
+
     it "takes only a token that is safe in curl's config" $ do
       tokenOk "0f7f1b6e-0000-4000-8000-000000000001" `shouldBe` True
       tokenOk "" `shouldBe` False

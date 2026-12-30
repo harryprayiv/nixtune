@@ -65,7 +65,7 @@ The page is then at `http://<host>/` for guests and `http://<host>/host` for the
 
 `radio.stations` is a list of `{ name, url }`.
 
-`ui.enable`, `ui.package`, `ui.port` (80), `ui.publicUrl` (what the QR code encodes), `ui.hostPath` (`/host`), `ui.albumArt` (true) and `ui.albumArtSize` (600 pixels on the long edge).
+`ui.enable`, `ui.package`, `ui.port` (80), `ui.tls.certificateFile` with `ui.tls.keyFile` and `ui.tls.port` (443) to serve the page over HTTPS as well, which a browser requires before it gives a page the microphone, `ui.publicUrl` (what the QR code encodes), `ui.hostPath` (`/host`), `ui.albumArt` (true) and `ui.albumArtSize` (600 pixels on the long edge).
 
 `party.enable`, `party.vetoes` (3), `party.requestsNext` (true), `party.requests.limit` (10) with `party.requests.refillMinutes` (2), and `party.boosts.limit` (1) with `party.boosts.refillMinutes` (20) turn on party mode, described under The page.
 

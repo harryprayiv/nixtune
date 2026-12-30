@@ -15,6 +15,20 @@
 -- cache) is specified in nixtune-page.allium, which supersedes every
 -- page rule and surface earlier revisions of this file carried.
 --
+-- ADDED 2026-12-30: THE PAGE OVER HTTPS AS WELL. services.nixtune.ui.tls
+-- has certificateFile and keyFile (runtime paths, both or neither, an
+-- assertion otherwise) and port (443). With both set, the page's nginx
+-- host also listens on that port with TLS, on IPv4 and on IPv6 where the
+-- host has it, and the firewall opens it. HTTP on ui.port is unchanged
+-- and nothing is redirected, because the rooms reach each other's /room
+-- there. The module does not obtain a certificate. The reason for it is
+-- that a browser gives the microphone only to a page served securely,
+-- which measuring the rooms from a phone will need. Tried 2026-12-30 by
+-- evaluation only: listeners 80 and 443, certificate and key on the
+-- host, firewall [80 443]; off, listeners and firewall as before; one
+-- half set, the assertion. NOT TRIED: nginx with a real certificate, a
+-- browser, the page's websockets over wss.
+--
 -- STATE OF THE WORLD, 2026-10-31, read from github:harryprayiv/nixtune
 -- at 1ad560b, and revised the same evening for the `youtube` branch,
 -- which the fleet input now points at (github:harryprayiv/nixtune/
