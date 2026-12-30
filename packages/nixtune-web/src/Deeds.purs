@@ -62,11 +62,10 @@ import Data.Array as Array
 import Data.Foldable (for_)
 import Data.Int (round, toNumber)
 import Data.Int as Int
-import Data.Maybe (Maybe(..), fromMaybe, isJust)
+import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Number as Number
 import Data.String (joinWith)
 import Data.Tuple (Tuple(..))
-import Party as Party
 import Flow (Command(..), Flow, Msg(..), change, emit, later, send, sendList, showMode, soft, toDeck, touchPlaylist, touchQueue)
 import Fader as Fader
 import Glides (nextGlide)
@@ -106,21 +105,13 @@ rowPlayed n = soft [ "play " <> show n ]
 pathAdded :: String -> Flow Unit
 pathAdded p = do
   st <- gets _.state
-  let
-    -- A guest's request in party mode goes next, behind the requests
-    -- already waiting (Party), and not a second time.
-    request = if Party.requestsNext st then Party.place st else Nothing
-    twice = isJust request && Party.comingUp st p
-  case st.dest, request of
+  case st.dest of
     -- Host only: a guest has no "Add to" select and no playlists.
-    ToPlaylist n, _ | st.role == Host -> do
+    ToPlaylist n | st.role == Host -> do
       fire ("playlistadd " <> Mpd.quote n <> " " <> Mpd.quote p)
       change _ { libNote = Just ("Added " <> Mpd.basename p <> " to the playlist " <> n <> ".") }
-    _, Just at
-      | twice -> change _ { libNote = Just (Mpd.basename p <> " is already coming up.") }
-      | otherwise -> sendList Cmd (Party.commands st p at)
-    _, Nothing -> fire ("add " <> Mpd.quote p)
-  when (st.role == Guest && not twice) do
+    _ -> fire ("add " <> Mpd.quote p)
+  when (st.role == Guest) do
     -- Attribution, on the file itself. For a folder MPD has no single
     -- URI to sticker, so a folder appended by a guest is unattributed.
     fire ("sticker set song " <> Mpd.quote p <> " " <> stickerName <> " " <> Mpd.quote st.nickname)
