@@ -59,7 +59,7 @@ The page is then at `http://<host>/` for guests and `http://<host>/host` for the
 
 `wifi.ssid` and `wifi.pskFile` join a wifi network through NetworkManager. `pskFile` is a runtime path to an environment file holding one line, `PSK=<passphrase>`, so the secret never enters the store. With an SSID and no file, no profile is written and a warning says so, which lets a host boot on ethernet first.
 
-`mpd.port` (6600), `mpd.roomPort` (6601), `mpd.backendPort` (6599), `mpd.exposeOnLan` (false), `mpd.maxVolume` (100), `mpd.maxOutputBuffer` (32768 KB), and `mpd.consume`, which is null to let MPD remember the last choice or true or false to set it at every start. On a host with a sound output and the page, `mpd.port` is nixtune-deck's Conductor and MPD itself listens on `mpd.backendPort` on loopback (see Volume, and every change of what is audible).
+`mpd.port` (6600), `mpd.backendPort` (6599), `mpd.exposeOnLan` (false), `mpd.maxVolume` (100), `mpd.maxOutputBuffer` (32768 KB), and `mpd.consume`, which is null to let MPD remember the last choice or true or false to set it at every start. On a host with a sound output and the page, `mpd.port` is nixtune-deck's Conductor and MPD itself listens on `mpd.backendPort` on loopback (see Volume, and every change of what is audible).
 
 `seamless.enable` (true), `seamless.format` (`96000:24:2` on a DAC), `seamless.crossfade` (6 seconds), `seamless.replayGain` (`auto`), `transitions.fadeOutMs` (320) and `transitions.fadeInMs` (900) shape the sound path and its fades, described under Volume, and every change of what is audible.
 
@@ -1311,44 +1311,6 @@ YouTube changes what yt-dlp has to do every few weeks. When fetches start failin
 `mpd.exposeOnLan = true` opens port 6600 on every address, and Home Assistant's MPD integration connects to it. On a host with a sound output that port is nixtune-deck's Conductor, so Home Assistant's skips, pauses and seeks fade like the page's, its volume slider moves the deck's level (it no longer mutes a DAC2 HD), and the track and position it shows are what the room is hearing. Transport, the queue and saved playlists work as before. The Conductor listens on IPv4 only, so point Home Assistant at the player's IPv4 address or a name that resolves to it.
 
 For an automation that keeps its own time, the Conductor's `nixtune_fade LEVEL MS`, `nixtune_mute MS` and `nixtune_unmute MS` move the level over exactly the milliseconds given, so a room's sound can go down with its lights and come back to where it was (see Volume, and every change of what is audible). They work the same on a room in a multiroom group.
-
-### The room's port, for a house with more than one room
-
-`mpd.exposeOnLan` also opens a second MPD port, `mpd.roomPort` (6601), and in a house with multiroom that is the one to give Home Assistant. Port 6600 is always this machine's own MPD. A room that follows another room is hearing that room's queue while its own MPD sits paused, so on 6600 it reports "paused", shows the wrong track, and a play pressed there starts different music in a room that is in a group. On 6601 the room answers for what it is hearing: while it follows, a client is connected through to the room that is playing, so the title, the position, the queue, play, pause, next and seek are the group's. Volume is the exception and stays where the listener is: `setvol`, `volume`, `getvol`, the timed fades above, and the volume shown in `status` are this room's own level on 6601 always. A room that plays its own queue answers the same on both ports.
-
-When the room starts or stops following, every client on 6601 is disconnected, and finds the right room when it connects again. Home Assistant's MPD integration reconnects by itself. The Conductor's own commands for the card (`nixtune_yield`, `nixtune_group`, `nixtune_follow`) are refused on 6601.
-
-Set `mpd.exposeOnLan = true` on every room of a group or on none. A following room connects its 6601 clients to the followed room's 6600, which has to be reachable. Nothing about the page changes: it and every service of the machine stay on 6600.
-
-**workstation**
-```fish
-nix shell nixpkgs#mpc --command mpc --host kitchen.lan --port 6601 status
-```
-
-On a kitchen that follows the lab this prints the lab's track with the kitchen's volume.
-
-What it does not do. A client that replaces the queue through 6601 on a following room (Home Assistant's `media_player.play_media`, which clears the queue first) replaces the queue of the room being followed, for the whole group. While AirPlay has interrupted a following room, 6601 goes back to the room's own MPD until AirPlay ends. And if `nixtune-deck` restarts by itself while the room follows, 6601 answers for the room's own MPD until the room next changes whom it follows; a restart of `nixtune-room` or a deploy puts it right.
-
-## Music Assistant
-
-nixtune is not a Music Assistant provider and is not folded into it. The two meet over protocols both already speak, so there is nothing to install on the Music Assistant side beyond its own providers, and nothing of Music Assistant's in nixtune. What follows was read from Music Assistant's source on 2026-12-30 and tried against its MPD client library, python-mpd2, with two rooms; it has not been tried against a running Music Assistant server.
-
-**To see and control what nixtune is playing, from Music Assistant.** Go through Home Assistant. Add Home Assistant's MPD integration for each room, pointed at the room's port (6601). Then in Music Assistant add the Home Assistant plugin and its "Home Assistant MediaPlayers" player provider, and select those entities. Each room is then a player in Music Assistant that shows the title, artist, album and cover of what nixtune is playing in that room, with play, pause, next, previous and that room's own volume. Music Assistant shows this for any Home Assistant player that is playing something Music Assistant did not start. A zone follower shows what its zone is playing, because of the room's port.
-
-**Without Home Assistant.** Music Assistant's own MPD provider can be given `kitchen.lan:6601` directly (MPD players are added by address, they are not discovered). That gives pause, seek and the room's volume, and playing Music Assistant's music in the room through the Conductor, with its fades. It does not show nixtune's track: that provider reads the state, volume and position from MPD and takes the title only from what Music Assistant itself sent. It also has no next or previous.
-
-**To play Music Assistant's own music in the rooms.** Use AirPlay. Every room with `renderers.airplay.enable` is an AirPlay 2 target Music Assistant finds by itself, and a zone's receiver (see Zones) is one target that plays in every room of the zone. AirPlay cuts in, leaves nixtune's queue untouched and gives the room back when it ends. Playing through either MPD route instead replaces the room's queue (Music Assistant sends `clear`, `add`, `play`), and on a following room that is the followed room's queue.
-
-| | Home Assistant players (6601) | Music Assistant's MPD provider (6601) | AirPlay |
-|---|---|---|---|
-| Shows what nixtune plays | title, artist, album, cover | state and position only | no |
-| Play and pause nixtune | yes | yes | no |
-| Next and previous | yes | no | no |
-| Volume of that room | yes | yes | the sender's volume, under the room's level |
-| Plays Music Assistant's music | yes, replaces the queue | yes, replaces the queue | yes, queue untouched |
-| Rooms in time with each other | through nixtune's group or zone | through nixtune's group or zone | zone receiver, or Music Assistant's AirPlay sync |
-
-Not built: the rooms as Sendspin players of Music Assistant's Sendspin server. Both sides speak Sendspin, and that would put nixtune rooms in sync with Music Assistant's other players with no AirPlay in between. It needs the room's player to accept a second server, pairing with Music Assistant, and the Conductor to treat that server like AirPlay when it wants the card.
 
 ## First boot on wifi
 

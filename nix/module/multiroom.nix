@@ -336,9 +336,6 @@ let
       mpd = {
         host = "127.0.0.1";
         port = cfg.mpd.port;
-        # Where the other rooms' Conductors listen. One number for the
-        # house, as peers and zones are one declaration for the house.
-        peerPort = cfg.mpd.port;
         alsaOutput = alsaOutputName;
         fifoOutput = "multiroom";
         routing = if deckCarries then "conductor" else "outputs";

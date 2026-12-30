@@ -53,9 +53,6 @@ data Options = Options
     optPages :: Addr
   , -- | Where the Conductor listens: the MPD port clients use.
     optConductor :: Addr
-  , -- | Where the Conductor's second door listens, for clients that want
-    -- what the room is hearing: the room's port. Absent, no such door.
-    optRoom :: Maybe Addr
   , -- | Where MPD itself listens.
     optMpd :: Addr
   , -- | Where the settings and the level are kept.
@@ -126,11 +123,6 @@ usage =
     , "  is the Sendspin player's. --group-rate is the deck's --rate or a half or a quarter"
     , "  of it; the mix is brought down to it."
     , ""
-    , "  With --room HOST:PORT the Conductor listens there too, for clients that want"
-    , "  what the room is hearing (Home Assistant, Music Assistant): this machine's MPD,"
-    , "  or the Conductor of the room this one follows, which the multiroom coordinator"
-    , "  names with nixtune_follow. The level is this room's own at that door always."
-    , ""
     , "nixtune-deck feed --socket PATH"
     , "  What MPD's pipe output runs: hands its standard input to the deck."
     , ""
@@ -150,7 +142,6 @@ parseOptions ws = do
       addr k = need k >>= parseAddr k
   pages <- addr "pages"
   conductor <- addr "conductor"
-  room <- maybe (Right Nothing) (fmap Just . parseAddr "room") (get "room")
   mpd <- addr "mpd"
   dir <- need "state-dir"
   fo <- num "fade-out-ms"
@@ -189,7 +180,7 @@ parseOptions ws = do
           | otherwise -> Left ("--group-rate must be --rate or a half or a quarter of it, not " <> show gr <> " for " <> show (soRate so))
         Nothing -> Right ()
       Right (Just (GroupOptions path gr smp ctl))
-  Right (Options pages conductor room mpd dir fo fi xf stream control grp)
+  Right (Options pages conductor mpd dir fo fi xf stream control grp)
   where
     pairsOf (('-' : '-' : k) : v : rest) = ((k, v) :) <$> pairsOf rest
     pairsOf [] = Right []
@@ -300,11 +291,8 @@ runDeck o = do
   spawnWatcher (optMpd o) post
   pages <- servePages (optPages o) post
   target' <- newTVarIO target
-  follow <- newTVarIO Nothing
-  roomConns <- newTVarIO M.empty
-  let conductor = Conductor (optMpd o) post audible replies target' nowMs follow roomConns
-  serveConductor Machine (optConductor o) conductor
-  forM_ (optRoom o) $ \a -> serveConductor Room a conductor
+  let conductor = Conductor (optMpd o) post audible replies target' nowMs
+  serveConductor (optConductor o) conductor
   card <- forM (optStream o) $ \so -> do
     feeds <- newTQueueIO
     serveFeed (soFeed so) (atomically . writeTQueue feeds)

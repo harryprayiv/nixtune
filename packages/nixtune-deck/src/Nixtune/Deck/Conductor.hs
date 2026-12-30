@@ -52,25 +52,8 @@
 --   still hears the end of the last song, is that last song.
 -- * @idle@ also wakes when the song the room hears changes, or the level
 --   does, since MPD's own idle cannot know either.
---
--- THE ROOM'S DOOR. The Conductor listens a second time, on the room's
--- port, for clients that want the room and not this machine's MPD: Home
--- Assistant, Music Assistant, an MPD app on a phone. While the room
--- plays its own queue the two doors answer alike. While the room
--- follows another room (multiroom), what it hears is that room's queue,
--- so a client at the room's door is connected to that room's Conductor:
--- status, currentsong, the queue, a skip and a pause are that room's,
--- which is the group's. The level stays this room's own: setvol, volume,
--- getvol and the timed fades are answered here, and the volume line of
--- status is this room's level. The multiroom coordinator says whom the
--- room follows with @nixtune_follow HOST:PORT@ and @nixtune_follow off@,
--- on the first door; every client at the room's door is then
--- disconnected, and finds the right room when it connects again. The
--- Conductor's own commands (yield, group, follow) are refused at the
--- room's door.
 module Nixtune.Deck.Conductor
   ( Conductor (..)
-  , Door (..)
   , serveConductor
   , answerClient
   , isCut
@@ -79,10 +62,6 @@ module Nixtune.Deck.Conductor
   , muteVerb
   , unmuteVerb
   , groupVerb
-  , followVerb
-  , ownVerbs
-  , levelVerbs
-  , withLevel
   , askYield
   , rewriteStatus
   , heardCurrent
@@ -94,13 +73,11 @@ import Control.Exception (SomeException, finally, try)
 import Control.Monad (forever, void, when)
 import Data.ByteString.Char8 qualified as B
 import Data.Map.Strict qualified as M
-import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Maybe (fromMaybe, isNothing)
 import Network.Socket
-import Network.Socket qualified as Net
 import Nixtune.Deck.Engine
 import Nixtune.Deck.Lines
 import Nixtune.Deck.MpdLink (Addr (..), Reply (..), connectTcp, lineMost, readReply)
-import Text.Read (readMaybe)
 import Nixtune.Deck.MpdText
 import Nixtune.Deck.Requests (Request (..), readInt, timedMost, verbOf)
 
@@ -120,22 +97,7 @@ data Conductor = Conductor
     cdTarget :: TVar Int
   , -- | The wall clock, in milliseconds.
     cdNow :: IO Int
-  , -- | The Conductor of the room this room follows, while it follows
-    -- one: where clients at the room's door are connected.
-    cdFollow :: TVar (Maybe Addr)
-  , -- | How to end each connection at the room's door, for when whom the
-    -- room follows changes.
-    cdRoomConns :: TVar (M.Map ClientId (IO ()))
   }
-
--- | Which of the Conductor's two doors a client came in by.
-data Door
-  = -- | This machine's MPD, always: the page, the coordinator, the hooks.
-    Machine
-  | -- | What the room is hearing: this machine's MPD, or the Conductor of
-    -- the room it follows.
-    Room
-  deriving stock (Eq, Show)
 
 -- | Hand a client the answer to its cut.
 answerClient :: Conductor -> ClientId -> B.ByteString -> IO ()
@@ -155,8 +117,8 @@ cutWaitMicros :: Int
 cutWaitMicros = (mpdPatience + waiterPatience) * 1000
 
 -- | Listen on an address and serve clients there until the process ends.
-serveConductor :: Door -> Addr -> Conductor -> IO ()
-serveConductor door (Addr host port) con = do
+serveConductor :: Addr -> Conductor -> IO ()
+serveConductor (Addr host port) con = do
   next <- newTVarIO (1 :: Int)
   let hints = defaultHints {addrFlags = [AI_PASSIVE], addrSocketType = Stream}
   infos <- getAddrInfo (Just hints) (Just host) (Just (show port))
@@ -175,51 +137,21 @@ serveConductor door (Addr host port) con = do
       pure (ClientId n)
     void $ forkIO $ do
       client <- wrap cs
-      -- Whom the room follows is read and the connection listed in one
-      -- step, so a change of it either sees this connection or is seen
-      -- by it.
-      far <- atomically $ case door of
-        Machine -> pure Nothing
-        Room -> do
-          modifyTVar' (cdRoomConns con) (M.insert cid (hangUp cs))
-          readTVar (cdFollow con)
-      r <- try (connectTcp (fromMaybe (cdBackend con) far) >>= wrap)
+      r <- try (connectTcp (cdBackend con) >>= wrap)
       case r of
-        Left (_ :: SomeException) -> do
-          atomically $ modifyTVar' (cdRoomConns con) (M.delete cid)
-          closeConn client
+        Left (_ :: SomeException) -> closeConn client
         Right backend ->
-          serveClient con door (isJust far) cid client backend
+          serveClient con cid client backend
             `finally` do
-              atomically $ modifyTVar' (cdRoomConns con) (M.delete cid)
               _ <- try (closeConn backend) :: IO (Either SomeException ())
               _ <- try (closeConn client) :: IO (Either SomeException ())
               atomically $ modifyTVar' (cdReplies con) (M.delete cid)
               cdPost con (ClientGone cid)
 
--- | End a connection from outside the thread that serves it: both
--- directions are shut, so its reads end and the thread closes it.
-hangUp :: Socket -> IO ()
-hangUp s = void (try (Net.shutdown s ShutdownBoth) :: IO (Either SomeException ()))
-
--- | Say whom the room follows, and disconnect every client at the room's
--- door when that has changed, so each finds the right room when it
--- connects again.
-setFollow :: Conductor -> Maybe Addr -> IO ()
-setFollow con far = do
-  enders <- atomically $ do
-    old <- readTVar (cdFollow con)
-    if old == far
-      then pure []
-      else do
-        writeTVar (cdFollow con) far
-        M.elems <$> readTVar (cdRoomConns con)
-  sequence_ enders
-
 data FromClient = Line B.ByteString | Gone
 
-serveClient :: Conductor -> Door -> Bool -> ClientId -> Conn -> Conn -> IO ()
-serveClient con door far cid client backend = do
+serveClient :: Conductor -> ClientId -> Conn -> Conn -> IO ()
+serveClient con cid client backend = do
   greeting <- recvLine lineMost backend
   case greeting of
     Nothing -> pure ()
@@ -241,16 +173,13 @@ serveClient con door far cid client backend = do
             case m of
               Gone -> pure ()
               Line l -> do
-                continue <-
-                  if far
-                    then farRequest con cid client backend nextLine lines' l
-                    else request con door cid client backend nextLine lines' l
+                continue <- request con cid client backend nextLine lines' l
                 when continue loop
       loop
 
 -- | One request and its answer. False when the connection is over.
-request :: Conductor -> Door -> ClientId -> Conn -> Conn -> IO FromClient -> TQueue FromClient -> B.ByteString -> IO Bool
-request con door cid client backend nextLine lines' l = do
+request :: Conductor -> ClientId -> Conn -> Conn -> IO FromClient -> TQueue FromClient -> B.ByteString -> IO Bool
+request con cid client backend nextLine lines' l = do
   au <- readTVarIO (cdAudible con)
   let verb = verbOf l
       args = drop 1 (B.words l)
@@ -264,13 +193,6 @@ request con door cid client backend nextLine lines' l = do
           Just rp -> sendBytes client (replyRaw rp) >> pure True
       say bytes = sendBytes client bytes >> pure True
   case verb of
-    _ | door == Room, verb `elem` ownVerbs -> notHere client verb
-    _ | verb == followVerb -> case args of
-      ["off"] -> setFollow con Nothing >> say "OK\n"
-      [hp] | Just a <- parseHostPort hp -> setFollow con (Just a) >> say "OK\n"
-      _ -> do
-        sendBytes client ("ACK [2@0] {" <> followVerb <> "} takes HOST:PORT, or off\n")
-        pure True
     "command_list_begin" -> list False
     "command_list_ok_begin" -> list True
     "idle" -> idle con client backend lines' l
@@ -377,146 +299,6 @@ request con door cid client backend nextLine lines' l = do
       atomically $ modifyTVar' (cdReplies con) (M.delete cid)
       sendBytes client (fromMaybe "ACK [5@0] {} MPD did not answer\n" answer)
       pure True
-
--- | One request from a client at the room's door while the room
--- follows another: the far Conductor's, except for the level, which is
--- this room's. False when the connection is over.
-farRequest :: Conductor -> ClientId -> Conn -> Conn -> IO FromClient -> TQueue FromClient -> B.ByteString -> IO Bool
-farRequest con cid client backend nextLine lines' l = case verbOf l of
-  v | v `elem` ownVerbs -> notHere client v
-  -- The level is this room's. Nothing of the far room is touched.
-  v | v `elem` levelVerbs -> request con Room cid client backend nextLine lines' l
-  "command_list_begin" -> list False
-  "command_list_ok_begin" -> list True
-  "idle" -> farIdle con client backend lines' l
-  "noidle" -> pure True
-  "close" -> sendLines backend [l] >> pure False
-  "status" -> do
-    sendLines backend [l]
-    r <- readReply backend
-    case r of
-      Nothing -> pure False
-      Just rp
-        | isNothing (replyAck rp) -> do
-            t <- readTVarIO (cdTarget con)
-            sendBytes client (B.concat [x <> "\n" | x <- withLevel t (replyLines rp)] <> "OK\n")
-            pure True
-        | otherwise -> sendBytes client (replyRaw rp) >> pure True
-  _ -> relay [l]
-  where
-    relay ls = do
-      sendLines backend ls
-      r <- readReply backend
-      case r of
-        Nothing -> pure False
-        Just rp -> sendBytes client (replyRaw rp) >> pure True
-    list ok = do
-      body <- collect []
-      case body of
-        Nothing -> pure False
-        Just ls
-          -- A list is one request to one room, and the level is not that
-          -- room's.
-          | any ((`elem` (levelVerbs <> ownVerbs)) . verbOf) ls -> do
-              sendBytes client "ACK [2@0] {} while this room follows another its level is set on its own, not in a command list\n"
-              pure True
-          | otherwise ->
-              relay ((if ok then "command_list_ok_begin" else "command_list_begin") : ls <> ["command_list_end"])
-    collect acc = do
-      m <- nextLine
-      case m of
-        Gone -> pure Nothing
-        Line x
-          | x == "command_list_end" -> pure (Just (reverse acc))
-          | sum (map B.length acc) > listMost -> pure Nothing
-          | otherwise -> collect (x : acc)
-
--- | Idle at the room's door while the room follows another: the far
--- room's idle, woken also when this room's level changes, which the far
--- room cannot know.
-farIdle :: Conductor -> Conn -> Conn -> TQueue FromClient -> B.ByteString -> IO Bool
-farIdle con client backend lines' l = do
-  t0 <- readTVarIO (cdTarget con)
-  let mask = drop 1 (B.words l)
-      wantsMixer = null mask || "mixer" `elem` mask
-  sendLines backend [l]
-  box <- newEmptyTMVarIO
-  void $ forkIO $ do
-    r <- try (readReply backend)
-    atomically (putTMVar box (either (\(_ :: SomeException) -> Nothing) id r))
-  let finish mixer r = case r of
-        Nothing -> pure False
-        Just rp -> do
-          let theirs = replyLines rp
-              extra = [ "changed: mixer" | mixer, "changed: mixer" `notElem` theirs ]
-          case replyAck rp of
-            Just _ -> sendBytes client (replyRaw rp)
-            Nothing -> sendBytes client (B.concat [x <> "\n" | x <- theirs <> extra] <> "OK\n")
-          pure True
-  ev <-
-    atomically $
-      (Left <$> takeTMVar box)
-        `orElse` (Right . Left <$> readTQueue lines')
-        `orElse` ( do
-                    t <- readTVar (cdTarget con)
-                    check (wantsMixer && t /= t0)
-                    pure (Right (Right ()))
-                 )
-  case ev of
-    Left r -> finish False r
-    Right (Left Gone) -> pure False
-    Right (Left (Line x)) -> do
-      sendLines backend [x]
-      r <- atomically (takeTMVar box)
-      if x == "noidle" then finish False r else pure False
-    Right (Right ()) -> do
-      sendLines backend ["noidle"]
-      r <- atomically (takeTMVar box)
-      finish True r
-
--- | The answer to one of the Conductor's own commands at the room's
--- door.
-notHere :: Conn -> B.ByteString -> IO Bool
-notHere client v = do
-  sendBytes client ("ACK [4@0] {" <> v <> "} is not taken at the room's port\n")
-  pure True
-
--- | The lines of a status with the level put in the place of the
--- volume, or added when the status has none.
-withLevel :: Int -> [B.ByteString] -> [B.ByteString]
-withLevel t ls
-  | any isVolume ls = [if isVolume x then mine else x | x <- ls]
-  | otherwise = mine : ls
-  where
-    mine = "volume: " <> B.pack (show t)
-    isVolume = B.isPrefixOf "volume: "
-
--- | HOST:PORT, the port after the last colon.
-parseHostPort :: B.ByteString -> Maybe Addr
-parseHostPort hp = case B.breakEnd (== ':') hp of
-  (h, p)
-    | B.length h > 1
-    , Just port <- readMaybe (B.unpack p)
-    , port > 0
-    , port < (65536 :: Int) ->
-        Just (Addr (B.unpack (B.init h)) port)
-  _ -> Nothing
-
--- | The commands that set or say the level, which is always this
--- room's.
-levelVerbs :: [B.ByteString]
-levelVerbs = ["setvol", "volume", "getvol", fadeVerb, muteVerb, unmuteVerb]
-
--- | The Conductor's own commands about the card and the room, taken at
--- the first door only.
-ownVerbs :: [B.ByteString]
-ownVerbs = [yieldVerb, groupVerb, followVerb]
-
--- | The Conductor's own command by which the multiroom coordinator says
--- whom the room follows: @nixtune_follow HOST:PORT@, the Conductor of
--- that room, or @nixtune_follow off@.
-followVerb :: B.ByteString
-followVerb = "nixtune_follow"
 
 -- | The Conductor's own command for giving the card to something else.
 yieldVerb :: B.ByteString

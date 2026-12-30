@@ -17,7 +17,6 @@ module Nixtune.Room.Config
   )
 where
 
-import Control.Monad (unless)
 import Data.Aeson
 import Data.Aeson.Types (Parser)
 import Data.Aeson.KeyMap qualified as KeyMap
@@ -72,10 +71,6 @@ data MpdConfig = MpdConfig
   -- ^ The name of MPD's ALSA output.
   , fifoOutput :: Text
   -- ^ The name of MPD's multiroom fifo output.
-  , mpdPeerPort :: Int
-  -- ^ The port the other rooms' Conductors listen on: where this room's
-  -- deck connects a client at the room's port while this room follows
-  -- one of them. This room's own port unless room.json says otherwise.
   , mpdRouting :: Routing
   -- ^ "conductor" on a room whose deck carries the sound: the deck is
   -- asked for the card and the stream, and the two output names are not
@@ -183,15 +178,12 @@ instance FromJSON Listen where
 
 instance FromJSON MpdConfig where
   parseJSON = withObject "mpd" $ \o -> do
-    strict ["host", "port", "peerPort", "alsaOutput", "fifoOutput", "routing"] o
+    strict ["host", "port", "alsaOutput", "fifoOutput", "routing"] o
     how <- o .: "routing" >>= \case
       ("conductor" :: Text) -> pure ByConductor
       "outputs" -> pure ByOutputs
       other -> fail ("mpd.routing is conductor or outputs, not " <> Text.unpack other)
-    port <- o .: "port"
-    far <- o .:? "peerPort" .!= port
-    unless (far > 0 && far < 65536) (fail "mpd.peerPort is not a port")
-    MpdConfig <$> o .: "host" <*> pure port <*> o .: "alsaOutput" <*> o .: "fifoOutput" <*> pure far <*> pure how
+    MpdConfig <$> o .: "host" <*> o .: "port" <*> o .: "alsaOutput" <*> o .: "fifoOutput" <*> pure how
 
 instance FromJSON Secrets where
   parseJSON = withObject "secrets" $ \o -> do
