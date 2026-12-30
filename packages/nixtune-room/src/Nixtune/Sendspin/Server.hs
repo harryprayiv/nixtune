@@ -468,6 +468,16 @@ emitWith env box least raw = do
     -- For the journal: whether that was the timeline starting again
     -- under players that are playing, and how late the chunk was. At
     -- most one line a second; the rest are counted into the next.
+    -- THE TIMELINE STARTING AGAIN IS TOLD TO THE PLAYERS. Before this
+    -- the new timestamps were simply sent, and each player was left to
+    -- notice by itself that it was no longer where the stream said: it
+    -- corrects at most 2 ms a second and jumps only past half a second,
+    -- so after a restart the rooms played apart, each for as long as
+    -- its own player took (M27). A clear before the first chunk of the
+    -- new timeline has every player start on it together.
+    case restartLate (sRate f) ahead now tl of
+      Just _ | not (null streaming) -> clearPlayers env
+      _ -> pure ()
     told <- case restartLate (sRate f) ahead now tl of
       Just late | not (null streaming) -> do
         (lastAt, held) <- readTVar (restarts env)
@@ -485,7 +495,7 @@ emitWith env box least raw = do
         <> Text.pack (show (ahead `div` 1000))
         <> " ms"
         <> (if held > 0 then ", and " <> Text.pack (show held) <> " more restarts in the second before" else "")
-        <> ". Every player hears a gap and finds its place again by itself"
+        <> ". Every player was told to start afresh on it"
   forM_ dropped $ \r -> say env (roomNameText r <> "'s player is a second behind; a chunk was dropped")
   where
     queue ts dur payloads pc = do
@@ -516,6 +526,14 @@ emitWith env box least raw = do
 restart :: Env -> STM ()
 restart env = do
   writeTVar (timeline env) Nothing
+  clearPlayers env
+
+-- | Tell every streaming player to let go of the audio it holds and
+-- find its place afresh with the next chunk (stream/clear), and take
+-- back what is queued for it and not yet sent. This is how every player
+-- of a group comes onto a new timeline at the same moment.
+clearPlayers :: Env -> STM ()
+clearPlayers env = do
   pcs <- Map.elems <$> readTVar (conns env)
   forM_ pcs $ \pc -> do
     st <- readTVar (pcState pc)

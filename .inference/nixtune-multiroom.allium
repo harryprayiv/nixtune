@@ -713,6 +713,38 @@
 --      and as a property over send-aheads and gaps; 207 pass, no
 --      warnings (GHC 9.4.7). NOT TRIED: on a room.
 --
+--   M27. A timeline that starts again is told to the players
+--      (2026-12-30). SEEN ON THE ROOMS with M26's line: at 16:30:34 the
+--      timeline started again as the kitchen joined (a chunk 149 ms
+--      late against a send-ahead that had just grown from the lab's
+--      player's to the kitchen's), and at 16:40:02 when play resumed 44
+--      s after the playlist ended (36838 ms late). Between them, nine
+--      and a half minutes with an 8 second crossfade in it, there was
+--      no restart and the kitchen's player logged no sync error, so the
+--      leader's deck is not late at a crossfade. At 16:40:02 the
+--      kitchen's player logged "Sync error 526.1 ms too large" and the
+--      owner heard nothing there until he released the room and linked
+--      it again; from 16:30:34 he heard the rooms far apart. The
+--      player's own code (sendspin-cli 9.1.0, audio.py): it corrects a
+--      sync error by at most 0.2 percent of speed, 2 ms a second, and
+--      re-anchors only past 500 ms, each player by itself. So after any
+--      restart of the timeline that is not announced, the players
+--      already playing are off by the size of the jump, for as long as
+--      2 ms a second takes or until they pass half a second, and not
+--      together. CHANGED: when 'stamp' starts the timeline again while
+--      players are streaming, the server first does to them what it
+--      already did when a calibration or a renderer took the stream:
+--      what is queued for each and not yet sent is taken back and each
+--      is sent stream/clear, in the same transaction that queues the
+--      first chunk of the new timeline, so every player lets go of the
+--      old one and anchors on the new one together. COST: the audio a
+--      player had buffered from the old timeline, at most the
+--      send-ahead (about 250 ms), is not played; a restart was already
+--      a hole of more than 50 ms. Server.clearPlayers, Server.emitWith.
+--      Tried: compiles with no warnings, 207 pass (GHC 9.4.7). There is
+--      no test that drives a player through a restart; none existed and
+--      none was added. NOT TRIED: on a room.
+--
 -- ============================================================================
 -- MODULE OPTIONS (services.nixtune.multiroom.*, nix/module/multiroom.nix)
 -- ============================================================================
