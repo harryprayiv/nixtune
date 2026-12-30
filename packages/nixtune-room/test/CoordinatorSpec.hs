@@ -238,7 +238,7 @@ spec = do
       [a | Act a@(AskHold _) <- last es'] `shouldBe` []
       [p | p@(Probe _) <- last es'] `shouldBe` []
     it "retimes a channel while the group plays, and goes back to the declared time" $ do
-      let delaysOf es = [d | SendDelays d <- concat es]
+      let delaysOf effs = [d | SendDelays d <- concat effs]
           (base, _) = conducted lab labHoldingKitchen
           (st, es) = conducted lab (labHoldingKitchen <> [(1000, req 6 (ReqTravel lab kitchen (Just (Millis 40))))])
           own = Map.findWithDefault (Millis 0) lab (travelInForce base)

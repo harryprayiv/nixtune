@@ -5,6 +5,7 @@ module RoomDoorSpec (spec) where
 
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.STM
+import Control.Exception (SomeException, finally, try)
 import Control.Monad (forever, void)
 import Data.ByteString.Char8 qualified as B
 import Data.Map.Strict qualified as M
@@ -14,10 +15,16 @@ import Nixtune.Deck.Engine
 import Nixtune.Deck.Lines
 import Nixtune.Deck.MpdLink (Addr (..), connectTcp)
 import Nixtune.Deck.Requests (Request (..))
+import System.Timeout (timeout)
 import Test.Hspec
 
 -- | A pretend MPD that says which room it is in its currentsong, wakes
--- an idle when told to, and remembers every line it was sent.
+-- an idle when told to, and remembers every line it was sent. Each
+-- connection has one reader, which puts its lines in a queue; an idle
+-- waits on that queue and on the wake. (With a second reader started
+-- for each idle, a line sent after a woken idle was taken by whichever
+-- of the two got there first, and a test that went on using the
+-- connection hung now and then.)
 fakeMpd :: B.ByteString -> TVar [B.ByteString] -> TVar Int -> IO Int
 fakeMpd name seen wake = do
   s <- socket AF_INET Stream defaultProtocol
@@ -30,8 +37,17 @@ fakeMpd name seen wake = do
     void $ forkIO $ do
       c <- wrap cs
       sendLines c ["OK MPD 0.24.0"]
+      inbox <- newTQueueIO
+      void $ forkIO $ do
+        let pump = do
+              r <- try (recvLine 65536 c)
+              case r of
+                Right (Just l) -> atomically (writeTQueue inbox (Just l)) >> pump
+                Right Nothing -> atomically (writeTQueue inbox Nothing)
+                Left (_ :: SomeException) -> atomically (writeTQueue inbox Nothing)
+        pump
       let loop inList = do
-            ml <- recvLine 65536 c
+            ml <- atomically (readTQueue inbox)
             case ml of
               Nothing -> pure ()
               Just l -> do
@@ -45,15 +61,13 @@ fakeMpd name seen wake = do
                   ("currentsong" : _) -> sendLines c ["file: " <> name <> ".flac", "Title: in the " <> name, "OK"] >> loop False
                   ("idle" : _) -> do
                     w0 <- readTVarIO wake
-                    box <- newEmptyTMVarIO
-                    void $ forkIO $ recvLine 65536 c >>= atomically . putTMVar box
-                    ev <- atomically $ (Left <$> takeTMVar box) `orElse` (readTVar wake >>= \w -> check (w > w0) >> pure (Right ()))
+                    ev <- atomically $ (Left <$> readTQueue inbox) `orElse` (readTVar wake >>= \w -> check (w > w0) >> pure (Right ()))
                     case ev of
                       Left (Just "noidle") -> sendLines c ["OK"] >> loop False
                       Left _ -> pure ()
                       Right () -> sendLines c ["changed: player", "OK"] >> loop False
                   _ -> sendLines c ["OK"] >> loop False
-      loop False
+      loop False `finally` closeConn c
   pure (fromIntegral port)
 
 data RoomRig = RoomRig
@@ -123,12 +137,26 @@ follows kitchen lab = do
   r `shouldBe` ["OK"]
   closeConn c
 
+-- | Whether an answer is a refusal.
+refused :: [B.ByteString] -> Bool
+refused ls = case ls of
+  (l : _) -> B.isPrefixOf "ACK" l
+  [] -> False
+
+-- | A case that must be over in ten seconds. Every case here waits on
+-- sockets, and one that waits for ever would hold up the whole build;
+-- this way it fails and says so.
+quick :: String -> IO () -> Spec
+quick name body = it name $ do
+  r <- timeout 10000000 body
+  r `shouldBe` Just ()
+
 levels :: [Event] -> [Int]
 levels es = [n | Asked _ (Level n) <- es]
 
 spec :: Spec
 spec = do
-  it "answers for this machine's MPD while the room follows nobody" $ do
+  quick "answers for this machine's MPD while the room follows nobody" $ do
     kitchen <- room "kitchen" 20
     c <- dial (rrRoom kitchen)
     song <- ask' c "currentsong"
@@ -138,7 +166,7 @@ spec = do
     saw <- readTVarIO (rrSeen kitchen)
     saw `shouldContain` ["currentsong"]
 
-  it "answers for the room it follows, with its own level" $ do
+  quick "answers for the room it follows, with its own level" $ do
     kitchen <- room "kitchen" 20
     lab <- room "lab" 70
     kitchen `follows` lab
@@ -157,7 +185,7 @@ spec = do
     kitchenSaw `shouldNotContain` ["next"]
     kitchenSaw `shouldNotContain` ["currentsong"]
 
-  it "keeps the level in its own room while it follows" $ do
+  quick "keeps the level in its own room while it follows" $ do
     kitchen <- room "kitchen" 20
     lab <- room "lab" 70
     kitchen `follows` lab
@@ -175,23 +203,23 @@ spec = do
     labLevel <- readTVarIO (rrTarget lab)
     labLevel `shouldBe` 70
 
-  it "disconnects the room's clients when whom it follows changes, and not the machine's" $ do
+  quick "disconnects the room's clients when whom it follows changes, and not the machine's" $ do
     kitchen <- room "kitchen" 20
     lab <- room "lab" 70
     atDoor <- dial (rrRoom kitchen)
     atMachine <- dial (rrMachine kitchen)
-    before <- ask' atDoor "currentsong"
-    before `shouldContain` ["Title: in the kitchen"]
+    first <- ask' atDoor "currentsong"
+    first `shouldContain` ["Title: in the kitchen"]
     kitchen `follows` lab
     gone <- recvLine 65536 atDoor
     gone `shouldBe` Nothing
     still <- ask' atMachine "currentsong"
     still `shouldContain` ["Title: in the kitchen"]
-    again <- dial (rrRoom kitchen)
-    after <- ask' again "currentsong"
-    after `shouldContain` ["Title: in the lab"]
+    back <- dial (rrRoom kitchen)
+    then' <- ask' back "currentsong"
+    then' `shouldContain` ["Title: in the lab"]
 
-  it "goes back to its own MPD when it follows nobody again" $ do
+  quick "goes back to its own MPD when it follows nobody again" $ do
     kitchen <- room "kitchen" 20
     lab <- room "lab" 70
     kitchen `follows` lab
@@ -202,11 +230,11 @@ spec = do
     off `shouldBe` ["OK"]
     gone <- recvLine 65536 c
     gone `shouldBe` Nothing
-    again <- dial (rrRoom kitchen)
-    song <- ask' again "currentsong"
+    back <- dial (rrRoom kitchen)
+    song <- ask' back "currentsong"
     song `shouldContain` ["Title: in the kitchen"]
 
-  it "does not disconnect anybody when told the same room again" $ do
+  quick "does not disconnect anybody when told the same room again" $ do
     kitchen <- room "kitchen" 20
     lab <- room "lab" 70
     kitchen `follows` lab
@@ -215,28 +243,28 @@ spec = do
     song <- ask' c "currentsong"
     song `shouldContain` ["Title: in the lab"]
 
-  it "refuses the Conductor's own commands at the room's door" $ do
+  quick "refuses the Conductor's own commands at the room's door" $ do
     kitchen <- room "kitchen" 20
     lab <- room "lab" 70
     c <- dial (rrRoom kitchen)
     y <- ask' c yieldVerb
-    take 3 (B.unpack (head y)) `shouldBe` "ACK"
+    y `shouldSatisfy` refused
     g <- ask' c (groupVerb <> " deck off")
-    take 3 (B.unpack (head g)) `shouldBe` "ACK"
+    g `shouldSatisfy` refused
     f <- ask' c (followVerb <> " 127.0.0.1:" <> B.pack (show (rrMachine lab)))
-    take 3 (B.unpack (head f)) `shouldBe` "ACK"
+    f `shouldSatisfy` refused
     song <- ask' c "currentsong"
     song `shouldContain` ["Title: in the kitchen"]
     kitchen `follows` lab
     c2 <- dial (rrRoom kitchen)
     y2 <- ask' c2 yieldVerb
-    take 3 (B.unpack (head y2)) `shouldBe` "ACK"
+    y2 `shouldSatisfy` refused
     labSaw <- readTVarIO (rrSeen lab)
     filter (B.isPrefixOf "nixtune_") labSaw `shouldBe` []
     posted <- readTVarIO (rrPosted lab)
     length [() | ClientYield _ <- posted] `shouldBe` 0
 
-  it "sends a command list to the room it follows, whole, unless it sets a level" $ do
+  quick "sends a command list to the room it follows, whole, unless it sets a level" $ do
     kitchen <- room "kitchen" 20
     lab <- room "lab" 70
     kitchen `follows` lab
@@ -248,7 +276,7 @@ spec = do
     labSaw `shouldContain` ["command_list_begin", "clear", "add \"a.flac\"", "play 0", "command_list_end"]
     sendLines c ["command_list_begin", "setvol 90", "play 0", "command_list_end"]
     r2 <- answer c
-    take 3 (B.unpack (head r2)) `shouldBe` "ACK"
+    r2 `shouldSatisfy` refused
     labSaw2 <- readTVarIO (rrSeen lab)
     filter (B.isPrefixOf "setvol") labSaw2 `shouldBe` []
     mine <- readTVarIO (rrPosted kitchen)
@@ -257,7 +285,7 @@ spec = do
     song <- ask' c "currentsong"
     song `shouldContain` ["Title: in the lab"]
 
-  it "wakes an idle for the followed room's changes and for its own level" $ do
+  quick "wakes an idle for the followed room's changes and for its own level" $ do
     kitchen <- room "kitchen" 20
     lab <- room "lab" 70
     kitchen `follows` lab
@@ -281,17 +309,17 @@ spec = do
     r3 <- answer c
     r3 `shouldBe` ["OK"]
 
-  it "puts the level in a status, replacing the volume or adding one" $ do
+  quick "puts the level in a status, replacing the volume or adding one" $ do
     withLevel 12 ["volume: 80", "state: play"] `shouldBe` ["volume: 12", "state: play"]
     withLevel 12 ["state: stop"] `shouldBe` ["volume: 12", "state: stop"]
 
-  it "refuses a follow it cannot read, at the first door" $ do
+  quick "refuses a follow it cannot read, at the first door" $ do
     kitchen <- room "kitchen" 20
     m <- dial (rrMachine kitchen)
     r <- ask' m (followVerb <> " nowhere")
-    take 3 (B.unpack (head r)) `shouldBe` "ACK"
+    r `shouldSatisfy` refused
     r2 <- ask' m (followVerb <> " lab.lan:notaport")
-    take 3 (B.unpack (head r2)) `shouldBe` "ACK"
+    r2 `shouldSatisfy` refused
     c <- dial (rrRoom kitchen)
     song <- ask' c "currentsong"
     song `shouldContain` ["Title: in the kitchen"]

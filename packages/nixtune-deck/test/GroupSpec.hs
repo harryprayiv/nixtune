@@ -174,10 +174,10 @@ spec = do
 
     it "takes the control down to silence in small steps, and answers only then" $ do
       let during = ticks 20 (hushAsk held)
-          after = ticks 30 (hushAsk held)
-          ds = map snd (drop 1 (wCardLevels after))
+          settled = ticks 30 (hushAsk held)
+          ds = map snd (drop 1 (wCardLevels settled))
       answered during `shouldBe` ["OK\n"]
-      answered after `shouldBe` ["OK\n", "OK\n"]
+      answered settled `shouldBe` ["OK\n", "OK\n"]
       last ds `shouldBe` muteDb
       and (zipWith (>) ds (drop 1 ds)) `shouldBe` True
       -- No step of more than 4 dB while anything can still be heard.

@@ -10,7 +10,7 @@ import Data.ByteString.Char8 qualified as B
 import Network.Socket
 import Nixtune.Deck.Engine
 import Nixtune.Deck.Lines
-import Nixtune.Deck.MpdLink (Addr (..), spawnWorkerWith)
+import Nixtune.Deck.MpdLink (Addr (..), connectTcp, firstThatWorks, ipv4First, spawnWorkerWith)
 import Test.Hspec
 
 -- | A pretend MPD: OK to everything but "previous", a status when
@@ -103,6 +103,29 @@ spec = do
       other -> expectationFailure ("the cut: " <> show other)
     seen <- readTVarIO (fakeSeen f)
     length (filter (== "next") seen) `shouldBe` 1
+
+  it "takes the first address that connects, and the last failure when none does" $ do
+    firstThatWorks [ioError (userError "one"), pure (2 :: Int), ioError (userError "three")] `shouldReturn` 2
+    firstThatWorks [pure (1 :: Int), ioError (userError "two")] `shouldReturn` 1
+    r <- try (firstThatWorks [ioError (userError "one"), ioError (userError "two")] :: IO Int)
+    either (\(e :: SomeException) -> show e) show r `shouldContain` "two"
+
+  it "tries a host's IPv4 addresses before its others, each kind in its order" $ do
+    let at fam n = defaultHints {addrFamily = fam, addrProtocol = n}
+        mixed = [at AF_INET6 1, at AF_INET 2, at AF_INET6 3, at AF_INET 4]
+    map addrProtocol (ipv4First mixed) `shouldBe` [2, 4, 1, 3]
+    map addrProtocol (ipv4First []) `shouldBe` []
+
+  it "connects to a listener by name, and fails when nothing listens" $ do
+    s <- socket AF_INET Stream defaultProtocol
+    bind s (SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
+    listen s 1
+    port <- fromIntegral <$> socketPort s
+    c <- connectTcp (Addr "localhost" port)
+    close c
+    close s
+    r <- try (connectTcp (Addr "localhost" port))
+    either (\(_ :: SomeException) -> "refused") (const "connected") r `shouldBe` ("refused" :: String)
 
   it "does not run a cut again when MPD goes after reading it" $ do
     f <- fake
