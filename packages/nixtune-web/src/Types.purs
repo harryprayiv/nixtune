@@ -11,7 +11,6 @@ import Prelude
 
 import Browse (Axis, Browser, Widths, emptyBrowser, tagOf)
 import Canon (Fact, Sort)
-import Lrc as Lrc
 import Caps (Caps, Preset, Station)
 import Data.Array as Array
 import Control.Alt ((<|>))
@@ -642,10 +641,6 @@ type State =
   -- twice.
   , known :: Array { file :: String, fact :: Fact }
   , knownFor :: String
-  -- The lyrics of the track that is playing, by its file, as far as
-  -- they have come (Lyrics); Nothing for a stream, with nothing
-  -- playing, and on a host that keeps none.
-  , lyrics :: Maybe { file :: String, got :: Lrc.Got }
   -- The rows of a long queue that are drawn in full, first and last,
   -- and the height given to the place of each of the others, in
   -- pixels; 0 until a row has been measured (Near).
@@ -787,7 +782,6 @@ initial =
   , propMoved: false
   , known: []
   , knownFor: ""
-  , lyrics: Nothing
   -- The top of the list, which is where a page opens (Near.start).
   , near: { first: 0, last: 80 }
   , farPx: 0.0

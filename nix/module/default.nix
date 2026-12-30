@@ -96,8 +96,6 @@ in
     ./upnp.nix
     ./multiroom.nix
     ./zone-airplay.nix
-    ./listenbrainz.nix
-    ./lyrics.nix
   ];
 
   options.services.nixtune = {

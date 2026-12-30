@@ -64,9 +64,6 @@ let
       # one for this library (services.nixtune.catalog.url). A path on
       # this host, which nginx proxies below.
       catalogPath = if cfg.catalog.url != null then "/catalog" else null;
-      # Where the page reads the lyrics the player keeps, or null when it
-      # keeps none (lyrics.nix).
-      lyricsPath = cfg.lyrics.path;
       # This room and every declared room, for the page's Rooms view, or
       # null without multiroom. Each room's coordinator answers on a
       # websocket at /room on the port its page is served on

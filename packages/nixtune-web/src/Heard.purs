@@ -18,7 +18,6 @@ import Prelude
 
 import Art (artUrl)
 import Facts as Facts
-import Lyrics as Lyrics
 import Browsing as Browsing
 import Control.Monad.State (gets)
 import Data.Array (drop, elem, filter, foldl, head, null, take, (:))
@@ -142,7 +141,6 @@ answered req block = case req of
       Nothing -> pure unit
     when again askCurrent
     when (before.view == Queue) Facts.refresh
-    unless again Lyrics.refresh
   -- A reply that something has overtaken is not shown: the read that
   -- follows it is already owed, and showing this one would put back a
   -- row the page has just removed until that read took it out again.

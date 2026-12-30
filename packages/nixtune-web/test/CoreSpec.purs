@@ -9,9 +9,6 @@ import Prelude
 
 import Core (Command(..), Msg(..), RuleFor(..), Step, step)
 import Data.Array (catMaybes, filter, foldl, head, index, length, null, range, snoc, take, uncons)
-import Data.Argonaut.Parser (jsonParser)
-import Data.Either (hush)
-import Data.Int as Int
 import Data.Maybe (Maybe(..), fromMaybe, isJust, isNothing)
 import Data.String (Pattern(..), contains, joinWith, split)
 import Effect (Effect)
@@ -22,9 +19,6 @@ import Fader as Fader
 import Browse (Axis(..), TagValue, columnOf)
 import Album as Album
 import Canon as Canon
-import Lrc (Got(..))
-import Lrc as Lrc
-import Lyrics as Lyrics
 import Data.Array as Array
 import Rule as Rule
 import Data.Tuple (Tuple(..))
@@ -57,7 +51,6 @@ handed r = catMaybes (map name r.commands)
   where
   name = case _ of
     AskAbout _ _ _ -> Just "facts"
-    AskLyrics url _ -> Just ("lyrics " <> url)
     MeasureQueue -> Just "near"
     SaveLock on -> Just (if on then "lock on" else "lock off")
     ConnectDeck -> Just "connect deck"
@@ -380,7 +373,6 @@ withCatalog st = st
       , youtubeArtist: Nothing
       , youtubeDirectory: Nothing
       , catalogPath: Just "/catalog"
-      , lyricsPath: Nothing
       , multiroom: Nothing
       , maxVolume: 100
       , publicUrl: "http://t/"
@@ -389,21 +381,6 @@ withCatalog st = st
       , vetoes: 3
       }
   }
-
--- | A host that keeps lyrics as well.
-withLyrics :: State -> State
-withLyrics st = (withCatalog st) { caps = map (_ { lyricsPath = Just "/lyrics" }) (withCatalog st).caps }
-
--- | The lyrics asked for, by URL, in order.
-lyricsAsked :: Step -> Array String
-lyricsAsked r = catMaybes (map url r.commands)
-  where
-  url = case _ of
-    AskLyrics u _ -> Just u
-    _ -> Nothing
-
-sung :: Lrc.Lyrics
-sung = { timed: [ { at: 1.0, text: "one" } ], plain: [], instrumental: false }
 
 page :: Int -> Canon.Page
 page total = { total, songs: [], facts: [] }
@@ -1170,79 +1147,6 @@ cases =
       silent = step (FactsSaid "b.flac" Nothing) st
     in
       check "an answer about files since changed is dropped, and a silence is asked again next time" (not old.changed && silent.state.knownFor == "")
-  -- ---- the lyrics of what is playing (Lyrics, Lrc) ----
-  , let
-      r = step (Answered RCurrent (song 2 "Music/A B/01 c#d?.flac")) (withLyrics host)
-      same = step (Answered RCurrent (song 2 "Music/A B/01 c#d?.flac")) r.state
-      none = step (Answered RCurrent (song 2 "a.flac")) (withCatalog host)
-    in
-      check "a new current track's lyrics are asked for at its own path, once, and not on a host that keeps none"
-        ( lyricsAsked r == [ "/lyrics/Music/A B/01 c%23d%3F.flac.json" ]
-            && map _.got r.state.lyrics == Just (Waiting 0)
-            && null (lyricsAsked same)
-            && null (lyricsAsked none)
-            && isNothing none.state.lyrics
-        )
-  , let
-      r = step (Answered RCurrent [ "file: http://example.org/radio", "Id: 3" ]) (withLyrics host) { lyrics = Just { file: "a.flac", got: Has sung } }
-    in
-      check "a stream has no lyrics, and the last track's are put away" (null (lyricsAsked r) && isNothing r.state.lyrics)
-  , let
-      st = (withLyrics host) { lyrics = Just { file: "a.flac", got: Waiting 0 } }
-      got = step (LyricsSaid "a.flac" (Just (Just sung))) st
-      none = step (LyricsSaid "a.flac" (Just Nothing)) st
-      stale = step (LyricsSaid "b.flac" (Just (Just sung))) st
-    in
-      check "the player's answer is kept, its marker means none, and an answer for a track no longer playing is dropped"
-        ( map _.got got.state.lyrics == Just (Has sung)
-            && map _.got none.state.lyrics == Just Without
-            && null (delays none)
-            && not stale.changed
-        )
-  , let
-      st = (withLyrics host) { lyrics = Just { file: "a.flac", got: Waiting 0 } }
-      tries = Array.foldl (\acc _ -> acc <> [ step (LyricsSaid "a.flac" Nothing) (fromMaybe st (map _.state (Array.last acc))) ]) [] (range 0 4)
-      waited = Array.concatMap (map _.ms <<< delays) tries
-      gaveUp = map (_.state.lyrics >>> map _.got) (Array.last tries)
-      asks = step (LyricsAgain "a.flac") st
-      moved = step (LyricsAgain "b.flac") st
-      done = step (LyricsAgain "a.flac") st { lyrics = Just { file: "a.flac", got: Has sung } }
-    in
-      check "a file not there yet is asked for again after longer and longer waits, four times, and then there are none"
-        ( waited == Lyrics.waits
-            && gaveUp == Just (Just Without)
-            && lyricsAsked asks == [ "/lyrics/a.flac.json" ]
-            && null (lyricsAsked moved)
-            && null (lyricsAsked done)
-        )
-  , check "timed lyrics are read a line a time, a line with two times twice, tags left out, in order of time"
-      ( Lrc.parse "[ar:Nina Simone]\n[00:12.50]Be my husband\n[01:02.00][00:05]Daddy\n\n[00:20.00]\nnot a line"
-          == [ { at: 5.0, text: "Daddy" }, { at: 12.5, text: "Be my husband" }, { at: 20.0, text: "" }, { at: 62.0, text: "Daddy" } ]
-      )
-  , let
-      ls = map (\i -> { at: Int.toNumber (i * 10), text: show i }) (range 1 9)
-    in
-      check "the line being sung is the last that has begun, shown with two before it and three after"
-        ( isNothing (Lrc.lineAt 9.9 ls)
-            && Lrc.lineAt 10.0 ls == Just 0
-            && Lrc.lineAt 55.0 ls == Just 4
-            && map _.text (Lrc.window 55.0 ls) == [ "3", "4", "5", "6", "7", "8" ]
-            && map _.now (Lrc.window 55.0 ls) == [ false, false, true, false, false, false ]
-            && map _.text (Lrc.window 0.0 ls) == [ "1", "2", "3", "4", "5", "6" ]
-            && not (Array.any _.now (Lrc.window 0.0 ls))
-            && map _.text (Lrc.window 500.0 ls) == [ "7", "8", "9" ]
-        )
-  , let
-      read t = (hush (jsonParser t) >>= Lrc.decode)
-    in
-      check "the player's file is read: timed, plain, an instrumental, its marker for none, and an answer with no words"
-        ( map (map _.timed) (read "{\"syncedLyrics\":\"[00:01.00]one\",\"plainLyrics\":\"one\",\"instrumental\":false}") == Just (Just [ { at: 1.0, text: "one" } ])
-            && map (map _.plain) (read "{\"syncedLyrics\":null,\"plainLyrics\":\"\\n one \\ntwo\"}") == Just (Just [ "one", "two" ])
-            && map (map _.instrumental) (read "{\"instrumental\":true,\"plainLyrics\":null,\"syncedLyrics\":null}") == Just (Just true)
-            && read "{\"none\":true}" == Just Nothing
-            && read "{\"plainLyrics\":\"\",\"syncedLyrics\":\"\"}" == Just Nothing
-            && isNothing (read "[1,2]")
-        )
   -- ---- a long queue (Near) ----
   , let
       long = queued 300 onQueue
