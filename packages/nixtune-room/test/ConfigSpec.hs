@@ -5,7 +5,9 @@
 module ConfigSpec (spec) where
 
 import Data.ByteString.Lazy.Char8 qualified as Lazy
+import Data.Either (isLeft)
 import Data.Set qualified as Set
+import Data.Text qualified as Text
 import Generators (kitchen, lab)
 import Nixtune.Room.Config
 import Nixtune.Room.Outputs (Routing (..))
@@ -53,6 +55,14 @@ spec = describe "room.json" $ do
     fmap (mpdRouting . mpd) r `shouldBe` Right ByConductor
     fmap (container . sendspin) r `shouldBe` Right FullScale32
     fmap (streamFormat . sendspin) r `shouldBe` Right (StreamFormat 44100 24 2)
+  it "takes the other rooms' Conductor port from mpd.peerPort, and the room's own port without it" $ do
+    let plain = roomJson "conductor" "s32"
+        named = Text.unpack (Text.replace "\"port\": 6600," "\"port\": 6600, \"peerPort\": 6700," (Text.pack plain))
+        bad = Text.unpack (Text.replace "\"port\": 6600," "\"port\": 6600, \"peerPort\": 0," (Text.pack plain))
+    named `shouldNotBe` plain
+    fmap (mpdPeerPort . mpd) (decodeConfig (Lazy.pack plain)) `shouldBe` Right 6600
+    fmap (mpdPeerPort . mpd) (decodeConfig (Lazy.pack named)) `shouldBe` Right 6700
+    decodeConfig (Lazy.pack bad) `shouldSatisfy` isLeft
   it "reads a room where MPD writes the card" $ do
     let r = decodeConfig (Lazy.pack (roomJson "outputs" "s24in32"))
     fmap (mpdRouting . mpd) r `shouldBe` Right ByOutputs

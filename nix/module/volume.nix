@@ -91,6 +91,28 @@
 # alone until MPD starts a stream again.
 #
 # ============================================================================
+# THE ROOM'S PORT
+# ============================================================================
+#
+# The Conductor listens a second time, on mpd.roomPort, for clients that
+# want the room and not this machine's MPD: Home Assistant, Music
+# Assistant, an MPD app on a phone. A room that plays its own queue
+# answers alike on both ports. A room that follows another room
+# (multiroom) is hearing that room's queue, and its own MPD is paused, so
+# on mpd.port it says "paused" and a play there would start the wrong
+# music. On the room's port a client is connected to the Conductor of the
+# room that is playing: what is on, the queue, a skip and a pause are the
+# group's, while setvol and the volume in status stay this room's own
+# level. The multiroom coordinator tells the deck whom the room follows
+# (nixtune_follow), and the deck disconnects the port's clients when that
+# changes, so each finds the right room when it connects again.
+#
+# Both ports are open to the LAN with mpd.exposeOnLan and on loopback
+# without it. A follower's deck connects to the followed room on that
+# room's mpd.port, so in a group mpd.exposeOnLan is for every room or for
+# none. The page and every service of this machine stay on mpd.port.
+#
+# ============================================================================
 # THE PAGES' SIDE DOOR
 # ============================================================================
 #
@@ -161,6 +183,9 @@ let
     "127.0.0.1:${toString pagesPort}"
     "--conductor"
     "${conductorHost}:${toString cfg.mpd.port}"
+    # The Conductor's second door: what the room is hearing.
+    "--room"
+    "${conductorHost}:${toString cfg.mpd.roomPort}"
     "--mpd"
     "127.0.0.1:${toString cfg.mpd.backendPort}"
     "--state-dir"
@@ -291,7 +316,17 @@ in
       # connects to the feed socket in the deck's runtime directory.
       users.users.${config.services.mpd.user}.extraGroups = lib.mkIf streaming [ "nixtune-deck" ];
 
-      networking.firewall.allowedTCPPorts = lib.mkIf cfg.mpd.exposeOnLan [ cfg.mpd.port ];
+      networking.firewall.allowedTCPPorts = lib.mkIf cfg.mpd.exposeOnLan [
+        cfg.mpd.port
+        cfg.mpd.roomPort
+      ];
+
+      assertions = [
+        {
+          assertion = cfg.mpd.roomPort != cfg.mpd.port && cfg.mpd.roomPort != cfg.mpd.backendPort;
+          message = "services.nixtune.mpd.roomPort must differ from mpd.port and mpd.backendPort: the Conductor listens on each.";
+        }
+      ];
 
       systemd.services.nixtune-deck = {
         description = "nixtune: the audio path, the level and every change of what is audible";

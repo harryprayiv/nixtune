@@ -81,12 +81,14 @@ rig au = do
   audible <- newTVarIO (Just au)
   replies <- newTVarIO M.empty
   target <- newTVarIO (auTarget au)
-  let con = Conductor (Addr "127.0.0.1" mpdPort) (\e -> atomically (modifyTVar' posted (<> [e]))) audible replies target (pure 1000)
+  follow <- newTVarIO Nothing
+  roomConns <- newTVarIO M.empty
+  let con = Conductor (Addr "127.0.0.1" mpdPort) (\e -> atomically (modifyTVar' posted (<> [e]))) audible replies target (pure 1000) follow roomConns
   probe <- socket AF_INET Stream defaultProtocol
   bind probe (SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
   port <- fromIntegral <$> socketPort probe
   close probe
-  serveConductor (Addr "127.0.0.1" port) con
+  serveConductor Machine (Addr "127.0.0.1" port) con
   threadDelay 20000
   pure (Rig con seen wake posted audible port)
 

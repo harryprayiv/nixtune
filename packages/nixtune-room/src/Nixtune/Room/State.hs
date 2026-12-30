@@ -35,6 +35,7 @@ module Nixtune.Room.State
   , streaming
   , heldMembers
   , currentSource
+  , heardFrom
   , isInterrupted
   )
 where
@@ -206,6 +207,16 @@ currentSource :: RoomState -> Maybe RoomName
 currentSource st = case intent st of
   Following r -> Just r
   _ -> Nothing
+
+-- | The room whose queue this room is hearing, when that is not its
+-- own: the room it follows, unless something has interrupted it in its
+-- own room (AirPlay), when what it hears is nobody's queue. This is what
+-- the deck's Conductor is told, so that a client at the room's port is
+-- answered by the room that is playing.
+heardFrom :: RoomState -> Maybe RoomName
+heardFrom st
+  | isInterrupted st = Nothing
+  | otherwise = currentSource st
 
 -- | Members whose players this room's server holds right now.
 heldMembers :: RoomState -> Set RoomName

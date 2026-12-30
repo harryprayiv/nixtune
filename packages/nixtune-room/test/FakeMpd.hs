@@ -111,6 +111,11 @@ serve f c = do
       ["nixtune_group", _, _] -> do
         record line
         send "OK"
+      -- Whom the room follows: remembered, and nothing about the
+      -- player changes for it, so no idle is woken.
+      ["nixtune_follow", _] -> do
+        atomically (modifyTVar' (fakeLog f) (line :))
+        send "OK"
       ("idle" : _) -> do
         v0 <- readTVarIO (fakeVersion f)
         atomically (readTVar (fakeVersion f) >>= \v -> check (v /= v0))

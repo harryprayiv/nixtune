@@ -47,7 +47,7 @@ kitchenWithRenderer dir = do
       , acousticsMs = Map.empty
       , timing = Timing 10000 180000 10000 1800000 2000 15000
       , listen = Listen "127.0.0.1" 0 (dir </> "control.sock")
-      , mpd = MpdConfig "127.0.0.1" 6600 "dac" "multiroom" ByConductor
+      , mpd = MpdConfig "127.0.0.1" 6600 "dac" "multiroom" 6600 ByConductor
       , secrets = Secrets (dir </> "server-key") "" Map.empty Map.empty
       , sendspin =
           SendspinConfig 8928 "/sendspin" (dir </> "fifo") (StreamFormat 48000 24 2) FullScale32 (Just (RendererConfig (dir </> "renderer") 1000))

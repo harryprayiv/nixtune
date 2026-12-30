@@ -145,6 +145,21 @@ in
           listens on mpd.backendPort.
         '';
       };
+      roomPort = mkOption {
+        type = types.port;
+        default = 6601;
+        description = ''
+          A second MPD port, which answers for what the room is hearing:
+          the port to give Home Assistant, Music Assistant or an MPD app
+          when the house has more than one room. While this room plays
+          its own queue it answers as mpd.port does. While it follows
+          another room (multiroom), clients here are connected to that
+          room's Conductor, so they see and control what is playing,
+          and volume commands still set this room's own level. Open to
+          the LAN with mpd.exposeOnLan. Only on a host with a sound
+          output, where nixtune-deck runs.
+        '';
+      };
       backendPort = mkOption {
         type = types.port;
         default = 6599;
@@ -158,9 +173,12 @@ in
         type = types.bool;
         default = false;
         description = ''
-          Let MPD clients on the LAN (Home Assistant, a phone app) connect
-          on mpd.port, in addition to the page. With nixtune-deck running
-          they connect to its Conductor and MPD stays on loopback.
+          Let MPD clients on the LAN (Home Assistant, Music Assistant, a
+          phone app) connect on mpd.port and mpd.roomPort, in addition to
+          the page. With nixtune-deck running they connect to its
+          Conductor and MPD stays on loopback. With multiroom, set it on
+          every room or on none: a room that follows another connects
+          its mpd.roomPort clients to the followed room's mpd.port.
         '';
       };
       maxVolume = mkOption {
