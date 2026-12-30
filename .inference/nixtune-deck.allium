@@ -188,6 +188,27 @@
 -- 12:27:51 and another at 12:31:18 ("1 sent" each). Nothing failed on
 -- either room. NOT SEEN: the listens on the ListenBrainz profile itself,
 -- a listen made with the network away on a room, nixtune (the kitchen).
+-- CHANGED 2026-12-30, after both rooms journalled "the Conductor is
+-- away: Connection refused" at every boot although nothing was wrong:
+-- `scrobble` and `lyrics` start as the deck does, before the Conductor
+-- listens. A try that fails within 10 s of starting is now journalled
+-- only when it is the sixth in a row (about half a minute), and a
+-- connection that had been up for more than 10 s is journalled when it
+-- is lost. Each says "connected to the Conductor" when it is, so the
+-- journal shows the recovery. Tried: 12 s with nothing listening
+-- journals only the "watching" line; 222 pass, no warnings.
+-- SEEN 2026-12-30 13:41:55 on labtunes after a power cycle: 1 sent.
+-- ADDED 2026-12-30, after labtunes journalled seven listens sent and the
+-- owner saw none on his profile: at each start `scrobble` asks
+-- ListenBrainz whose token it holds (GET /1/validate-token, the token on
+-- curl's standard input) and journals one of: "sending as the
+-- ListenBrainz user NAME", "ListenBrainz says this token is not valid",
+-- or that it got no answer. The name is public and the token is never
+-- written. It is asked once and does not hold up watching. Tried: the
+-- reader on five answers (223 pass, no warnings); the built binary
+-- against a local stand-in with the right token, a wrong one and no
+-- server journalled each line. NOT TRIED: the real ListenBrainz. OPEN:
+-- why seven accepted listens are not on the profile he looked at.
 --
 -- ADDED 2026-12-30: LYRICS. `nixtune-deck lyrics` is a second separate
 -- process of the same program, on the same terms as `scrobble`: it sends

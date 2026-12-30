@@ -10,6 +10,9 @@
 let
   cfg = config.services.nixtune;
 
+  # HTTPS as well as HTTP, when both halves of a certificate are named.
+  tlsOn = cfg.ui.tls.certificateFile != null && cfg.ui.tls.keyFile != null;
+
   modules = [
     {
       kind = "mpd";
@@ -181,7 +184,22 @@ in
         ++ lib.optional config.networking.enableIPv6 {
           addr = "[::]";
           port = cfg.ui.port;
+        }
+        # The same page over HTTPS as well, when a certificate is named
+        # (ui.tls). HTTP stays: the rooms reach each other on it.
+        ++ lib.optional tlsOn {
+          addr = "0.0.0.0";
+          port = cfg.ui.tls.port;
+          ssl = true;
+        }
+        ++ lib.optional (tlsOn && config.networking.enableIPv6) {
+          addr = "[::]";
+          port = cfg.ui.tls.port;
+          ssl = true;
         };
+        addSSL = tlsOn;
+        sslCertificate = lib.mkIf tlsOn cfg.ui.tls.certificateFile;
+        sslCertificateKey = lib.mkIf tlsOn cfg.ui.tls.keyFile;
         inherit root;
         locations = {
           # Every path that is not a file is the page; the page reads the
@@ -232,6 +250,13 @@ in
       };
     };
 
-    networking.firewall.allowedTCPPorts = [ cfg.ui.port ];
+    assertions = [
+      {
+        assertion = (cfg.ui.tls.certificateFile == null) == (cfg.ui.tls.keyFile == null);
+        message = "services.nixtune.ui.tls.certificateFile and services.nixtune.ui.tls.keyFile are set together or not at all.";
+      }
+    ];
+
+    networking.firewall.allowedTCPPorts = [ cfg.ui.port ] ++ lib.optional tlsOn cfg.ui.tls.port;
   };
 }
