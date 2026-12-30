@@ -103,6 +103,32 @@ in
   options.services.nixtune = {
     enable = lib.mkEnableOption "nixtune, the network music player";
 
+    library.index = {
+      host = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "blade.lan";
+        description = ''
+          The machine that keeps the library's index for this room
+          (services.nixtune-index, this flake's nixosModules.index), or
+          null for a room that scans the library itself.
+
+          With it, this room's MPD keeps no database and never walks the
+          library: it asks that machine what there is, and opens the
+          audio files from its own mount as before. That machine and
+          this room must mount the same folder of the same library.
+
+          While that machine does not answer, this room plays what is in
+          its queue and cannot browse, search or add from the library.
+        '';
+      };
+      port = mkOption {
+        type = types.port;
+        default = 6602;
+        description = "The port the index answers on.";
+      };
+    };
+
     library.export = mkOption {
       type = types.nullOr types.str;
       default = null;

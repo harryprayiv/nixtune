@@ -1176,6 +1176,30 @@ A HiFiBerry card missing from the table is one entry in `nix/module/cards.nix`: 
 
 ## The library
 
+### One index for every room
+
+By default each room's MPD walks the whole library and reads every file's tags to build its own database. On a Pi reading a NAS over wifi that takes days, competes with the audio for the radio, and is lost whenever the room reboots before the walk ends.
+
+The walk can be done once, on a machine that is good at it. That machine imports this flake's `nixosModules.index` and sets:
+
+```nix
+services.nixtune-index = {
+  enable = true;
+  musicDirectory = "/mnt/music/Music";
+};
+```
+
+`musicDirectory` is the same folder the rooms mount as their library, so that a path means the same file everywhere. Each room then names the machine:
+
+```nix
+services.nixtune.library.index.host = "blade.lan";
+```
+
+A room that names an index keeps no database and never scans; its rescan timer is not installed. It asks the index what there is and opens the audio from its own mount as before. Its queue, saved playlists and stickers stay its own. The index answers on port 6602 (`services.nixtune-index.port`, `services.nixtune.library.index.port`) and walks the library ten minutes after boot and then daily (`rescan`). Over the network it can be read and, with `roomsMayScan` (on by default), asked to walk the library again; that is how a YouTube download made by a room gets into it, and what the page's rescan button does on such a room. Nothing can be queued on it or changed in the library through it. The account it runs as (`user`, by default one made for it) has to be able to read `musicDirectory`.
+
+While the index does not answer, a room goes on playing what is in its queue and cannot browse, search or add from the library until it is back. A room with no index named scans for itself, which is what a house of Pis alone uses; one of the Pis can also be the index for the others.
+
+
 The export is mounted read-only at `/srv/music` over NFS, as an automount with `nofail`, so a NAS that is down does not block boot, and with `soft` timeouts, so a NAS that stops answering gives MPD an error instead of a process stuck in the kernel. MPD's own `auto_update` is off, because on a large NFS library it installs inotify watches over the whole tree before it reports ready, and inotify never fires for NFS writes anyway. A timer runs `mpc update` two minutes after boot and daily instead. A first scan of a large library runs for days in the background; everything already scanned is browsable while it runs.
 
 MPD's URIs are relative to its music directory, so changing the export would leave a database full of entries whose files are somewhere else. The export in force is recorded beside the database and checked before every MPD start, and a mismatch removes the database so the next scan rebuilds it.

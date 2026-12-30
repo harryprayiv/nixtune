@@ -29,7 +29,9 @@
 # MPD can only play a file that is inside its music_directory, so the
 # download lands in services.nixtune.youtube.directory, a folder at the top
 # of the library export, and the helper asks MPD to rescan that folder
-# before it adds the file. The library itself stays mounted read-only at
+# before it adds the file. On a room whose index is kept on another
+# machine (library.index) that machine does the rescan, asked through this
+# room's MPD, and has to allow it (services.nixtune-index.roomsMayScan). The library itself stays mounted read-only at
 # /srv/music; the download folder alone is mounted read-write, at
 # /srv/nixtune-youtube.
 #
@@ -107,6 +109,11 @@
 let
   cfg = config.services.nixtune;
   yt = cfg.youtube;
+
+  # Another machine keeps this room's database (library.index). A scan is
+  # then that machine's to do, and this room's MPD cannot be waited on for
+  # it: `mpc --wait rescan` on such a room does not return.
+  indexed = cfg.library.index.host != null;
 
   enabled = cfg.enable && cfg.ui.enable && yt.enable;
 
@@ -223,6 +230,17 @@ let
         printf '%s\n' "$name"
       }
 
+      # Have the download folder looked at again, and come back when a
+      # new file in it can be expected to be known.
+      scan() {
+        ${
+          if indexed then
+            ''player rescan "$rel" >/dev/null 2>&1 || true; sleep 1''
+          else
+            ''player --wait rescan "$rel" >/dev/null 2>&1 || true''
+        }
+      }
+
       # Add $1, a file in the download folder, to the end of the queue.
       #
       # The library mount and the download mount are separate NFS mounts,
@@ -232,7 +250,7 @@ let
       queue() {
         local uri="$rel/$1"
         for _ in $(seq 1 18); do
-          player --wait rescan "$rel" >/dev/null 2>&1 || true
+          scan
           if player add "$uri" >/dev/null 2>&1; then
             return 0
           fi

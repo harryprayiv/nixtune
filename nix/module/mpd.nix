@@ -60,6 +60,9 @@ let
   # an NFS export that squashes root and takes the unit down with it.
   musicDirectory = if cfg.library.export != null then "/srv/music" else "/var/lib/mpd/music";
 
+  # Whether another machine keeps the library's index for this room.
+  indexed = cfg.library.index.host != null;
+
   yesNo = b: if b then "yes" else "no";
 
   sm = cfg.seamless;
@@ -159,6 +162,17 @@ in
           bind_to_address = if cfg.mpd.exposeOnLan && !deck.active then "any" else "127.0.0.1";
           port = mpdPort;
           music_directory = musicDirectory;
+          # A room with an index elsewhere keeps no database of its own
+          # (library.index, MPD's proxy database plugin).
+          db_file = lib.mkIf indexed null;
+          database = lib.mkIf indexed [
+            {
+              plugin = "proxy";
+              host = cfg.library.index.host;
+              port = cfg.library.index.port;
+              keepalive = true;
+            }
+          ];
           # NOT auto_update. With it on, MPD walks the whole music tree
           # installing an inotify watch per directory, on its main thread,
           # before it reports ready to systemd (mpd_inotify_init runs

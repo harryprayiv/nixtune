@@ -1760,6 +1760,18 @@ entity RadioStation {
     verified: Boolean
 }
 
+entity LibraryIndex {
+    -- services.nixtune-index, this flake's nixosModules.index: an MPD on
+    -- one machine that plays nothing and keeps the library's database
+    -- for every room that names it.
+    host: String
+    port: Integer                    -- config.index_port
+    music_directory: String          -- the same folder the rooms mount
+    database: Set<LibraryEntry>
+    reachable: Boolean
+    rooms_may_scan: Boolean          -- services.nixtune-index.roomsMayScan
+}
+
 entity PersistedPath {
     host: HostDeclaration
     path: String
@@ -1824,6 +1836,7 @@ entity KnownIssue {
 ------------------------------------------------------------
 
 config {
+    index_port: Integer = 6602
     mpd_port: Integer = 6600
     mpd_backend_port: Integer = 6599
     ui_port: Integer = 80
@@ -2433,9 +2446,99 @@ rule LibraryMounts {
         -- kernel. nofail, so a NAS that is down does not block boot.
 }
 
+rule IndexScans {
+    when: IndexRescanTimerFires(index) or IndexStartsWithNoDatabase(index)
+    ensures: index.database = EntriesUnder(index.music_directory)
+
+    @guidance
+        -- Ten minutes after boot and on index.rescan (daily), asked
+        -- for over the index's own unix socket.
+}
+
+rule RoomAsksTheIndexToScan {
+    when: ClientAsks(player, scan: folder)
+    requires: player.library_index != null
+    ensures:
+        if player.library_index.rooms_may_scan and player.library_index.reachable:
+            IndexWalked(player.library_index, folder)
+            -- the answer comes back at once; the walk goes on after it
+            not WaitedFor(player, IndexWalked(player.library_index, folder))
+        else:
+            Refused(player, scan: folder)
+
+    @guidance
+        -- `update` and `rescan` on a room are passed by MPD's proxy
+        -- plugin to the index. This is what makes a file written to
+        -- the library by a room (the YouTube helper's download)
+        -- playable on that room: MPD plays only what the database
+        -- holds, and the room has none of its own.
+        -- THE ROOM CANNOT WAIT FOR THE WALK. Its own status never
+        -- carries updating_db, and `mpc --wait rescan` on such a room
+        -- does not return (seen 2026-12-30 with MPD 0.23.14, straight
+        -- to the room's MPD and through the Conductor: no answer in 20
+        -- s and in 120 s). Whoever needs the result asks without
+        -- waiting and then tries what it wanted until it works. Seen
+        -- the same day: `rescan _youtube` then `add` of a file copied
+        -- in a moment before succeeded on the first try, 66 ms after
+        -- the rescan, through the Conductor.
+        -- With rooms_may_scan off the index answers "you don't have
+        -- permission", and nothing a room writes into the library can
+        -- be played until the index's own timer has come round.
+}
+
+rule RoomReadsTheIndex {
+    when: MpdNeedsItsDatabase(player, question)
+    requires: player.library_index != null
+    ensures:
+        if player.library_index.reachable:
+            Answered(player, question, from: player.library_index.database)
+        else:
+            Refused(player, question, "Failed to connect to remote MPD")
+
+    @guidance
+        -- MPD's own "proxy" database plugin. The room's MPD has no
+        -- db_file and holds no entries. Browsing, searching, stats and
+        -- adding to the queue ask the index. Opening the audio does
+        -- not: the room reads the file from its own mount, at the same
+        -- relative path, so index.music_directory and the room's
+        -- library export must be the same folder.
+        -- Stickers, saved playlists, the queue and the state file stay
+        -- the room's own.
+        -- Tried 2026-12-30 with two real MPDs (0.23.14) and the built
+        -- deck in front of the room's: stats, search, listall, add and
+        -- play through the Conductor with no db_file in the room; a
+        -- sticker set and read back on the room; with the index stopped
+        -- the room went on playing what it had queued and answered
+        -- search and add with MPD's connection error; with the index
+        -- started again, search and add worked with no restart of the
+        -- room. NOT TRIED: the NixOS units, a library of 90,000 tracks
+        -- through the proxy, the page against a proxied room, MPD 0.24.
+}
+
+rule RoomWithAnIndexNeverScans {
+    when: RescanTimerFires(player) or ClientAsks(player, update)
+    requires: player.library_index != null
+    ensures:
+        not Walked(player, player.music_directory)
+
+    @guidance
+        -- The rescan timer is not installed on such a room. An `update`
+        -- from a client is the index's to carry out
+        -- (RoomAsksTheIndexToScan); the room itself reads no file's
+        -- tags and keeps nothing.
+        -- WHY THIS EXISTS. Seen 2026-12-30: the kitchen, on wifi, held
+        -- 46,198 of the library's 90,528 tracks. Its timer started a
+        -- walk two minutes after every boot, MPD saves nothing until a
+        -- walk ends, and the room was rebooted several times that day,
+        -- so each walk was lost. The page queues by the catalog's
+        -- paths, and MPD answered "No such directory" for the missing
+        -- half.
+}
+
 rule RescanTimerFires {
     when: RescanDue(host)
     requires: host.library_export != null
+    requires: player.library_index = null
     requires: player.scan != scanning
     ensures:
         player.scan = scanning
@@ -2501,7 +2604,11 @@ rule YoutubeLinkFetched {
                 if FileWithIdIn(host.youtube_directory, id) = null:
                     Downloaded(id)
                 if Downloaded(id) or FileWithIdIn(host.youtube_directory, id) != null:
-                    MpdRescanned(host.youtube_directory)
+                    if player.library_index = null:
+                        MpdRescanned(host.youtube_directory)
+                    else:
+                        -- asked, not waited for: RoomAsksTheIndexToScan
+                        ClientAsks(player, scan: host.youtube_directory)
                     MpdProtocol.apply(player, "add " + UriOf(id))
                     Replied("added " + UriOf(id))
                 else:
@@ -2512,6 +2619,12 @@ rule YoutubeLinkFetched {
         -- AcceptedLink, the id extraction and every limit are contract
         -- YoutubeFetcher. A playlist that cannot be listed answers
         -- "err <reason>" in place of the per-video lines.
+        -- The scan and the add are tried together for a minute and a
+        -- half, on a room with an index as on one without: the folder
+        -- is seen through a second NFS mount (the room's own, or the
+        -- index machine's), whose attribute cache can hide a new file
+        -- for a while. A video whose add never works is answered
+        -- "skip <id> downloaded, but MPD has not indexed it yet".
 }
 
 rule DownloadTagged {
@@ -2681,6 +2794,27 @@ rule MaintainerClosesIssue {
 ------------------------------------------------------------
 -- Invariants
 ------------------------------------------------------------
+
+invariant IndexedRoomHoldsNoDatabase {
+    for p in Players:
+        p.library_index != null implies (p.db_file = null and not Installed(p, nixtune_library_update_timer))
+}
+
+invariant NetworkChangesOnlyTheIndexDatabase {
+    -- What a client on the network may do to an index: read it, and,
+    -- with rooms_may_scan, have it walk the library again. MPD has no
+    -- permission for a scan alone; the one that carries it is
+    -- "control", which also lets a client press play and stop and set
+    -- options on a daemon that has an empty queue and a null output.
+    -- It cannot put anything in that queue ("add" is not given: seen
+    -- refused 2026-12-30), change its outputs or stop the daemon
+    -- (both "admin").
+    for i in LibraryIndexes:
+        for c in NetworkClients(i):
+            Permissions(i, c) = (if i.rooms_may_scan: {read, control} else: {read})
+            and not CanChange(c, i.music_directory)
+            and not CanQueue(c, i)
+}
 
 invariant SingleOutputOwner {
     for d in OutputDevices:

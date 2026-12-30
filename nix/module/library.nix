@@ -76,7 +76,9 @@ in
       };
     };
 
-    systemd.timers.nixtune-library-update = {
+    # Not on a room whose index is kept elsewhere (library.index): there
+    # is nothing here to rescan, and the index keeps its own schedule.
+    systemd.timers.nixtune-library-update = lib.mkIf (cfg.library.index.host == null) {
       description = "nixtune: rescan the music library after boot and daily";
       wantedBy = [ "timers.target" ];
       timerConfig = {

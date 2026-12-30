@@ -383,6 +383,10 @@
       nixosModules = {
         default = ./nix/module;
         nixtune = self.nixosModules.default;
+        # services.nixtune-index: the library's index on a machine that
+        # is not a player, for the rooms to read instead of each scanning
+        # the library itself (nix/index, services.nixtune.library.index).
+        index = ./nix/index;
         # services.filebort.music: the music library as a PostgreSQL
         # database. filebort's module, passed on, for the player or for
         # any other machine that can read the library; it does not need
