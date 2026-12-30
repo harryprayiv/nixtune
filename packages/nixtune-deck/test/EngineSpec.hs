@@ -312,8 +312,8 @@ spec = do
   describe "a yield of the card (AirPlay)" $ do
     let sounding' bs = [bTime b | b <- bs, any (\(_, _, a, _) -> a > 0) (bEntries b)]
     it "is a hard cut: not one more block sounds, the card is dropped, and it does not wait for MPD" $ do
-      -- A 12 s fade is set, and MPD takes 2.5 s to answer the pause.
-      let w0 = playing defaultSetup {suSettings = kissatenOn {fadeMs = 12000}, suLatencies = [2500]}
+      -- A 60 s fade is set, and MPD takes 2.5 s to answer the pause.
+      let w0 = playing defaultSetup {suSettings = kissatenOn {fadeMs = 60000}, suLatencies = [2500]}
           w = ticks 3 (yields 7 w0)
       sounding' (drop (length (blocks w0)) (blocks w)) `shouldBe` []
       wDrops w `shouldBe` 1

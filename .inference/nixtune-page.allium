@@ -2126,7 +2126,7 @@ config {
     unmute_floor: Integer = 20
     volume_send_interval: Duration = 60.milliseconds  -- P49
     hold_most_steps: Integer = 300                    -- P66 d
-    kiss_fades: List<Integer> = [500, 750, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000, 10000, 12000]  -- P58, ms
+    kiss_fades: List<Integer> = [500, 750, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000, 10000, 12000, 16000, 18000, 20000, 25000, 30000, 40000, 50000, 60000]  -- P58, ms
     glides: List<String> = ["sneak", "straight", "ease", "settle", "linger"]  -- P68 a
     morph_ms: Duration = 700.milliseconds             -- P68 d, with no voices
     col_swap_distance: Number = 42.0                  -- P53, pixels

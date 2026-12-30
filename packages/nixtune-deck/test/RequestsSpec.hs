@@ -27,7 +27,7 @@ spec = do
   it "refuses numbers out of range" $ do
     feed ["level 101"] `shouldSatisfy` all isLeft'
     feed ["fade 499"] `shouldSatisfy` all isLeft'
-    feed ["fade 12001"] `shouldSatisfy` all isLeft'
+    feed ["fade 60001"] `shouldSatisfy` all isLeft'
     feed ["glide wobble"] `shouldSatisfy` all isLeft'
     feed ["curve 3 50"] `shouldSatisfy` all isLeft'
     feed ["cut 0"] `shouldSatisfy` all isLeft'

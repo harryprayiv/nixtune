@@ -10,7 +10,7 @@
 -- hold               stay silent after the cuts until release (a scrub)
 -- release            a hold is over
 -- kissaten 0|1       Kissaten mode off or on
--- fade MS            Kissaten mode's crossfade, 500 to 12000 ms
+-- fade MS            Kissaten mode's crossfade, 500 to 60000 ms
 -- glide NAME         how the level moves in Kissaten mode: sneak,
 --                    straight, ease, settle or linger
 -- sweep N MS NAME    the level wanted, 0 to 100, reached in exactly MS
