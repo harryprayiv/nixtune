@@ -48,6 +48,7 @@ hp.mkDerivation {
     network
     process
     stm
+    time
   ];
   executableHaskellDepends = with hp; [ base ];
   testHaskellDepends = with hp; [

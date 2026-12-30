@@ -35,7 +35,9 @@ import Nixtune.Deck.Mixer
 import Nixtune.Deck.MpdLink
 import Nixtune.Deck.Pages
 import Nixtune.Deck.Requests (Settings)
+import Nixtune.Deck.ScrobbleRun (scrobbleMain)
 import Nixtune.Deck.Level (isMute)
+import Nixtune.Deck.LyricsRun (lyricsMain)
 import Nixtune.Deck.Store qualified as Store
 import Nixtune.Deck.StreamOut
 import System.Environment (getArgs)
@@ -201,8 +203,10 @@ parseAddr k v = case break (== ':') (reverse v) of
   (p, ':' : h) | Just port <- readMaybe (reverse p) -> Right (Addr (reverse h) port)
   _ -> Left ("--" <> k <> " is HOST:PORT, not " <> v)
 
--- | The deck's process: @run@, @feed@ for MPD's pipe output, or @yield@
--- for a renderer's hook.
+-- | The deck's process: @run@, @feed@ for MPD's pipe output, @yield@ for
+-- a renderer's hook, and two separate processes that only watch the
+-- Conductor: @scrobble@ tells ListenBrainz what the room listened to and
+-- @lyrics@ keeps the lyrics of what it hears for the page.
 main :: IO ()
 main = do
   hSetBuffering stdout LineBuffering
@@ -216,6 +220,8 @@ main = do
         case r of
           Right was -> putStrLn (if was then "playing" else "silent")
           Left why -> hPutStrLn stderr ("nixtune-deck: the card was not yielded: " <> why) >> exitFailure
+    ("scrobble" : rest) -> scrobbleMain rest
+    ("lyrics" : rest) -> lyricsMain rest
     ("run" : rest) -> case parseOptions rest of
       Right o -> runDeck o
       Left why -> hPutStrLn stderr (why <> "\n\n" <> usage) >> exitFailure

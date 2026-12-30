@@ -40,12 +40,16 @@ library
     Nixtune.Deck.Feed
     Nixtune.Deck.Level
     Nixtune.Deck.Lines
+    Nixtune.Deck.Lyrics
+    Nixtune.Deck.LyricsRun
     Nixtune.Deck.Mixer
     Nixtune.Deck.MpdLink
     Nixtune.Deck.MpdText
     Nixtune.Deck.Pages
     Nixtune.Deck.Requests
     Nixtune.Deck.Run
+    Nixtune.Deck.Scrobble
+    Nixtune.Deck.ScrobbleRun
     Nixtune.Deck.Store
     Nixtune.Deck.StreamOut
     Nixtune.Deck.Translate
@@ -59,6 +63,7 @@ library
     , network     >=3.1.2 && <3.3
     , process     >=1.6  && <1.7
     , stm         >=2.5  && <2.6
+    , time        >=1.11 && <1.15
 
 executable nixtune-deck
   import:           warnings
@@ -83,11 +88,13 @@ test-suite deck-tests
     FadesSpec
     GroupSpec
     LevelSpec
+    LyricsSpec
     MixerSpec
     MpdLinkSpec
     MuteSpec
     RequestsSpec
     RoomDoorSpec
+    ScrobbleSpec
     StreamOutSpec
     TranslateSpec
     World

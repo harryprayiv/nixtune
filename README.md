@@ -79,6 +79,10 @@ The page is then at `http://<host>/` for guests and `http://<host>/host` for the
 
 `multiroom.enable` turns on multiroom, described under Multiroom. `multiroom.room` is this room's name (the hostname by default). `multiroom.peers.<room>` declares every room in the home, this one included, with `host`, `port` (80), `serverKey`, `playerKey` and `outputDelay` (0 milliseconds). `multiroom.acoustics.<focus>.<room>` is the travel time in milliseconds from `<room>`'s speakers to the listening spot in `<focus>`, found with the page's calibration. `multiroom.presets.<name>` is a mix the Rooms view offers by name: `levels.<room>` (0 to 100) and optionally `acoustics` in the same shape as above. `multiroom.streamFormat` is what a group streams: `48000:24:2` where the room's deck mixes at 48, 96 or 192 kHz, `44100:24:2` where it mixes at 44.1, 88.2 or 176.4 kHz and where MPD writes the card itself. `multiroom.playerCard` (the output card) and `multiroom.playerCardDevice` (0) are the ALSA device the player opens; on an output MPD converts for (headphones, HDMI) the player converts the same way. `multiroom.secrets.serverKeyFile`, `multiroom.secrets.playerKeyFile`, `multiroom.secrets.serverPskFiles.<room>` and `multiroom.secrets.playerPskFiles.<room>` are runtime paths to the room's keys. `multiroom.timing` holds `audienceGrace` (10000), `orphanTimeout` (180000), `playerReadyTimeout` (10000), `maxSuspension` (1800000), `reconcileInterval` (2000) and `peerTimeout` (2000), all milliseconds. `multiroom.package` and `multiroom.playerPackage` replace the two programs.
 
+`listenbrainz.enable`, `listenbrainz.tokenFile` (a runtime path to a file holding the ListenBrainz user token) and `listenbrainz.api` send the room's listens to ListenBrainz, described under ListenBrainz.
+
+`lyrics.enable` and `lyrics.api` (`https://lrclib.net/api`) show the lyrics of what is playing, described under Lyrics.
+
 `persistPaths` is read-only output for an impermanence setup: the directories nixtune needs kept across a root wipe.
 
 `services.filebort.music.*` is the catalog's own set of options, on whichever machine keeps it: `enable`, `roots` (the directories the library is under), `cpu.percent` (10), `cpu.idlePercent` (100), `cpu.idleBelow` (5) and `cpu.idleFor` (120 seconds), `hours`, `maxReadMbps`, `rescanMinutes` (30), `analysis.enable` and `analysis.maxMinutes` (30), `api.enable`, `api.address` (`127.0.0.1`) and `api.port` (8611), `database.createLocally` (true), `database.url` and `database.environmentFile`, `fetch.command` and `fetch.intake`, `status.enable` (true), and `supplementaryGroups`. See The catalog.
@@ -1349,6 +1353,37 @@ nixtune is not a Music Assistant provider and is not folded into it. The two mee
 | Rooms in time with each other | through nixtune's group or zone | through nixtune's group or zone | zone receiver, or Music Assistant's AirPlay sync |
 
 Not built: the rooms as Sendspin players of Music Assistant's Sendspin server. Both sides speak Sendspin, and that would put nixtune rooms in sync with Music Assistant's other players with no AirPlay in between. It needs the room's player to accept a second server, pairing with Music Assistant, and the Conductor to treat that server like AirPlay when it wants the card.
+
+## ListenBrainz
+
+A room can tell ListenBrainz what it listened to. It is off unless you turn it on, and nothing is sent anywhere without a token of yours.
+
+```nix
+services.nixtune.listenbrainz = {
+  enable = true;
+  tokenFile = config.sops.secrets.listenbrainz-token.path;
+};
+```
+
+The file holds the user token from listenbrainz.org (Settings, User token) and nothing else. With sops, declare `sops.secrets.listenbrainz-token = { };` and put the token under that key in the host's secrets file. The service takes the file as a systemd credential, so the secret needs no owner or mode set for it.
+
+A listen is a song from the library heard for half its length or for four minutes, whichever is less, which is ListenBrainz's own rule. Heard means the time the room spent playing it. A pause does not count, the part a seek skipped does not count, and a song skipped before then is not sent. A song played twice is two listens. Radio stations are not sent, and neither is a file with no title or no artist in its tags. AirPlay and UPnP are not sent: there the phone or the computer is the player and does its own. MusicBrainz ids in the tags (recording, release, artists) are sent with the listen when the files have them, which is what filebort's renamer writes.
+
+With more than one room, turn it on in each with the same token. A room following another in a group or a zone sends nothing, so a song the whole house heard is one listen.
+
+Listens are kept in `/var/lib/nixtune-listenbrainz` until ListenBrainz has accepted them, so a room with no network sends them later with the time they happened. `journalctl -u nixtune-listenbrainz` says how many were sent, and says once when it is waiting and why.
+
+## Lyrics
+
+With `services.nixtune.lyrics.enable = true;` the page shows the lyrics of the track that is playing, under the track's facts beside the queue, on a screen wide enough to show that panel. A phone held upright does not show them.
+
+They come from LRCLIB (lrclib.net), a free database that needs no account. Where it has timed lyrics, six lines are shown around the one being sung and that line is marked; the position is the one the room hears. Where it has only plain lyrics, all of them are shown in a box that scrolls. An instrumental says so. A track LRCLIB does not have shows nothing.
+
+The player asks, not the page. A small process (`nixtune-lyrics.service`) watches what the room hears and looks up that song and the one after it, once, and keeps the answer in `/var/lib/nixtune/lyrics`; nginx serves that at `/lyrics`. So a song is looked up once for the house, phones on the page never talk to LRCLIB, and a wall display with no way out to the internet still shows lyrics. What leaves the house is one request a song the first time it plays: title, artist, album and length. A song with no lyrics there is asked about again after a week. Radio stations are never asked about, and neither is a file with no title or no artist in its tags.
+
+`journalctl -u nixtune-lyrics` names each song as it is kept or found missing. The first time a song is played its lyrics can take a few seconds to appear; the next song's are usually there before it starts.
+
+With more than one room, turn it on where you want lyrics shown. A room following another shows the lyrics only if the song's file is known to its own player, which it is for rooms sharing one library.
 
 ## First boot on wifi
 

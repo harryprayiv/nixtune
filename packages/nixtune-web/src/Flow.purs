@@ -52,6 +52,7 @@ import Browse (Axis, Browser, TagValue)
 import Caps (Caps, Preset)
 import Props as Props
 import Canon as Canon
+import Lrc as Lrc
 import Data.Array (length, null, snoc)
 import Data.Foldable (for_)
 import Data.Int (round)
@@ -291,6 +292,11 @@ data Msg
   -- Its answer about the files it was asked about, named by the
   -- question, or its silence.
   | FactsSaid String (Maybe (Array { file :: String, fact :: Canon.Fact }))
+  -- ---- the lyrics of what is playing (Lyrics) ----
+  -- What the player has for a file: nothing yet, its lyrics, or the
+  -- knowledge there are none. And a wait before asking once more.
+  | LyricsSaid String (Maybe (Maybe Lrc.Lyrics))
+  | LyricsAgain String
   -- ---- a long queue (Near) ----
   -- Which rows of the queue are on screen, first and last, and the
   -- height of the first, as read off the page.
@@ -448,6 +454,8 @@ data Command
   -- What the catalog knows of these files, the question named so its
   -- answer can be told from an older one's (FactsSaid).
   | AskAbout String (Array String) String
+  -- Read a file's lyrics from the player, at this URL (LyricsSaid).
+  | AskLyrics String String
   -- Read which rows of the queue are on screen (RowsSeen).
   | MeasureQueue
   -- Open a connection to MPD, the deck's socket, the YouTube helper's,
