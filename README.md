@@ -67,7 +67,7 @@ The page is then at `http://<host>/` for guests and `http://<host>/host` for the
 
 `ui.enable`, `ui.package`, `ui.port` (80), `ui.publicUrl` (what the QR code encodes), `ui.hostPath` (`/host`), `ui.albumArt` (true) and `ui.albumArtSize` (600 pixels on the long edge).
 
-`party.enable` and `party.vetoes` (3) turn on party mode, described under The page.
+`party.enable`, `party.vetoes` (3) and `party.requestsNext` (true) turn on party mode, described under The page.
 
 `youtube.enable`, `youtube.directory` (`_youtube`), `youtube.package` (yt-dlp), `youtube.artist` (`YouTube`), `youtube.maxMinutes` (20), `youtube.maxSize` (`300M`) and `youtube.maxPlaylistItems` (50) configure fetching from YouTube, described below.
 
@@ -1248,7 +1248,7 @@ The switches are shuffle, the loop button and Kissaten mode. The loop button is 
 
 **Radio** plays the stations declared in `radio.stations`. **Rooms**, with multiroom on, is the house as a mixing board: a strip for each room with its role, its fader and its timing, a master, the mixes that can be recalled, the buttons that group rooms, and the calibration (see Multiroom). **QR** shows the code for the guest page.
 
-**Party mode**, with `party.enable`, gives guests the queue, read only, with a vote against each track. When `party.vetoes` different guests have voted against a track it leaves the queue. The tally is an MPD sticker, so every browser sees the same count and nothing on the Pi keeps score. It is not a voting system: a guest who clears their browser storage can vote again.
+**Party mode**, with `party.enable`, gives guests the queue, read only, with a vote against each track. When `party.vetoes` different guests have voted against a track it leaves the queue. The tally is an MPD sticker, so every browser sees the same count and nothing on the Pi keeps score. It is not a voting system: a guest who clears their browser storage can vote again. With `party.requestsNext`, which is on unless you turn it off, a guest's track goes straight after the one playing and behind the requests already waiting, so requests are heard in the order they were asked for and your queue carries on after the last of them; at the end of a queue of thousands a request would never be heard. A track that is already coming up is not added twice, and the guest is told so. With random on, a place in the queue decides nothing, so a request is given a priority instead: it plays before the rest of the queue, though requests are then not in the order they were asked for, and an added folder gets the priority on its first track only. The host's own adds are not changed by any of this.
 
 ## The catalog
 

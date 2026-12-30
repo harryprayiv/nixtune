@@ -386,6 +386,7 @@ withCatalog st = st
       , publicUrl: "http://t/"
       , hostPath: "/host"
       , party: false
+      , requestsNext: false
       , vetoes: 3
       }
   }
@@ -1170,6 +1171,31 @@ cases =
       silent = step (FactsSaid "b.flac" Nothing) st
     in
       check "an answer about files since changed is dropped, and a silence is asked again next time" (not old.changed && silent.state.knownFor == "")
+  -- ---- party mode's requests (Party) ----
+  , let
+      party st = (withCatalog st) { caps = map (_ { party = true, requestsNext = true }) (withCatalog st).caps, role = Guest, nickname = "calm otter" }
+      q = Mpd.parseSongs (song 1 "a.flac" <> song 2 "b.flac" <> song 3 "c.flac" <> song 4 "d.flac")
+      at1 = (party host) { queue = q, status = host.status { state = Playing, song = Just 1 }, addedBy = [ Tuple "c.flac" "shy heron" ] }
+      first = step (PathAdded "x.flac") at1 { addedBy = [] }
+      behind = step (PathAdded "x.flac") at1
+      shuffled = step (PathAdded "x.flac") at1 { status = at1.status { random = true } }
+      twice = step (PathAdded "d.flac") at1
+      played = step (PathAdded "a.flac") at1
+      idle = step (PathAdded "x.flac") at1 { status = host.status }
+      hostAdd = step (PathAdded "x.flac") at1 { role = Host }
+      off = step (PathAdded "x.flac") at1 { caps = map (_ { requestsNext = false }) at1.caps }
+    in
+      check "in party mode a guest's request goes after the playing track and behind the requests waiting, with a priority when random is on, never twice, and nobody else's add changes"
+        ( lists first == [ [ "add \"x.flac\" 2" ] ]
+            && lists behind == [ [ "add \"x.flac\" 3" ] ]
+            && has "sticker set song \"x.flac\"" (sent behind)
+            && lists shuffled == [ [ "add \"x.flac\" 3", "prio 10 3:4" ] ]
+            && null (lists twice) && null (sent twice) && isJust twice.state.libNote
+            && lists played == [ [ "add \"a.flac\" 3" ] ]
+            && head (sent idle) == Just "add \"x.flac\"" && lists idle == [ [ "play" ] ]
+            && sent hostAdd == [ "add \"x.flac\"" ] && null (lists hostAdd)
+            && head (sent off) == Just "add \"x.flac\"" && null (lists off)
+        )
   -- ---- the lyrics of what is playing (Lyrics, Lrc) ----
   , let
       r = step (Answered RCurrent (song 2 "Music/A B/01 c#d?.flac")) (withLyrics host)

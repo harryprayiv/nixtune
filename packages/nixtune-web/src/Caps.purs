@@ -98,6 +98,9 @@ type Caps =
   -- vote is a sticker on the track's URI, so it is shared by every
   -- browser without anything on the player keeping score.
   , party :: Boolean
+  -- Whether a guest's add in party mode goes next, behind the requests
+  -- already waiting, and not to the end of the queue (Party).
+  , requestsNext :: Boolean
   , vetoes :: Int
   }
 

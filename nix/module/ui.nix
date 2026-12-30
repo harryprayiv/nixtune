@@ -107,6 +107,7 @@ let
       # Party mode and how many votes it takes to drop a track. Both are
       # build-time facts, like everything else here.
       party = cfg.party.enable;
+      requestsNext = cfg.party.requestsNext;
       vetoes = cfg.party.vetoes;
       publicUrl = cfg.ui.publicUrl;
       hostPath = cfg.ui.hostPath;
