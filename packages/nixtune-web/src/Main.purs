@@ -88,6 +88,7 @@ import Prelude
 
 import Browse (axisOrder, emptyBrowser)
 import Cache as Cache
+import Bucket as Bucket
 import Canon as Canon
 import Lrc as Lrc
 import Caps as Caps
@@ -128,6 +129,8 @@ import Rooms as Rooms
 import RowOps as RowOps
 import Types
   ( Action(..)
+  , asksKey
+  , boostsKey
   , Conn(..)
   , Divider(..)
   , M
@@ -211,6 +214,9 @@ perform = case _ of
         _ <- liftEffect (setInterval keepaliveMs (HS.notify listener Keepalive))
         void (H.subscribe emitter)
         drive (Core.Began { caps, role, nickname: nick, browser, props: table.shown, widths: table.widths, locked })
+        asks <- liftEffect (Bucket.restore asksKey)
+        boosts <- liftEffect (Bucket.restore boostsKey)
+        drive (Core.AllowancesRestored asks boosts)
         void (H.subscribe (HQE.eventListener (EventType "resize") (Window.toEventTarget win) (const (Just Measure))))
   Opened _ _ -> pure unit
   -- Only the socket the connection is actually using closing means the
@@ -440,6 +446,10 @@ perform = case _ of
   -- removal cannot take the wrong one, and clears the tally so the track
   -- does not arrive pre-vetoed if somebody queues it again.
   Veto uri songId -> drive (Core.Voted uri songId)
+  Boost uri songId -> do
+    t <- clockMs
+    drive (Core.ClockRead t)
+    drive (Core.Boosted uri songId)
   -- The search box (Browsing). Enter's own default, a form submitted,
   -- is stopped here, because only the event can stop it.
   SetQuery q -> drive (Core.QueryTyped q)
@@ -449,7 +459,10 @@ perform = case _ of
     drive Core.QueryEntered
   ClearQuery -> drive Core.QueryCleared
   PlayStation s -> drive (Core.StationPlayed s.url)
-  AddPath p -> drive (Core.PathAdded p)
+  AddPath p -> do
+    t <- clockMs
+    drive (Core.ClockRead t)
+    drive (Core.PathAdded p)
   PlayPath p -> drive (Core.PathPlayed p)
   PlayPos n -> drive (Core.RowPlayed n)
   DeletePos i -> drive (Core.RowRemoved i)
@@ -678,6 +691,9 @@ run = case _ of
       for_ (Array.find (\r -> r.name == name && r.serial == k.serial) w.wires.rooms) \r ->
         liftEffect (WS.sendString r.socket line)
   Core.SaveLock on -> liftEffect (Lock.save on)
+  Core.SaveAllowances asks boosts -> liftEffect do
+    Bucket.save asksKey asks
+    Bucket.save boostsKey boosts
   Core.SaveLayout -> map _.browser core >>= (liftEffect <<< Layout.save)
   Core.LoadPresets -> liftEffect Layout.restorePresets >>= \ps -> drive (Core.RoomPresetsRead ps)
   Core.SavePresets ps -> liftEffect (Layout.savePresets ps)

@@ -21,13 +21,15 @@ import Mpd as Mpd
 import Fader as Fader
 import Browse (Axis(..), TagValue, columnOf)
 import Album as Album
+import Bucket as Bucket
 import Canon as Canon
+import Party as Party
 import Lrc (Got(..))
 import Lrc as Lrc
 import Lyrics as Lyrics
 import Data.Array as Array
 import Rule as Rule
-import Data.Tuple (Tuple(..))
+import Data.Tuple (Tuple(..), fst)
 import Rooms (ballDelay, linkOf, parseStatus)
 import Rooms as Rooms
 import Types (Divider(..), Link, BarTab(..), BrowseMode(..), Conn(..), Dest(..), QueuePane(..), Req(..), Role(..), State, View(..), VoiceState(..), initial, roomLink)
@@ -387,6 +389,10 @@ withCatalog st = st
       , hostPath: "/host"
       , party: false
       , requestsNext: false
+      , requestLimit: 0
+      , requestRefill: 2
+      , boostLimit: 0
+      , boostRefill: 20
       , vetoes: 3
       }
   }
@@ -1196,6 +1202,58 @@ cases =
             && sent hostAdd == [ "add \"x.flac\"" ] && null (lists hostAdd)
             && head (sent off) == Just "add \"x.flac\"" && null (lists off)
         )
+  , let
+      party st = (withCatalog st) { caps = map (_ { party = true, requestsNext = true, requestLimit = 2, requestRefill = 2, boostLimit = 1, boostRefill = 20 }) (withCatalog st).caps, role = Guest, nickname = "calm otter" }
+      q = Mpd.parseSongs (song 1 "a.flac" <> song 2 "b.flac" <> song 3 "c.flac" <> song 4 "d.flac")
+      st0 = (party host) { queue = q, status = host.status { state = Playing, song = Just 0 }, nowMs = 1000000.0 }
+      one = step (PathAdded "x.flac") st0
+      two = step (PathAdded "y.flac") one.state
+      three = step (PathAdded "z.flac") two.state
+      later' = step (PathAdded "z.flac") two.state { nowMs = 1000000.0 + 120000.0 }
+      dup = step (PathAdded "d.flac") st0
+      saved r = catMaybes (map (case _ of
+        SaveAllowances a _ -> Just a.left
+        _ -> Nothing) r.commands)
+    in
+      check "a guest's requests come out of an allowance that is kept, a request refused or not made costs nothing, and one comes back with time"
+        ( saved one == [ 1.0 ] && saved two == [ 0.0 ]
+            && null (sent three) && null (lists three) && null (saved three) && isJust three.state.libNote
+            && lists later' == [ [ "add \"z.flac\" 1" ] ] && saved later' == [ 0.0 ]
+            && null (saved dup) && dup.state.asks == st0.asks
+        )
+  , let
+      party st = (withCatalog st) { caps = map (_ { party = true, requestsNext = true, boostLimit = 1, boostRefill = 20 }) (withCatalog st).caps, role = Guest, nickname = "calm otter" }
+      st0 = (party host) { status = host.status { state = Playing, song = Just 0 }, nowMs = 1000000.0 }
+      first = step (Boosted "c.flac" 3) st0
+      again = step (Boosted "d.flac" 4) first.state
+      shuffled = step (Boosted "c.flac" 3) st0 { status = st0.status { random = true } }
+      refilled = step (Boosted "d.flac" 4) first.state { nowMs = 1000000.0 + 1200000.0 }
+      off = step (Boosted "c.flac" 3) st0 { caps = map (_ { boostLimit = 0 }) st0.caps }
+      asHost = step (Boosted "c.flac" 3) st0 { role = Host }
+    in
+      check "a boost moves the track to play next by its id, signs it, takes the higher priority when random is on, and there is one until it comes back"
+        ( lists first == [ [ "moveid 3 +0" ] ]
+            && has "sticker set song \"c.flac\"" (sent first)
+            && map fst first.state.addedBy == [ "c.flac" ]
+            && null (lists again) && null (sent again) && isJust again.state.error
+            && lists shuffled == [ [ "moveid 3 +0", "prioid 20 3" ] ]
+            && lists refilled == [ [ "moveid 4 +0" ] ]
+            && null (lists off) && null (sent off)
+            && null (lists asHost) && null (sent asHost)
+        )
+  , check "an allowance gives back one go every so many minutes up to its limit, and nothing for a clock gone backwards"
+      ( Bucket.available 10 2 0.0 Bucket.full == 10.0
+          && map _.left (Bucket.spend 10 2 0.0 Bucket.full) == Just 9.0
+          && Bucket.available 10 2 120000.0 { left: 0.0, at: 0.0 } == 1.0
+          && Bucket.available 10 2 9.0e9 { left: 0.0, at: 0.0 } == 10.0
+          && Bucket.available 10 2 0.0 { left: 3.0, at: 500000.0 } == 3.0
+          && isNothing (Bucket.spend 1 20 60000.0 { left: 0.0, at: 0.0 })
+          && Bucket.waitMs 1 20 60000.0 { left: 0.0, at: 0.0 } == 1140000.0
+          && Bucket.waitMs 1 20 0.0 Bucket.full == 0.0
+          && (Bucket.decode (Bucket.encode { left: 2.5, at: 1798650000000.0 })) == Just { left: 2.5, at: 1798650000000.0 }
+          && isNothing (Bucket.decode "junk") && isNothing (Bucket.decode "-1.0 5.0")
+          && Party.minutes 1.0 == "1 minute" && Party.minutes 61000.0 == "2 minutes"
+      )
   -- ---- the lyrics of what is playing (Lyrics, Lrc) ----
   , let
       r = step (Answered RCurrent (song 2 "Music/A B/01 c#d?.flac")) (withLyrics host)

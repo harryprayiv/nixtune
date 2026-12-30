@@ -15,6 +15,7 @@ module Deeds
   , pathPlayed
   , rowPlayed
   , pathAdded
+  , boosted
   , rowRemoved
   , clearPressed
   , clearDue
@@ -66,8 +67,9 @@ import Data.Maybe (Maybe(..), fromMaybe, isJust)
 import Data.Number as Number
 import Data.String (joinWith)
 import Data.Tuple (Tuple(..))
+import Bucket as Bucket
 import Party as Party
-import Flow (Command(..), Flow, Msg(..), change, emit, later, send, sendList, showMode, soft, toDeck, touchPlaylist, touchQueue)
+import Flow (Command(..), Flow, Msg(..), change, emit, fault, later, send, sendList, showMode, soft, toDeck, touchPlaylist, touchQueue)
 import Fader as Fader
 import Glides (nextGlide)
 import Loop as Loop
@@ -111,23 +113,51 @@ pathAdded p = do
     -- already waiting (Party), and not a second time.
     request = if Party.requestsNext st then Party.place st else Nothing
     twice = isJust request && Party.comingUp st p
-  case st.dest, request of
-    -- Host only: a guest has no "Add to" select and no playlists.
-    ToPlaylist n, _ | st.role == Host -> do
-      fire ("playlistadd " <> Mpd.quote n <> " " <> Mpd.quote p)
-      change _ { libNote = Just ("Added " <> Mpd.basename p <> " to the playlist " <> n <> ".") }
-    _, Just at
-      | twice -> change _ { libNote = Just (Mpd.basename p <> " is already coming up.") }
-      | otherwise -> sendList Cmd (Party.commands st p at)
-    _, Nothing -> fire ("add " <> Mpd.quote p)
-  when (st.role == Guest && not twice) do
-    -- Attribution, on the file itself. For a folder MPD has no single
-    -- URI to sticker, so a folder appended by a guest is unattributed.
-    fire ("sticker set song " <> Mpd.quote p <> " " <> stickerName <> " " <> Mpd.quote st.nickname)
-    change \s -> s { addedBy = (Tuple p st.nickname) : s.addedBy }
-    -- The one transport command a guest can cause: a silent player
-    -- starts when a guest adds something to it.
-    when (st.status.state == Stopped) (soft [ "play" ])
+    -- And comes out of this browser's allowance, where the host sets
+    -- one. A request that is not made costs nothing.
+    wait = Party.askWait st
+    spent = do
+      c <- st.caps
+      if Party.limited st then Bucket.spend c.requestLimit c.requestRefill st.nowMs st.asks else Nothing
+  if twice then change _ { libNote = Just (Mpd.basename p <> " is already coming up.") }
+  else if wait > 0.0 then change _ { libNote = Just ("You can ask for another track in " <> Party.minutes wait <> ".") }
+  else do
+    case st.dest, request of
+      -- Host only: a guest has no "Add to" select and no playlists.
+      ToPlaylist n, _ | st.role == Host -> do
+        fire ("playlistadd " <> Mpd.quote n <> " " <> Mpd.quote p)
+        change _ { libNote = Just ("Added " <> Mpd.basename p <> " to the playlist " <> n <> ".") }
+      _, Just at -> sendList Cmd (Party.commands st p at)
+      _, Nothing -> fire ("add " <> Mpd.quote p)
+    for_ spent \left -> do
+      change _ { asks = left }
+      emit (SaveAllowances left st.boosts)
+    when (st.role == Guest) do
+      -- Attribution, on the file itself. For a folder MPD has no single
+      -- URI to sticker, so a folder appended by a guest is unattributed.
+      fire ("sticker set song " <> Mpd.quote p <> " " <> stickerName <> " " <> Mpd.quote st.nickname)
+      change \s -> s { addedBy = (Tuple p st.nickname) : s.addedBy }
+      -- The one transport command a guest can cause: a silent player
+      -- starts when a guest adds something to it.
+      when (st.status.state == Stopped) (soft [ "play" ])
+
+-- | A guest's boost of a queued track: it plays next. It comes out of
+-- | this browser's boosts; with none left the guest is told how long
+-- | until there is one. The track is signed as that guest's request, so
+-- | requests made after it go behind it and not in front (Party.place).
+boosted :: String -> Int -> Flow Unit
+boosted file id = do
+  st <- gets _.state
+  when (Party.boostOn st) do
+    let wait = Party.boostWait st
+    if wait > 0.0 then fault ("You can boost another track in " <> Party.minutes wait <> ".")
+    else case st.caps >>= \c -> Bucket.spend c.boostLimit c.boostRefill st.nowMs st.boosts of
+      Nothing -> pure unit
+      Just left -> do
+        sendList Cmd (Party.boostCommands st id)
+        fire ("sticker set song " <> Mpd.quote file <> " " <> stickerName <> " " <> Mpd.quote st.nickname)
+        change \s -> s { boosts = left, addedBy = (Tuple file st.nickname) : filter (\(Tuple u _) -> u /= file) s.addedBy }
+        emit (SaveAllowances st.asks left)
 
 -- | A row of the queue removed, by its index on the page. The row
 -- | leaves the page at once and MPD is told to delete that song by its

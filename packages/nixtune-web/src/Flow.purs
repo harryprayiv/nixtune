@@ -51,6 +51,7 @@ import Control.Monad.State (State, gets, modify_)
 import Browse (Axis, Browser, TagValue)
 import Caps (Caps, Preset)
 import Props as Props
+import Bucket (Bucket)
 import Canon as Canon
 import Lrc as Lrc
 import Data.Array (length, null, snoc)
@@ -110,6 +111,12 @@ data Msg
   | ClearDue Int
   -- A vote against a track: its file, and its song id if it is playing.
   | Voted String (Maybe Int)
+  -- ---- party mode's allowances (Party) ----
+  -- The time, read just before a request or a boost. What this browser
+  -- kept of its allowances. A queued track boosted: its file and id.
+  | ClockRead Number
+  | AllowancesRestored Bucket Bucket
+  | Boosted String Int
   -- The loop button pressed (Loop).
   | LoopStepped
   -- Kissaten mode's crossfade put on a stop; the glide stepped on. The
@@ -475,6 +482,8 @@ data Command
   | AskClock String
   -- Keep the lock between visits (the browser's store).
   | SaveLock Boolean
+  -- Keep what is left of this browser's requests and boosts.
+  | SaveAllowances Bucket Bucket
   -- Write the library's arrangement, or the track table's, to the
   -- browser's store, as the state now has it.
   | SaveLayout

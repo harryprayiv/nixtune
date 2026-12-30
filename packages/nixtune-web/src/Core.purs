@@ -49,7 +49,7 @@ import Prelude
 
 import Browsing as Browsing
 import Builder as Builder
-import Control.Monad.State (execState, gets)
+import Control.Monad.State (execState, gets, modify_)
 import Data.Maybe (Maybe(..))
 import Deeds as Deeds
 import Facts as Facts
@@ -206,6 +206,9 @@ rule = case _ of
   FactsSaid sign got -> Facts.said sign got
   LyricsSaid file got -> Lyrics.said file got
   LyricsAgain file -> Lyrics.again file
+  ClockRead t -> modify_ \r -> r { state = r.state { nowMs = t } }
+  AllowancesRestored asks boosts -> change _ { asks = asks, boosts = boosts }
+  Boosted file id -> Deeds.boosted file id
   RowsSeen first last height -> Near.rowsSeen first last height
   Began s -> Arranging.began s
   ColGrabbed axis x -> Arranging.colGrabbed axis x
