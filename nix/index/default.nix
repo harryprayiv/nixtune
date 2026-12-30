@@ -205,6 +205,10 @@ in
       unitConfig.RequiresMountsFor = [ cfg.musicDirectory ];
       serviceConfig = {
         ExecStartPre = "${pkgs.coreutils}/bin/mkdir -p ${stateDir}/playlists";
+        # MPD says READY once its sockets are bound. Until then the unit
+        # is still starting, so the rescan, ordered after it, does not
+        # ask a socket that is not there yet.
+        Type = "notify";
         ExecStart = "${lib.getExe pkgs.mpd} --no-daemon ${conf}";
         Restart = "always";
         RestartSec = 5;

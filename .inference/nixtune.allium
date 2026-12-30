@@ -2448,11 +2448,23 @@ rule LibraryMounts {
 
 rule IndexScans {
     when: IndexRescanTimerFires(index) or IndexStartsWithNoDatabase(index)
+    requires: Listening(index)
     ensures: index.database = EntriesUnder(index.music_directory)
 
     @guidance
         -- Ten minutes after boot and on index.rescan (daily), asked
         -- for over the index's own unix socket.
+        -- Listening is not "the process exists". The index's unit is
+        -- Type=notify: systemd counts it started when MPD says READY,
+        -- which it does once its sockets are bound, and the rescan,
+        -- ordered after it, waits for that. Seen 2026-12-30 on blade:
+        -- with the unit a plain service, a deploy more than ten minutes
+        -- after boot started the index and the overdue rescan
+        -- together, the rescan asked before the socket existed and
+        -- failed ("nixtune-index-rescan.service failed"). Measured
+        -- with MPD 0.23.14: asked 7 ms after exec, "No such file or
+        -- directory"; READY came at 474 ms and the same ask then
+        -- worked.
 }
 
 rule RoomAsksTheIndexToScan {
