@@ -32,6 +32,45 @@
 -- track's natural end itself, and MPD's crossfade is held at 0. The deck
 -- tells the pages what the room hears, sound by sound (voices).
 --
+-- ADDED 2026-12-30: THE ROOM'S PORT. The Conductor listens a second time,
+-- on mpd.roomPort, for clients that want the room and not this machine's
+-- MPD: Home Assistant, Music Assistant, an MPD app. While the room plays
+-- its own queue both ports answer alike. While it follows another room
+-- (nixtune-multiroom.allium M24), a client at the room's port is
+-- connected to the Conductor of that room, on that room's mpd.port:
+-- status, currentsong, the queue and every transport command are that
+-- room's, which is the group's. The level is this room's own there
+-- always: setvol, volume, getvol, nixtune_fade, nixtune_mute and
+-- nixtune_unmute are answered here, the volume line of a status is this
+-- room's level, an idle is also woken with "mixer" when this room's
+-- level changes, and a command list that holds a level command is
+-- refused, since a list is one request to one room. nixtune_follow
+-- HOST:PORT and nixtune_follow off, the Conductor's own and taken at the
+-- first port only, say whom the room follows; when that changes every
+-- client at the room's port is disconnected (both directions shut), so
+-- each finds the right room when it connects again, and a connection
+-- being set up at that instant is either listed in time to be ended or
+-- reads the new room. nixtune_yield, nixtune_group and nixtune_follow are
+-- refused at the room's port in either state. A followed room that
+-- cannot be reached ends the client's connection.
+-- The far end is the followed room's FIRST port and never its room's
+-- port, so two rooms that each name the other cannot pass a client back
+-- and forth.
+-- Tried 2026-12-30: 11 cases with two pretend rooms over loopback
+-- (test/RoomDoorSpec.hs), in a suite of 169; and two built decks in
+-- front of two real MPDs (0.23), driven through python-mpd2 3.1.1, the
+-- client library Music Assistant's MPD provider is written on, with a
+-- command connection and an idle connection as that provider keeps: 24
+-- checks, run twice. The level was not exercised in that second
+-- arrangement, which has no card. NOT TRIED: on a player, against Home
+-- Assistant, or against a Music Assistant server.
+-- KNOWN: a client that replaces the queue at the room's port of a
+-- following room replaces the followed room's queue. A deck that
+-- restarts by itself while the room follows is told nothing until the
+-- room next changes whom it follows, and answers for its own MPD
+-- meanwhile; the coordinator says it once when it starts and after
+-- that only on a change.
+--
 -- REVISED 2026-11-30 (decision 48): THE CARD IS THE CONDUCTOR'S TO GIVE.
 -- Something else that wants the card (AirPlay) asks the Conductor for it
 -- (rule Yield) and gets it with a hard cut, no fade of any length: on the kitchen Pi the

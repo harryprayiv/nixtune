@@ -87,6 +87,7 @@ test-suite deck-tests
     MpdLinkSpec
     MuteSpec
     RequestsSpec
+    RoomDoorSpec
     StreamOutSpec
     TranslateSpec
     World
