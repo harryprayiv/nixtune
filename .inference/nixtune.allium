@@ -2454,6 +2454,12 @@ rule IndexScans {
     @guidance
         -- Ten minutes after boot and on index.rescan (daily), asked
         -- for over the index's own unix socket.
+        -- A walk cut off by a stop is not started again by the start
+        -- that follows: the index comes back with what it had and
+        -- waits for the timer. Seen on blade 2026-12-30: 20,376 of
+        -- about 90,500 tracks after a deploy and a reboot, no walk
+        -- running, until the ten minutes were up. First walk: about
+        -- 1,500 tracks a minute there, behind the catalog.
         -- Listening is not "the process exists". The index's unit is
         -- Type=notify: systemd counts it started when MPD says READY,
         -- which it does once its sockets are bound, and the rescan,
@@ -2540,9 +2546,16 @@ rule RoomWithAnIndexNeverScans {
         -- tags and keeps nothing.
         -- WHY THIS EXISTS. Seen 2026-12-30: the kitchen, on wifi, held
         -- 46,198 of the library's 90,528 tracks. Its timer started a
-        -- walk two minutes after every boot, MPD saves nothing until a
-        -- walk ends, and the room was rebooted several times that day,
-        -- so each walk was lost. The page queues by the catalog's
+        -- walk two minutes after every boot and the room was rebooted
+        -- several times that day, so no walk reached the end.
+        -- CORRECTED the same day: "MPD saves nothing until a walk ends"
+        -- stood here and is wrong for a clean stop. On blade (MPD
+        -- 0.24.20) the index was stopped by a deploy 13 minutes into
+        -- its first walk and came back with the 20,376 tracks it had
+        -- read, its database stamped with the second it was stopped.
+        -- What a room lost was at most the walk cut off by a power
+        -- cycle; why the kitchen stood at about half is not explained
+        -- by this and was never found. The page queues by the catalog's
         -- paths, and MPD answered "No such directory" for the missing
         -- half.
 }

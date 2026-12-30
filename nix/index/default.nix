@@ -89,6 +89,7 @@ let
     default_permissions "${if cfg.roomsMayScan then "read,control" else "read"}"
     local_permissions "read,add,control,admin"
     auto_update "no"
+    zeroconf_enabled "no"
     max_output_buffer_size "${toString cfg.maxOutputBuffer}"
     audio_output {
       type "null"
