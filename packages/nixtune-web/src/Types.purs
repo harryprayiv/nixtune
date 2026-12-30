@@ -1170,7 +1170,7 @@ morphDefaultMs = 700
 -- | are closer together at the short end, where a quarter of a second
 -- | is heard, and further apart at the long end, where it is not.
 kissFades :: Array Int
-kissFades = [ 500, 750, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000, 10000, 12000 ]
+kissFades = [ 500, 750, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000, 10000, 12000, 16000, 18000, 20000, 25000, 30000, 40000, 50000 ]
 
 -- | The stop a crossfade time is on: the last stop not above it.
 kissStop :: Int -> Int
