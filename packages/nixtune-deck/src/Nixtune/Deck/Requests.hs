@@ -130,7 +130,7 @@ fadeLeast = 500
 
 -- | The longest Kissaten crossfade, in milliseconds.
 fadeMost :: Int
-fadeMost = 12000
+fadeMost = 60000
 
 -- | The longest timed change of level a client may ask for, in
 -- milliseconds: ten minutes.
