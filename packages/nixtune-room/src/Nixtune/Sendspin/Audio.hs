@@ -17,6 +17,7 @@ module Nixtune.Sendspin.Audio
   , Timeline (..)
   , timelineEnd
   , stamp
+  , restartLate
   , sendAhead
   , minimumSendAhead
   , Outstanding
@@ -197,6 +198,19 @@ stamp rate ahead now n current = (ts, t {tlFrames = tlFrames t + n})
       Just c | timelineEnd rate c >= now + ahead - slack -> c
       _ -> fresh
     ts = timelineEnd rate t
+
+-- | Whether 'stamp' would abandon the timeline there is and start it
+-- again, and if so by how many microseconds the next chunk came after
+-- the latest moment the timeline could have gone on from. Nothing when
+-- there is no timeline yet, and when the one there is goes on. It
+-- decides nothing: 'stamp' does, by the same test, and this is for the
+-- journal.
+restartLate :: Int -> Int64 -> Int64 -> Maybe Timeline -> Maybe Int64
+restartLate rate ahead now current = case current of
+  Just c | timelineEnd rate c < now + ahead - slack -> Just (now + ahead - slack - timelineEnd rate c)
+  _ -> Nothing
+  where
+    slack = min 50000 (ahead `div` 2)
 
 -- | Never less than this, so a player reporting no buffer still gets the
 -- chunk before its time.

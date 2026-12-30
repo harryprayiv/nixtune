@@ -84,6 +84,9 @@ data Env = Env
   , rendering :: TVar Bool
   -- ^ Whether the stream carries the renderer's sound: what the room's
   -- own stream delivers meanwhile is read and not sent.
+  , restarts :: TVar (Int64, Int)
+  -- ^ For the journal only: when a restart of the timeline was last
+  -- journalled, and how many have gone unjournalled since.
   }
 
 fmt :: Env -> StreamFormat
@@ -122,6 +125,7 @@ start logTo c postEvent = do
       <*> newTVarIO Map.empty
       <*> newTVarIO Nothing
       <*> newTVarIO False
+      <*> newTVarIO (0, 0)
   logTo ("sendspin server " <> sid <> ", spec " <> specCommit)
   void (forkIO (fifoLoop env))
   void (forkIO (clickLoop env))
@@ -455,13 +459,33 @@ emitWith env box least raw = do
   formats <- nub . mapMaybe csFormat <$> mapM (readTVarIO . pcState) streaming
   payloads <- Map.fromList <$> traverse (\pf -> (pf,) <$> evaluate (pack box f pf raw)) formats
   let dur = framesDuration (sRate f) frames
-  dropped <- atomically $ do
+  (dropped, restarted) <- atomically $ do
     timings <- mapMaybe csPlayer <$> mapM (readTVar . pcState) streaming
     tl <- readTVar (timeline env)
     let ahead = max least (sendAhead [(minBufferMs t, outputDelayMs t) | t <- timings])
         (ts, tl') = stamp (sRate f) ahead now frames tl
     writeTVar (timeline env) (Just tl')
-    concat <$> traverse (queue ts dur payloads) pcs
+    -- For the journal: whether that was the timeline starting again
+    -- under players that are playing, and how late the chunk was. At
+    -- most one line a second; the rest are counted into the next.
+    told <- case restartLate (sRate f) ahead now tl of
+      Just late | not (null streaming) -> do
+        (lastAt, held) <- readTVar (restarts env)
+        if now - lastAt >= 1000000
+          then writeTVar (restarts env) (now, 0) >> pure (Just (late, ahead, held))
+          else writeTVar (restarts env) (lastAt, held + 1) >> pure Nothing
+      _ -> pure Nothing
+    out <- concat <$> traverse (queue ts dur payloads) pcs
+    pure (out, told)
+  forM_ restarted $ \(late, ahead, held) ->
+    say env $
+      "the stream's timeline started again: a chunk came "
+        <> Text.pack (show (late `div` 1000 + 50))
+        <> " ms after its time (50 ms is allowed), send-ahead "
+        <> Text.pack (show (ahead `div` 1000))
+        <> " ms"
+        <> (if held > 0 then ", and " <> Text.pack (show held) <> " more restarts in the second before" else "")
+        <> ". Every player hears a gap and finds its place again by itself"
   forM_ dropped $ \r -> say env (roomNameText r <> "'s player is a second behind; a chunk was dropped")
   where
     queue ts dur payloads pc = do

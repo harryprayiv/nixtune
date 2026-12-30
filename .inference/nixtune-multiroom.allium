@@ -681,6 +681,38 @@
 --       follower is covered by the same rule, since its intent is to
 --       follow. Not in a VM rehearsal: the VM rooms have no deck.
 --
+--   M25. Tried and taken out the same afternoon (2026-12-30): a
+--      send-ahead that followed each room's link. The leader timed a
+--      round trip a second to each player and raised the group's
+--      send-ahead to cover the worst. The measuring worked on the rooms
+--      (the lab journalled 290, 321, 525 and 644 ms round trips to the
+--      kitchen on wifi). The raising did harm: each rise restarted the
+--      timeline under players that were playing, seven times in twelve
+--      minutes, and after each one BOTH players, the leader's own on
+--      loopback included, logged "Sync error 5xx ms too large;
+--      scheduling reanchor" at moments of their own (15:39:58 on the
+--      kitchen, 15:40:04 on the lab), so the rooms were hundreds of
+--      milliseconds apart in between. RULE LEARNED: nothing may move a
+--      timeline that is playing. A send-ahead may only be chosen when a
+--      stream starts.
+--
+--   M26. The server says when its timeline starts again (2026-12-30).
+--      A journal line and nothing else: what is sent is unchanged. When
+--      a chunk arrives so late that 'stamp' abandons the timeline
+--      (timelineEnd < now + send-ahead - slack, slack 50 ms) while at
+--      least one player is streaming, the server journals how many
+--      milliseconds after its time the chunk came and the send-ahead in
+--      force, at most one line a second with the count of those held
+--      back. WHY: on the rooms, players re-anchor after every move of
+--      the timeline, and three things move it: the delay control, a
+--      change of send-ahead, and the leader's deck delivering a block
+--      more than 50 ms late. The third was never journalled, so whether
+--      it happens (for one, during an 8 second crossfade) could not be
+--      told. Audio.restartLate (pure, the same test as stamp),
+--      Server.emitWith. Tried: restartLate against stamp on fixed cases
+--      and as a property over send-aheads and gaps; 207 pass, no
+--      warnings (GHC 9.4.7). NOT TRIED: on a room.
+--
 -- ============================================================================
 -- MODULE OPTIONS (services.nixtune.multiroom.*, nix/module/multiroom.nix)
 -- ============================================================================

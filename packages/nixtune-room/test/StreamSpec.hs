@@ -145,6 +145,23 @@ spec = do
       let (_, t1) = stamp 44100 300000 1000000 882 Nothing
           (ts, _) = stamp 44100 300000 9000000 882 (Just t1)
       ts `shouldBe` 9300000
+    it "says for the journal when the timeline starts again, and how late the chunk was" $ do
+      let (_, t1) = stamp 48000 200000 1000000 960 Nothing
+      -- On time, and up to 50 ms late: the timeline goes on.
+      restartLate 48000 200000 1020000 (Just t1) `shouldBe` Nothing
+      restartLate 48000 200000 1070000 (Just t1) `shouldBe` Nothing
+      -- 80 ms late: it starts again, 30 ms past what is allowed.
+      restartLate 48000 200000 1100000 (Just t1) `shouldBe` Just 30000
+      -- No timeline yet is a start, not a restart.
+      restartLate 48000 200000 1000000 Nothing `shouldBe` Nothing
+    it "says so exactly when the stamp does start again" $
+      property $ \(NonNegative gap) (Positive ahead) ->
+        let a = 100000 + (ahead `mod` 2000000)
+            (_, t1) = stamp 48000 a 1000000 960 Nothing
+            now = 1000000 + (gap `mod` 3000000)
+            (_, t2) = stamp 48000 a now 960 (Just t1)
+            startedAgain = tlBase t2 /= tlBase t1
+         in (restartLate 48000 a now (Just t1) /= Nothing) === startedAgain
     it "gives every player at least its buffer plus its output delay" $ do
       sendAhead [(250, 0), (100, 400)] `shouldBe` 500000
       sendAhead [] `shouldBe` minimumSendAhead
