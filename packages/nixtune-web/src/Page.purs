@@ -27,6 +27,7 @@ import Mpd as Mpd
 import Near as Near
 import LyricsView (lyrics)
 import NowView (nowInfo)
+import Party as Party
 import Player (playerBar, qualityBadges, record, seekRow)
 import PlaylistView as PlaylistView
 import Reorder (drawn, lifted, rowRef, rowStyle)
@@ -366,6 +367,7 @@ queueView st = case st.role, st.pane of
           <> RowView.sound st (if i > 0 then Array.index st.queue (i - 1) else Nothing) s
           <> [ gradeBadge s, HH.span [ cls "time" ] [ HH.text (if s.duration > 0.0 then Mpd.clock s.duration else "") ] ]
           <> (if partyOn st then [ vetoButton st s ] else [])
+          <> boostButton st i s
           <>
             ( if st.role == Host then
                 [ HH.button [ cls "ghost icon-btn", HP.title "Remove from the queue", HE.onClick \_ -> DeletePos i ] [ iconSized "sm" "x" ]
@@ -485,6 +487,21 @@ vetoButton st s =
   title =
     if mine then "You voted against this: " <> show cast <> " of " <> show limit
     else "Vote against this track"
+
+-- | A guest's boost, on a track that is waiting to be played: it plays
+-- | next (Party). Drawn only where the host allows boosts, and not on the
+-- | track playing or on those already played.
+boostButton :: forall m. State -> Int -> Mpd.Song -> Array (H.ComponentHTML Action () m)
+boostButton st i s = case s.id, st.status.song of
+  Just id, Just cur | Party.boostOn st && i > cur ->
+    [ HH.button
+        [ cls "veto boost"
+        , HP.title "Play this next. One boost at a time; another comes back after a while."
+        , HE.onClick \_ -> Boost s.file id
+        ]
+        [ HH.span_ [ HH.text "Next" ] ]
+    ]
+  _, _ -> []
 
 radioView :: forall m. Array Station -> Array (H.ComponentHTML Action () m)
 radioView stations =
