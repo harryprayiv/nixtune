@@ -64,6 +64,32 @@
 -- checks, run twice. The level was not exercised in that second
 -- arrangement, which has no card. NOT TRIED: on a player, against Home
 -- Assistant, or against a Music Assistant server.
+-- FOUND ON THE ROOMS, 2026-12-30: with the kitchen following the lab,
+-- every client at the kitchen's room's port was closed at once. The
+-- deck connected to the first address the followed room's name
+-- resolved to and to no other, and the Conductor listens on IPv4 only,
+-- so on a network that also gives out IPv6 addresses the one address
+-- tried can be the one nothing listens on; a followed room without
+-- mpd.exposeOnLan fails the same way. The deck now tries every address
+-- of a host, IPv4 first, and journals which room could not be reached
+-- when it turns a client away. 172 examples with the three cases added
+-- for it. Which of the two causes it was on the rooms is not yet known.
+-- FOUND IN HARRY'S BUILD, 2026-12-30: the room's port's idle case hung
+-- the deck's test suite, and the new test file warned eleven times
+-- under a newer GHC than the one it was written with (names that
+-- shadow hspec's before and after, and Prelude's head). The hang was
+-- the test's pretend MPD, not the Conductor: it started a second
+-- reader for each idle and left it reading after a woken idle, so the
+-- next line on that connection went to whichever reader got there
+-- first. The pretend MPD now has one reader for each connection, every
+-- case in that file fails after ten seconds instead of waiting, and
+-- the names are changed. The same file's cases ran 40 times in a row
+-- afterwards, 0.6 s each; the deck's suite is 172 examples in 8 s.
+-- Three names in older tests that warned the same way were changed
+-- with them (GroupSpec, EngineSpec; in nixtune-room CoordinatorSpec
+-- and StreamSpec, and one head in StreamSpec). Both packages compile,
+-- tests included, with no warning under GHC 9.4.7; a newer GHC's
+-- warnings can only be looked for by eye here.
 -- KNOWN: a client that replaces the queue at the room's port of a
 -- following room replaces the followed room's queue. A deck that
 -- restarts by itself while the room follows is told nothing until the
