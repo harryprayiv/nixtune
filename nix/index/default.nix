@@ -46,6 +46,38 @@
 # writes into the library turns up at the next rescan here.
 #
 # ============================================================================
+# HOW FAR IT HAS GOT
+# ============================================================================
+#
+# Once a minute (status.every) a small unit asks the index, over its own
+# socket, what it holds and whether it is walking, and writes the answers
+# to status.file in Prometheus's text format: the series nixtune_index_*.
+# Add status.directory to the node exporter's textfile directories
+# (--collector.textfile.directory) and they are in Prometheus.
+#
+#   nixtune_index_up                            1 if the index answered
+#   nixtune_index_written_timestamp_seconds     when the file was written
+#   nixtune_index_walking                       1 while it walks the library
+#   nixtune_index_tracks                        tracks the database lists now
+#   nixtune_index_stats{what="songs"}           MPD's own counts, also for
+#                                               "albums" and "artists"
+#   nixtune_index_db_update_timestamp_seconds   when the database last changed
+#   nixtune_index_db_playtime_seconds           the length of all of it
+#   nixtune_index_uptime_seconds                how long the index has run
+#
+# Two counts of tracks, because MPD works its `stats` out when a walk ends
+# and holds them until the next one does. nixtune_index_tracks is counted
+# from `listall`, which answers from the database as it is, so it is the one
+# that moves during a walk. Measured with MPD 0.23.14 on a walk from 2,000
+# tracks to 42,000: tracks read 2,039, 6,891, 13,671, 22,663, 33,483 and
+# 42,000 at looks 1.5 s apart, and stats said 2,000 until the walk ended.
+#
+# When the index does not answer, the file has up 0 and when it was
+# written, and nothing else: a count from before it stopped is not shown as
+# the count now. The unit only reads. It asks for no walk and changes
+# nothing in the database.
+#
+# ============================================================================
 # WHEN THIS MACHINE IS OFF
 # ============================================================================
 #
@@ -105,6 +137,109 @@ let
     )}
   '';
   mpc = "${lib.getExe pkgs.mpc} --host ${socket}";
+
+  # Asks the index what it holds and writes it down for Prometheus. See
+  # "How far it has got" above for the series.
+  #
+  # One connection, and each reply is read to its closing "OK" before the
+  # next question is sent. Not `printf 'listall\nclose\n' | nc`: MPD drops
+  # whatever of a reply it has not yet sent when it reads `close`, and a
+  # long listing came back cut short that way (455 of 2,000 tracks, every
+  # time, with MPD 0.23.14).
+  writeStatus = pkgs.writeShellApplication {
+    name = "nixtune-index-status";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.netcat-openbsd
+    ];
+    text = ''
+      socket="$1"
+      out="$2"
+      tmp="$out.tmp"
+
+      up=0
+      walking=0
+      tracks=0
+      declare -A said=()
+
+      # One reply: lines up to "OK". A refusal is one line that starts "ACK".
+      # "key: value" lines are kept in said; "file: " lines are counted.
+      files=0
+      reply() {
+        local line
+        files=0
+        while IFS= read -r -t 120 -u "$from" line; do
+          case "$line" in
+            OK) return 0 ;;
+            ACK*) return 1 ;;
+            "file: "*) files=$((files + 1)) ;;
+            *": "*) said["''${line%%: *}"]="''${line#*: }" ;;
+          esac
+        done
+        return 1
+      }
+
+      if [ -S "$socket" ]; then
+        coproc MPD { exec nc -U "$socket" 2>/dev/null; }
+        from="''${MPD[0]}"
+        to="''${MPD[1]}"
+        pid="$MPD_PID"
+
+        hello=""
+        if IFS= read -r -t 20 -u "$from" hello && [[ "$hello" == "OK MPD "* ]]; then
+          if printf 'stats\n' 1>&"$to" && reply && printf 'status\n' 1>&"$to" && reply; then
+            up=1
+            if [ -n "''${said[updating_db]:-}" ]; then
+              walking=1
+            fi
+            if printf 'listall\n' 1>&"$to" && reply; then
+              tracks="$files"
+            else
+              up=0
+            fi
+          fi
+        fi
+
+        printf 'close\n' 1>&"$to" 2>/dev/null || true
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+      fi
+
+      {
+        echo '# HELP nixtune_index_up Whether the index answered every question at the last look.'
+        echo '# TYPE nixtune_index_up gauge'
+        echo "nixtune_index_up $up"
+        echo '# HELP nixtune_index_written_timestamp_seconds When this file was written.'
+        echo '# TYPE nixtune_index_written_timestamp_seconds gauge'
+        echo "nixtune_index_written_timestamp_seconds $(date +%s)"
+        if [ "$up" -eq 1 ]; then
+          echo '# HELP nixtune_index_walking Whether the index is walking the library.'
+          echo '# TYPE nixtune_index_walking gauge'
+          echo "nixtune_index_walking $walking"
+          echo '# HELP nixtune_index_tracks Tracks the database lists now. It rises during a walk.'
+          echo '# TYPE nixtune_index_tracks gauge'
+          echo "nixtune_index_tracks $tracks"
+          echo '# HELP nixtune_index_stats What MPD counts for the database. It works these out when a walk ends.'
+          echo '# TYPE nixtune_index_stats gauge'
+          echo "nixtune_index_stats{what=\"songs\"} ''${said[songs]:-0}"
+          echo "nixtune_index_stats{what=\"albums\"} ''${said[albums]:-0}"
+          echo "nixtune_index_stats{what=\"artists\"} ''${said[artists]:-0}"
+          echo '# HELP nixtune_index_db_update_timestamp_seconds When the database last changed.'
+          echo '# TYPE nixtune_index_db_update_timestamp_seconds gauge'
+          echo "nixtune_index_db_update_timestamp_seconds ''${said[db_update]:-0}"
+          echo '# HELP nixtune_index_db_playtime_seconds The length of everything in the database.'
+          echo '# TYPE nixtune_index_db_playtime_seconds gauge'
+          echo "nixtune_index_db_playtime_seconds ''${said[db_playtime]:-0}"
+          echo '# HELP nixtune_index_uptime_seconds How long the index has been running.'
+          echo '# TYPE nixtune_index_uptime_seconds gauge'
+          echo "nixtune_index_uptime_seconds ''${said[uptime]:-0}"
+        fi
+      } > "$tmp"
+
+      chmod 0644 "$tmp"
+      mv "$tmp" "$out"
+    '';
+  };
 in
 {
   options.services.nixtune-index = {
@@ -181,6 +316,47 @@ in
       default = 32768;
       description = "MPD's largest reply, in KB. As services.nixtune.mpd.maxOutputBuffer on the rooms.";
     };
+
+    status = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Keep a file of what the index holds in Prometheus's text format:
+          whether it answers, whether it is walking, how many tracks the
+          database lists, MPD's own counts, and when the database last
+          changed. Add status.directory to the node exporter's textfile
+          directories (--collector.textfile.directory) and the series
+          nixtune_index_* are in Prometheus. nix/index/default.nix, "How
+          far it has got", lists them.
+        '';
+      };
+
+      directory = lib.mkOption {
+        type = lib.types.str;
+        default = "/run/nixtune-index-status";
+        readOnly = true;
+        description = "Where the file of counts is. The status unit's runtime directory, kept between its runs.";
+      };
+
+      file = lib.mkOption {
+        type = lib.types.str;
+        default = "/run/nixtune-index-status/index.prom";
+        readOnly = true;
+        description = "The file of counts.";
+      };
+
+      every = lib.mkOption {
+        type = lib.types.str;
+        default = "1min";
+        description = ''
+          How often the index is asked, as a systemd time span. Each look
+          lists every track once over the index's own socket, which took a
+          tenth of a second for 2,000 tracks and a second and a half for
+          42,000.
+        '';
+      };
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -244,6 +420,35 @@ in
         ExecStart = "${mpc} update";
         User = cfg.user;
         Group = cfg.group;
+      };
+    };
+
+    # Reads only, as the index's own account, which is the one that may
+    # open the socket. Ordered after the index and not bound to it: with the
+    # index stopped this still runs and writes that it did not answer.
+    systemd.services.nixtune-index-status = lib.mkIf cfg.status.enable {
+      description = "nixtune: write down what the library's index holds";
+      after = [ "nixtune-index.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${lib.getExe writeStatus} ${socket} ${cfg.status.file}";
+        User = cfg.user;
+        Group = cfg.group;
+        RuntimeDirectory = "nixtune-index-status";
+        RuntimeDirectoryMode = "0755";
+        RuntimeDirectoryPreserve = true;
+        Nice = 10;
+      };
+    };
+
+    systemd.timers.nixtune-index-status = lib.mkIf cfg.status.enable {
+      description = "nixtune: look at the library's index";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnBootSec = "1min";
+        OnUnitActiveSec = cfg.status.every;
+        AccuracySec = "5s";
+        Unit = "nixtune-index-status.service";
       };
     };
 

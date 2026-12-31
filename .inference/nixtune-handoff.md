@@ -1,4 +1,4 @@
-# nixtune handoff, evening of 2026-12-30
+# nixtune handoff, night of 2026-12-30
 
 This is written for the next working session, which starts with no memory of this one. It says what exists, what has been seen working and by whom, what is still open, and what the karaoke page is going to be.
 
@@ -31,9 +31,17 @@ All patches from this session are against nixtune `main` at `fb36d9e` and apply 
 
 `nixtune-send-ahead-follows-link.patch` was withdrawn and must not be applied. It moved a playing timeline without telling the players.
 
-Patches 1 to 17 are believed applied in Harry's tree. Patch 18 was sent with the instruction to hold it until blade's first walk had finished, and whether it has been applied since is not known. The first thing to do next session is to ask for `git -C ~/git/nixtune log --oneline -5` and `git -C ~/git/nixtune status --short`, and work from what they show.
+The pushed branch was read at 22:50 on 2026-12-30: `music-assistant` at `3eb38ab`. Patches 1 to 17 are in it. Patch 18 looks applied too: the guidance under `IndexScans` in `nixtune.allium` carries blade's numbers (20,376 of about 90,500 tracks after a deploy, about 1,500 tracks a minute). What is not known is whether Harry's working tree has changes that are not pushed. Ask for `git -C ~/git/nixtune status --short` before sending a whole file that replaces one of his.
 
-In neoblade-config, two files were delivered whole: `hosts/blade.nix` (the index on blade, its firewall rule, its place in the persistence manifest) and `modules/system/player.nix` (the rooms are pointed at the catalog's row for their index). `hosts/blade.nix` is deployed. Whether `player.nix` has been deployed to the rooms was not said in so many words; Harry reported "everything else is working well" at 20:29.
+After that reading, four whole files were sent for nixtune, made from `3eb38ab`: `nix/index/default.nix`, `.inference/nixtune.allium`, `README.md` and this file. They add the index's status file (section 2). Whether they have been applied is not known.
+
+In neoblade-config, two files were delivered whole earlier in the day: `hosts/blade.nix` (the index on blade, its firewall rule, its place in the persistence manifest) and `modules/system/player.nix` (the rooms are pointed at the catalog's row for their index). `hosts/blade.nix` is deployed. Whether `player.nix` has been deployed to the rooms was not said in so many words; Harry reported "everything else is working well" at 20:29.
+
+At 22:50 Harry sent the whole of neoblade-config and asked for the rooms' duplicated configuration to be cleaned up. Ten files were sent for it, in two steps. Whether either step has been applied is not known.
+
+Step 1, the rooms share one copy of what they have in common. New: `rooms/stations.nix` (the 74 radio stations, once), `rooms/house.nix` (a module with what every room of the house has: the stations, the zone, the travel times, the page, the receivers, party mode, lyrics, scrobbling and its secret), `hosts/pi5-sd.nix` (the boot path of a Pi 5 on an SD card). Rewritten: `hosts/nixtune.nix` (623 lines to 137), `hosts/labtunes.nix` (538 to 66), `hosts/livtunes.nix` (497 to 38), `targets.nix` (a `let` with `sdCardImage` and `pi5Room`, so a room's row is one line), `modules/system/player.nix` (two comments only). The two rooms' evaluated configuration was compared before and after in the sandbox and is the same, value for value. One thing behaves differently on purpose: scrobbling is on only when the room's secrets file has `listenbrainz-token`, and a room without it gets a warning at evaluation where it used to fail the build. `hosts/oracle.nix` still has its own copy of the boot block and was not touched. livtunes is still not a row.
+
+Step 2, the index on Grafana: `hosts/blade.nix` hands the index's status directory to the node exporter, and `hosts/blade-dashboards.nix` has fourteen panels under the catalog on the Filebort page. It needs the four nixtune files above pushed and `nix flake update nixtune` first.
 
 ## 2. Tally of what was asked for
 
@@ -51,12 +59,14 @@ In neoblade-config, two files were delivered whole: `hosts/blade.nix` (the index
 - **TLS on the page.** Options for a certificate and key and a second listener. No tooling for Harry's own certificate authority has been built.
 - **YouTube downloads on a room that uses the index (patch 16).** Tested against two real MPDs and the built Conductor in the sandbox. Not tried on the kitchen.
 
+- **The index's status file, for Grafana.** A unit beside the index asks it once a minute what it holds and writes the series `nixtune_index_*` for a node exporter. Tested in the sandbox against real MPD 0.23.14: during a walk from 2,000 to 42,000 tracks `nixtune_index_tracks` rose at every look and MPD's own `stats` stayed at 2,000 until the walk ended; with the socket gone the file says up 0 and carries no counts. The script Nix renders was compared with the one tested and is the same. Not run on blade, and the panels have not been seen in Grafana. The rules are `IndexSaysWhatItHolds`, `IndexStatusOnlyReads` and `NoCountFromAnIndexThatDidNotAnswer` in `nixtune.allium`.
+
 ### Not started
 
 - **Chirp calibration from the phone's microphone.** Needs the page over HTTPS with a certificate from Harry's own authority, and a small piece of hand-written JavaScript for microphone capture, which Harry has been told about.
 - **Rooms as Music Assistant Sendspin players, giving up the sound gracefully as they do for AirPlay.** Waits on Harry installing Music Assistant in his Home Assistant. Needed from him then: its address and version.
 - **The Home Assistant prompt about keys.** Harry was asked for the prompt's exact wording and has not sent it. The multiroom keys in `secrets/<row>-multiroom.yaml` must not be pasted into Home Assistant or Music Assistant and must not be regenerated: `nixtune-room keys` re-keys every room.
-- **Karaoke page with a gong.** Asked for at 20:29. Section 4.
+- **Karaoke page with a gong.** Asked for at 20:29. Section 4. It is the next thing to build, once Harry says the two steps above are applied and working, so that a new feature does not land on a tree nobody has seen run.
 
 ### Put off by Harry
 
@@ -68,7 +78,9 @@ Older wishes from before this session (the USB stick for the car, the HDMI displ
 
 - **The kitchen following labtunes.** Unresolved as far as anything reported shows. Every measurement pointed at the kitchen's wifi link: round trips of 290 to 644 ms seen by the lab, 1 to 3 percent loss, signal 55 on `PissiNet-5G`. The kitchen's processor was idle and the two clocks were within 5 ms. Wifi power saving on the Pi was checked at 22:41 and is off (`iw dev wld0 get power_save` printed `Power save: off`), so it is not the cause. With the kitchen leading, labtunes lines up fine, and that is how Harry runs it for now. Why the link is slow toward the kitchen in particular is not known.
 - **Why the kitchen's own database stopped at 46,198 of 90,528 tracks.** Never found. The explanation given at the time (MPD saves nothing until a walk ends) was shown wrong on blade for a clean stop. The index makes it moot for the rooms.
-- **`stats` on the index does not move during a walk.** It is computed once and held until the walk ends. `mpc -h blade.lan -p 6602 listall | wc -l` is the live count.
+- **`stats` on the index does not move during a walk.** It is computed once and held until the walk ends. `mpc -h blade.lan -p 6602 listall | wc -l` is the live count, and `nixtune_index_tracks` in the status file is the same count taken once a minute. This was reproduced in the sandbox with MPD 0.23.14.
+- **`listall` followed at once by `close` loses most of the listing.** MPD drops what it has not yet sent of a reply when it reads `close`: 455 of 2,000 tracks came back, every time. The status script reads each reply to its `OK` before sending anything else. Anything else that scripts MPD over a socket has to do the same.
+- **`systemd.timers.nixtune-library-update.enable = lib.mkForce false` in `hosts/nixtune.nix` does nothing now.** nixtune's `library.nix` does not install that timer on a room with an index. Harry wrote the line and it was left where it is; he was told.
 - **`volume: n/a` in the status on port 6600.** Was there before this session. Not looked at.
 - **At boot the player's start step runs before the coordinator's socket exists.** An uncaught exception in the journal, then it recovers. Was there before this session.
 - **Calibration clicks that arrive late restart the stream without telling the players.** Known, not fixed.
@@ -162,3 +174,5 @@ What is not known yet and has to be tried before any design: how often a search 
 - The index: port 6602 on blade, MPD 0.24.20, database in `/var/lib/nixtune-index` (persisted), walks ten minutes after boot and daily. A deploy to blade while it walks stops the walk; it keeps what it had and waits for the timer.
 - The player corrects a sync error by at most 2 ms a second and jumps only above 500 ms. A gap in the stream's timestamps is filled with silence of the same length.
 - The sandbox the assistant builds in cannot build with Nix (the binary cache is blocked). It compiles the deck and the coordinator with cabal offline, compiles the page with purs, runs real MPD 0.23.14, and evaluates Nix modules without building them. Its copies of the source do not survive between sessions; the patches above are the record.
+- The sandbox of the 22:50 session started with Nix and nothing else. What worked there: `git clone` of both repositories and of nixpkgs, nixos-hardware and sops-nix from GitHub; evaluating a room's host file with nixpkgs' `eval-config.nix`, the nixtune module, sops-nix and a stub for `roles.player.musicExport`, which is how the cleanup was checked; `apt-get install mpd mpc socat shellcheck` after `apt-get update`. GHC, cabal and purs were not installed and nothing in Haskell or PureScript was compiled in that session.
+- A whole neoblade-config row cannot be evaluated in the sandbox: the flake's inputs do not all fetch. A change to `hosts/blade.nix` is parsed there and not evaluated.

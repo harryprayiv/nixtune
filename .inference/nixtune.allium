@@ -1770,6 +1770,24 @@ entity LibraryIndex {
     database: Set<LibraryEntry>
     reachable: Boolean
     rooms_may_scan: Boolean          -- services.nixtune-index.roomsMayScan
+    walking: Boolean                 -- MPD's updating_db, while a walk runs
+    status_enabled: Boolean          -- services.nixtune-index.status.enable
+    status: IndexStatus?             -- null until the first look
+}
+
+entity IndexStatus {
+    -- services.nixtune-index.status.file, /run/nixtune-index-status/index.prom:
+    -- what the index said at the last look, in Prometheus's text format,
+    -- for a node exporter's textfile collector. The series nixtune_index_*.
+    index: LibraryIndex
+    up: Boolean                      -- nixtune_index_up
+    written_at: Timestamp            -- nixtune_index_written_timestamp_seconds
+    walking: Boolean?                -- nixtune_index_walking
+    tracks: Integer?                 -- nixtune_index_tracks
+    stats_songs: Integer?            -- nixtune_index_stats{what="songs"}
+    stats_albums: Integer?           -- nixtune_index_stats{what="albums"}
+    stats_artists: Integer?          -- nixtune_index_stats{what="artists"}
+    database_changed_at: Timestamp?  -- nixtune_index_db_update_timestamp_seconds
 }
 
 entity PersistedPath {
@@ -1837,6 +1855,7 @@ entity KnownIssue {
 
 config {
     index_port: Integer = 6602
+    index_status_every: Duration = 1.minutes
     mpd_port: Integer = 6600
     mpd_backend_port: Integer = 6599
     ui_port: Integer = 80
@@ -2473,6 +2492,56 @@ rule IndexScans {
         -- worked.
 }
 
+rule IndexSaysWhatItHolds {
+    when: IndexStatusTimerFires(index)
+    requires: index.status_enabled
+    ensures:
+        if AnsweredEveryQuestion(index):
+            index.status = IndexStatus.created(
+                index: index,
+                up: true,
+                written_at: now,
+                walking: index.walking,
+                tracks: index.database.count,
+                stats_songs: MpdStats(index).songs,
+                stats_albums: MpdStats(index).albums,
+                stats_artists: MpdStats(index).artists,
+                database_changed_at: MpdStats(index).db_update
+            )
+        else:
+            index.status = IndexStatus.created(
+                index: index,
+                up: false,
+                written_at: now
+            )
+
+    @guidance
+        -- One minute after boot and every index_status_every after
+        -- that, by a unit of its own that runs as the index's account
+        -- and asks over the index's unix socket: stats, status, then
+        -- listall. It is ordered after the index's unit and not bound
+        -- to it, so with the index stopped it still runs and writes
+        -- up = false.
+        -- tracks and stats_songs are two counts on purpose. MPD works
+        -- its stats out when a walk ends and holds them until the next
+        -- one does; listall answers from the database as it is. So
+        -- tracks is the count that moves during a walk, and the two
+        -- agree between walks. Measured with MPD 0.23.14, a walk from
+        -- 2,000 tracks to 42,000, looks 1.5 s apart: walking true with
+        -- tracks 2,039, 6,891, 13,671, 22,663, 33,483 while stats_songs
+        -- stayed 2,000; then walking false and both 42,000. On blade
+        -- (MPD 0.24.20) the same was seen by hand on 2026-12-30: stats
+        -- did not move during the first walk and listall did.
+        -- A reply is read to its closing OK before the next question
+        -- is sent, on one connection. Sending "listall" and "close"
+        -- together lost most of the listing: MPD drops what it has not
+        -- yet sent of a reply when it reads close. 455 of 2,000 tracks
+        -- came back that way, every time, with MPD 0.23.14.
+        -- A look lists every track once: 0.1 s for 2,000 tracks and
+        -- 1.6 s for 42,000 in the sandbox.
+        -- Not yet seen on blade, and not yet seen in Grafana.
+}
+
 rule RoomAsksTheIndexToScan {
     when: ClientAsks(player, scan: folder)
     requires: player.library_index != null
@@ -2839,6 +2908,29 @@ invariant NetworkChangesOnlyTheIndexDatabase {
             Permissions(i, c) = (if i.rooms_may_scan: {read, control} else: {read})
             and not CanChange(c, i.music_directory)
             and not CanQueue(c, i)
+}
+
+invariant IndexStatusOnlyReads {
+    -- Looking at the index asks for no walk and changes nothing it
+    -- holds. The three questions are MPD's stats, status and listall,
+    -- which the "read" permission covers.
+    for i in LibraryIndexes:
+        not Changes(StatusUnit(i), i.database)
+        and not StartsWalk(StatusUnit(i), i)
+}
+
+invariant NoCountFromAnIndexThatDidNotAnswer {
+    -- A count from before the index stopped is not written as the
+    -- count now. With up false the file carries when it was written
+    -- and nothing else, so a graph of tracks has a gap there and not a
+    -- flat line.
+    for st in IndexStatuses:
+        not st.up implies (
+            st.walking = null
+            and st.tracks = null
+            and st.stats_songs = null
+            and st.database_changed_at = null
+        )
 }
 
 invariant SingleOutputOwner {
