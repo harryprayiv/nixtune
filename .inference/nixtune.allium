@@ -475,7 +475,11 @@
 --      indexed as a consequence and the page leaves them out of the
 --      folder listing. A .cue rip is still one long track. The page's
 --      playlists are nixtune-page.allium P27; Home Assistant can load
---      stored playlists too.
+--      stored playlists too: its MPD integration lists them as the
+--      player's sources, and select_source sends clear, load, play.
+--      Since 2027-01-02 a room that names an index keeps them there
+--      (rule RoomKeepsItsPlaylistsOnTheIndex), so they are the same in
+--      every room and are taken up where they were left.
 --
 --  30. A BOARD AND AN OUTPUT, NOT A PROFILE. nixtune is for people who
 --      have a Pi and not necessarily a DAC, so the hardware is two
@@ -1725,6 +1729,10 @@ entity OutputDevice {
 
 entity Player {
     host: HostDeclaration
+    -- services.nixtune.playlists: where this room's saved playlists are,
+    -- and what a plain play does with a queue just made from one.
+    playlists_on_index: Boolean      -- onIndex; by default, whether an index is named
+    playlists_resume: position | track | off   -- resume
     state: PlaybackState
     current: QueueEntry?
     queue: List<QueueEntry>
@@ -1770,6 +1778,13 @@ entity LibraryIndex {
     database: Set<LibraryEntry>
     reachable: Boolean
     rooms_may_scan: Boolean          -- services.nixtune-index.roomsMayScan
+    playlists_enabled: Boolean       -- services.nixtune-index.playlists.enable
+    stickers_enabled: Boolean        -- services.nixtune-index.playlists.stickers
+    -- The saved playlists of every room that keeps its playlists here
+    -- (rule RoomKeepsItsPlaylistsOnTheIndex): MPD's stored playlists in
+    -- playlists/ under the state directory, and the stickers on them in
+    -- sticker.sql beside it. nixtune-deck.allium, entity SavedPlaylist.
+    playlists: Set<SavedPlaylist>
     walking: Boolean                 -- MPD's updating_db, while a walk runs
     status_enabled: Boolean          -- services.nixtune-index.status.enable
     status: IndexStatus?             -- null until the first look
@@ -2589,8 +2604,11 @@ rule RoomReadsTheIndex {
         -- not: the room reads the file from its own mount, at the same
         -- relative path, so index.music_directory and the room's
         -- library export must be the same folder.
-        -- Stickers, saved playlists, the queue and the state file stay
-        -- the room's own.
+        -- The queue, the state file and the stickers on songs stay the
+        -- room's own. Saved playlists and the stickers on them are the
+        -- room's own too unless it keeps them on the index (rule
+        -- RoomKeepsItsPlaylistsOnTheIndex), which is not MPD's doing:
+        -- the proxy plugin shares the database and nothing else.
         -- Tried 2026-12-30 with two real MPDs (0.23.14) and the built
         -- deck in front of the room's: stats, search, listall, add and
         -- play through the Conductor with no db_file in the room; a
@@ -2600,6 +2618,48 @@ rule RoomReadsTheIndex {
         -- started again, search and add worked with no restart of the
         -- room. NOT TRIED: the NixOS units, a library of 90,000 tracks
         -- through the proxy, the page against a proxied room, MPD 0.24.
+}
+
+rule RoomKeepsItsPlaylistsOnTheIndex {
+    when: HostBuilt(host)
+    requires: host.player.playlists_on_index
+    requires: host.player.library_index != null     -- asserted at evaluation
+    requires: DeckRuns(host)                        -- a sound output and the page
+    ensures:
+        StartedWith(host.deck, "--playlists INDEX:PORT --playlists-room ROOM --playlists-resume MODE")
+        Installed(host, nixtune_playlists_to_index)
+        -- and from there nixtune-deck.allium: every command about a
+        -- saved playlist is the index's to carry out, for every client
+        -- of this room and for its page.
+
+    @guidance
+        -- WHY. A saved playlist was a file in one room's MPD. With three
+        -- rooms there were three sets, and a playlist made in the
+        -- kitchen did not exist in the lab. The index is the one machine
+        -- every room already asks about the library, it is an MPD, and
+        -- an MPD has a playlist directory: so the playlists are kept
+        -- there and each room's deck sends it the playlist commands.
+        -- Nothing is synchronised, because there is one copy.
+        -- ON BY DEFAULT where an index is named, because a house that
+        -- shares an index wants one set of playlists. A room that is to
+        -- keep its own sets playlists.onIndex = false.
+        -- WHAT TURNING IT ON DOES NOT DO. It moves nothing. The
+        -- playlists a room saved before are still in that room's own
+        -- MPD and are no longer listed, by the page or to any client.
+        -- `nixtune-playlists-to-index` on the room copies them
+        -- (nixtune-deck.allium, rule RoomsOwnPlaylistsCopied); it
+        -- removes nothing, so turning the option off shows them again.
+        -- A HOST WITHOUT THE DECK (no sound output, or no page) has
+        -- nothing between its clients and its MPD, and keeps its own
+        -- playlists whatever the option says.
+        -- WHILE THE INDEX IS DOWN a room plays on, and its saved
+        -- playlists cannot be listed, loaded or changed until the index
+        -- answers. That is the price of one copy. Radio, the queue, the
+        -- library already queued and AirPlay do not depend on it.
+        -- Evaluated 2027-01-02 with nixpkgs' eval-config.nix: no index,
+        -- an index, an index with resume = "track", an index with
+        -- onIndex = false, and onIndex with no index (the assertion).
+        -- NOT BUILT by Nix here and not run on a player.
 }
 
 rule RoomWithAnIndexNeverScans {
@@ -2894,18 +2954,37 @@ invariant IndexedRoomHoldsNoDatabase {
         p.library_index != null implies (p.db_file = null and not Installed(p, nixtune_library_update_timer))
 }
 
-invariant NetworkChangesOnlyTheIndexDatabase {
-    -- What a client on the network may do to an index: read it, and,
-    -- with rooms_may_scan, have it walk the library again. MPD has no
-    -- permission for a scan alone; the one that carries it is
-    -- "control", which also lets a client press play and stop and set
+invariant NetworkHasOnlyWhatTheIndexGives {
+    -- What a client on the network may do to an index. Was
+    -- NetworkChangesOnlyTheIndexDatabase until 2027-01-02, when the
+    -- rooms' saved playlists came to be kept here: that name and its
+    -- "cannot stop the daemon" are no longer true by default.
+    -- read, always. control, with rooms_may_scan or playlists_enabled:
+    -- have it walk the library again, and save, change, rename and
+    -- remove a saved playlist. MPD has no permission for either alone,
+    -- and control also lets a client press play and stop and set
     -- options on a daemon that has an empty queue and a null output.
-    -- It cannot put anything in that queue ("add" is not given: seen
-    -- refused 2026-12-30), change its outputs or stop the daemon
-    -- (both "admin").
+    -- admin, with playlists_enabled and stickers_enabled: MPD gives its
+    -- sticker command to nobody with less (src/command/AllCommands.cxx,
+    -- read at v0.24.20), and a playlist's colour, its rule and where it
+    -- was left are stickers. admin is the whole of MPD's last
+    -- permission: such a client can also stop the daemon, which systemd
+    -- starts again, turn its null output off and on, and mount storage
+    -- into its database. Every room's own MPD gives the same network
+    -- all of that when its port is open.
+    -- add, never: nothing can be queued there over the network (seen
+    -- refused 2026-12-30), and no client can change a file of the
+    -- library through it.
+    -- MPD can give a permission to one address (host_permissions, from
+    -- 0.24). It is not used: MPD resolves the names when it starts and
+    -- does not start if one does not resolve, and giving any address a
+    -- permission sets everyone else's to none.
     for i in LibraryIndexes:
         for c in NetworkClients(i):
-            Permissions(i, c) = (if i.rooms_may_scan: {read, control} else: {read})
+            Permissions(i, c) =
+                {read}
+                + (if i.rooms_may_scan or i.playlists_enabled: {control} else: {})
+                + (if i.playlists_enabled and i.stickers_enabled: {admin} else: {})
             and not CanChange(c, i.music_directory)
             and not CanQueue(c, i)
 }

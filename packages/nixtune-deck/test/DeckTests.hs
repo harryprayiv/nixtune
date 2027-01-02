@@ -11,9 +11,11 @@ import LyricsSpec qualified
 import MixerSpec qualified
 import MpdLinkSpec qualified
 import MuteSpec qualified
+import PlaylistsSpec qualified
 import RequestsSpec qualified
 import RoomDoorSpec qualified
 import ScrobbleSpec qualified
+import SharedPlaylistsSpec qualified
 import StreamOutSpec qualified
 import Test.Hspec
 import TranslateSpec qualified
@@ -34,4 +36,6 @@ main = hspec $ do
   describe "The room's stream" StreamOutSpec.spec
   describe "Conductor" ConductorSpec.spec
   describe "The room's door" RoomDoorSpec.spec
+  describe "Saved playlists kept on the index" PlaylistsSpec.spec
+  describe "Saved playlists through the Conductor" SharedPlaylistsSpec.spec
   describe "MpdLink" MpdLinkSpec.spec

@@ -1,6 +1,65 @@
-# nixtune handoff, midday 2026-12-31
+# nixtune handoff, 2027-01-02
 
-This is written for the next working session, which starts with no memory of this one. It says what exists, what has been seen working and by whom, what is still open, and what the karaoke page is going to be.
+This is written for the next working session, which starts with no memory of this one. It says what exists, what has been seen working and by whom, what is still open, and what the karaoke page is going to be. Section 0 is the session of 2027-01-02; the sections after it are the handoff of midday 2026-12-31 as it stood, with three lines changed where 2027-01-02 made them untrue.
+
+## 0. 2027-01-02: playlists on the index, and Music Assistant
+
+### What Harry asked for
+
+At 02:24 he asked for "one last push to integrate nixtune into music assistant": Music Assistant controlling the transport of nixtune and labtunes "if possible" so he can trigger them, and the playlists moved "to whichever machine runs the index so we can have global playlists which can be triggered or (even better resumed from where they were) with music assistant". He sent the whole of neoblade-config as one file of its .nix files.
+
+### What was delivered
+
+One patch, `nixtune-global-playlists.patch`, against the `music-assistant` branch at `a13403e`, 17 files (`grep -c "^diff --git"` prints 17). It is not known whether it has been applied. Nothing was pushed or committed by the assistant.
+
+- New: `packages/nixtune-deck/src/Nixtune/Deck/Playlists.hs` (the parts with no input or output), `PlaylistsRun.hs` (the index, the threads, the copy), `test/PlaylistsSpec.hs`, `test/SharedPlaylistsSpec.hs`.
+- Changed in the deck: `Conductor.hs` (playlist commands, load, save, idle, one new field at the end of the `Conductor` record), `Run.hs` (three options, the page's cuts looked at before the engine gets them, the subcommand `playlists-to-index`), `nixtune-deck.cabal`, `test/DeckTests.hs`, and one word each in `test/ConductorSpec.hs` and `test/RoomDoorSpec.hs` for the new field. `Engine.hs` is not touched.
+- Changed in Nix: `nix/module/default.nix` (`services.nixtune.playlists.onIndex`, `.resume`, `.room`, one assertion), `nix/module/volume.nix` (the deck's arguments, the command `nixtune-playlists-to-index`), `nix/index/default.nix` (`services.nixtune-index.playlists.enable` and `.stickers`, and what the network may do).
+- Changed in words: `README.md`, `.inference/nixtune-deck.allium`, `.inference/nixtune.allium`, this file.
+
+neoblade-config needs no change. `rooms/house.nix`, `modules/system/player.nix` and `hosts/blade.nix` were read: every room already names blade as its index, blade already keeps `/var/lib/nixtune-index` across its root wipe, and blade already admits only `roles.catalog.allowFrom` to port 6602.
+
+### What it does
+
+With an index named, a room's saved playlists are the index's MPD's stored playlists, not the room's. The deck's Conductor sends the index every command about a saved playlist; `load` becomes an `add` for each track; `save` writes the room's queue to the index. While a room plays a queue loaded whole from a playlist the deck keeps where it is, as the sticker `nixtune.resume` on the playlist, on the index. A plain `play` on a queue just made from a playlist becomes a `seek` to that place. The rules are in `nixtune-deck.allium` under "Saved playlists on the index", and the README has it under The library, One set of playlists for every room.
+
+### What changes for Harry when it is deployed, that he has to be told
+
+- **The playlists each room has now are no longer listed once the room runs this.** They are still in the room's own MPD. `nixtune-playlists-to-index` on each room copies them (dry first, then `--apply`). He was told in the delivery.
+- **The page's play button on a saved playlist now takes it up where it was left**, and starts it from the top when it is the one already playing. Before, it always started from the top. Clicking a row still starts at that row.
+- **blade's index gives `admin` to the addresses its firewall admits**, because MPD gives `sticker` to nobody with less. `services.nixtune-index.playlists.stickers = false` takes it away, and with it the colours, the rules and resume.
+- **Deploy blade before the rooms.** A room that runs this against an index that has not been deployed still lists and edits playlists (`control` was already given by `roomsMayScan`), but its stickers are refused: colours fall back to the name, and nothing is resumed.
+
+### What was tried, and what was not
+
+- 308 examples in the deck's suite, 0 failures, about 10 s a run, no warnings under GHC 9.4.7. 85 of them are new (223 before). A newer GHC's warnings were looked for by eye: no Prelude `head` or `tail`, no `foldl'` import, no name that shadows an hspec or QuickCheck export.
+- Thirty deliberate faults, one at a time (a script copies the package, puts one fault in and runs the tests). 28 were caught. The two that were not showed two cases the tests did not have: a playlist loaded after something else in one command list, and a room going by its own bookmark while the index is slow to write it. A test was added for each and both faults are caught now.
+- Against MPD 0.24.20 built from source (blade's version): an index and two rooms on the proxy database with the built deck in front of each, leveling. Listed in `nixtune-deck.allium` under the test obligations ("TRIED 2027-01-02").
+- The Nix modules were evaluated with nixpkgs' `eval-config.nix`: the room in five configurations and the index in six. Nothing was built by Nix.
+- NOT TRIED: on a player; a streaming deck with a card; the page in a browser; Home Assistant; Music Assistant; two rooms in a zone.
+
+### Music Assistant, as its source stands (commit 72a265f, read 2027-01-02)
+
+- Its "MPD Players" provider, given `room.lan:6601`, makes a room a player with play (MPD's `pause 0`), pause, stop, seek and volume. No title of what nixtune plays, no next or previous, no sources. Playing Music Assistant's music through it replaces the room's queue with one stream address, WAV or MP3.
+- Its "Home Assistant MediaPlayers" provider refuses a player from Home Assistant's `mpd` integration: `NATIVE_SUPPORTED_HASS_INTEGRATIONS` in `providers/hass_players/constants.py` lists `mpd`, and the picker greys it out. The README of 2026-12-30 recommended that route, and so did a progress note sent to Harry at the start of this session. Both were wrong for this version. The README is corrected and he was told.
+- Neither provider passes a source list, so Music Assistant cannot start a nixtune playlist. Home Assistant can: its MPD integration lists MPD's playlists as sources and `media_player.select_source` sends `clear`, `load NAME`, `play`, which is the sequence the resume was built and tested for.
+- Not looked into: wrapping Home Assistant's MPD player in a Home Assistant `universal` media player, which Music Assistant's list would not refuse. It is untested and depends on Home Assistant's rules for when a universal player forwards a command.
+
+### Known, and left
+
+- The page says "Kept on the player" above the saved playlists (`PlaylistView.purs`). The page was not changed: the sandbox had no `purs`.
+- A following room's page was not considered, as with party mode.
+- `save` leaves out what the index's database does not have. The journal says how many.
+- A command list that changes a playlist and the player together is refused. No client known sends one.
+- In a command list or a cut, a track this room's MPD refuses ends the list there. The deck leaves out beforehand what the index does not know and any address of a kind this room's MPD does not play, which are the two cases seen.
+- `test/ShapeSpec.hs` and `src/Nixtune/Deck/Shape.hs` are in the tree and in neither list of the cabal file. That was so before this session and was left.
+
+### The sandbox, this session
+
+- Ubuntu 24.04, Nix 2.35 with no cache. `apt-get install ghc cabal-install libghc-network-dev libghc-hspec-dev libghc-quickcheck2-dev mpd mpc` gave GHC 9.4.7. Hackage does not resolve; cabal builds offline with `CABAL_CONFIG` pointing at a file that says `active-repositories: :none`.
+- MPD 0.24.20 was built from `github.com/MusicPlayerDaemon/MPD` branch `v0.24.x` with meson, with `-Dlibmpdclient=enabled` for the proxy database and `-Dsqlite=enabled` for stickers, in about ten minutes.
+- `git clone` of nixtune, filebort, nixpkgs (nixos-unstable, depth 1), Music Assistant's server and raw files of Home Assistant's core from GitHub all worked.
+- No `purs`, so nothing in PureScript was compiled.
 
 ## 1. Where the code is
 
@@ -70,7 +129,7 @@ The Grafana page (uid `filebort`, now titled Library) is laid out by question: A
 ### Not started
 
 - **Chirp calibration from the phone's microphone.** Needs the page over HTTPS with a certificate from Harry's own authority, and a small piece of hand-written JavaScript for microphone capture, which Harry has been told about.
-- **Rooms as Music Assistant Sendspin players, giving up the sound gracefully as they do for AirPlay.** Waits on Harry installing Music Assistant in his Home Assistant. Needed from him then: its address and version.
+- **Rooms as Music Assistant Sendspin players, giving up the sound gracefully as they do for AirPlay.** Waits on Harry installing Music Assistant in his Home Assistant. Needed from him then: its address and version. Section 0 says what Music Assistant can do with a room without it.
 - **The Home Assistant prompt about keys.** Harry was asked for the prompt's exact wording and has not sent it. The multiroom keys in `secrets/<row>-multiroom.yaml` must not be pasted into Home Assistant or Music Assistant and must not be regenerated: `nixtune-room keys` re-keys every room.
 - **Karaoke page with a gong.** Asked for at 20:29. Section 4. It is the next thing to build, once Harry says the two steps above are applied and working, so that a new feature does not land on a tree nobody has seen run.
 
@@ -176,8 +235,8 @@ What is not known yet and has to be tried before any design: how often a search 
 ## 6. Facts worth keeping
 
 - The rooms: `nixtune` is the kitchen Pi 5 on wifi, `labtunes` is the lab Pi 5 on a cable and leads the zone `house`. Both have the DAC2 HD. `blade` holds the catalog (filebort) and now the index. `winsmuth` is the workstation.
-- On a room: MPD on loopback 6599, the Conductor on 6600 (the machine's own queue) and 6601 (the room door, which follows the leader's queue), the pages' line to the deck, the coordinator `nixtune-room` with its Sendspin server, the patched sendspin-cli as player.
-- The index: port 6602 on blade, MPD 0.24.20, database in `/var/lib/nixtune-index` (persisted), walks ten minutes after boot and daily. A deploy to blade while it walks stops the walk; it keeps what it had and waits for the timer.
+- On a room: MPD on loopback 6599, the Conductor on 6600 (the machine's own queue) and 6601 (the room door, which follows the leader's queue), the pages' line to the deck, the coordinator `nixtune-room` with its Sendspin server, the patched sendspin-cli as player. With the patch of 2027-01-02 the room's saved playlists are the index's; the room's own are still under `/var/lib/mpd/playlists` and are reached only on 6599.
+- The index: port 6602 on blade, MPD 0.24.20, database in `/var/lib/nixtune-index` (persisted), walks ten minutes after boot and daily. A deploy to blade while it walks stops the walk; it keeps what it had and waits for the timer. With the patch of 2027-01-02 the same directory holds the rooms' playlists (`playlists/`) and the stickers on them (`sticker.sql`).
 - The player corrects a sync error by at most 2 ms a second and jumps only above 500 ms. A gap in the stream's timestamps is filled with silence of the same length.
 - The sandbox the assistant builds in cannot build with Nix (the binary cache is blocked). It compiles the deck and the coordinator with cabal offline, compiles the page with purs, runs real MPD 0.23.14, and evaluates Nix modules without building them. Its copies of the source do not survive between sessions; the patches above are the record.
 - The sandbox of the 22:50 session started with Nix and nothing else. What worked there: `git clone` of both repositories and of nixpkgs, nixos-hardware and sops-nix from GitHub; evaluating a room's host file with nixpkgs' `eval-config.nix`, the nixtune module, sops-nix and a stub for `roles.player.musicExport`, which is how the cleanup was checked; `apt-get install mpd mpc socat shellcheck` after `apt-get update`. GHC, cabal and purs were not installed and nothing in Haskell or PureScript was compiled in that session.

@@ -57,6 +57,8 @@ The page is then at `http://<host>/` for guests and `http://<host>/host` for the
 
 `library.export` is the NFS export holding the music, as `host:/path`, or null for radio and renderers only.
 
+`library.index.host` and `library.index.port` (6602) name the machine that keeps the library's index for this room, and `playlists.onIndex` (true on a room that names an index), `playlists.resume` (`position`, `track` or `off`) and `playlists.room` (the hostname) keep the room's saved playlists there too, both described under The library.
+
 `wifi.ssid` and `wifi.pskFile` join a wifi network through NetworkManager. `pskFile` is a runtime path to an environment file holding one line, `PSK=<passphrase>`, so the secret never enters the store. With an SSID and no file, no profile is written and a warning says so, which lets a host boot on ethernet first.
 
 `mpd.port` (6600), `mpd.roomPort` (6601), `mpd.backendPort` (6599), `mpd.exposeOnLan` (false), `mpd.maxVolume` (100), `mpd.maxOutputBuffer` (32768 KB), and `mpd.consume`, which is null to let MPD remember the last choice or true or false to set it at every start. On a host with a sound output and the page, `mpd.port` is nixtune-deck's Conductor and MPD itself listens on `mpd.backendPort` on loopback (see Volume, and every change of what is audible).
@@ -1195,11 +1197,56 @@ services.nixtune-index = {
 services.nixtune.library.index.host = "blade.lan";
 ```
 
-A room that names an index keeps no database and never scans; its rescan timer is not installed. It asks the index what there is and opens the audio from its own mount as before. Its queue, saved playlists and stickers stay its own. The index answers on port 6602 (`services.nixtune-index.port`, `services.nixtune.library.index.port`) and walks the library ten minutes after boot and then daily (`rescan`). Over the network it can be read and, with `roomsMayScan` (on by default), asked to walk the library again; that is how a YouTube download made by a room gets into it, and what the page's rescan button does on such a room. Nothing can be queued on it or changed in the library through it. The account it runs as (`user`, by default one made for it) has to be able to read `musicDirectory`.
+A room that names an index keeps no database and never scans; its rescan timer is not installed. It asks the index what there is and opens the audio from its own mount as before. Its queue and the stickers on songs stay its own. Its saved playlists are kept on the index too, unless the room says otherwise; the next section is about that. The index answers on port 6602 (`services.nixtune-index.port`, `services.nixtune.library.index.port`) and walks the library ten minutes after boot and then daily (`rescan`). Over the network it can be read and, with `roomsMayScan` (on by default), asked to walk the library again; that is how a YouTube download made by a room gets into it, and what the page's rescan button does on such a room. Nothing can be queued on it or changed in the library through it. The account it runs as (`user`, by default one made for it) has to be able to read `musicDirectory`.
 
 The index writes down what it holds once a minute (`status.every`), in Prometheus's text format, at `/run/nixtune-index-status/index.prom` (`status.file`). Add `status.directory` to the node exporter's textfile directories and the series `nixtune_index_*` are in Prometheus: whether it answers (`nixtune_index_up`), whether it is walking the library (`nixtune_index_walking`), how many tracks the database lists now (`nixtune_index_tracks`), MPD's own counts of songs, albums and artists (`nixtune_index_stats`), and when the database last changed. `nixtune_index_tracks` is the one that rises during a walk; MPD works its own counts out when a walk ends. `status.enable = false` turns it off.
 
 While the index does not answer, a room goes on playing what is in its queue and cannot browse, search or add from the library until it is back. A room with no index named scans for itself, which is what a house of Pis alone uses; one of the Pis can also be the index for the others.
+
+### One set of playlists for every room
+
+A saved playlist used to be a file in one room's MPD, so each room had its own set. A room that names an index keeps its saved playlists on the index instead. The index is an MPD and has a playlist directory of its own, and the room's deck sends it every command about a saved playlist. There is one copy, so a playlist saved, edited, renamed or removed in one room is so in every room: on the page, and for any MPD client at either of the room's ports.
+
+```nix
+services.nixtune.playlists = {
+  onIndex = true;        # the default on a room that names an index
+  resume = "position";   # or "track", or "off"
+};
+```
+
+Nothing has to be set on the index's machine: `services.nixtune-index.playlists.enable` and `playlists.stickers` are on by default. The playlists are in `playlists/` under `/var/lib/nixtune-index` and the stickers on them in `sticker.sql` beside it, so whatever keeps that directory across a reboot keeps them.
+
+**A playlist is taken up where it was left.** While a room plays a queue that was loaded whole from a playlist, the deck keeps where that playlist is: which track, and how far into it. It is taken when the room is paused, stopped or given a new queue, and it moves from track to track while the room plays on. It is kept on the index, so it is the same for every room. When a queue is next made from that playlist and started with a plain play, in any room, it starts there: the page's play button on a saved playlist does that, and so does Home Assistant's `media_player.select_source`. Four things follow from how it is decided:
+
+- Starting a playlist at one of its rows starts it at that row.
+- A playlist asked for again while it is playing starts from the top.
+- A playlist played to its end starts from the top. So does one left in the last ten seconds of its last track.
+- A track left in its first five seconds is taken up at its start, and a track left in its last ten seconds is taken up at the start of the track after it.
+
+`resume = "track"` takes a playlist up at the start of the track it was left in. `resume = "off"` starts every playlist from the top and keeps nothing. If the power goes, a playlist is taken up at the start of the track it was in, because the moment is written when something happens and not on a timer.
+
+**The playlists a room already has.** Turning this on moves nothing. What a room saved before is still in that room's own MPD, and is no longer listed. This copies them to the index, and changes nothing on the room:
+
+**workstation**
+```fish
+ssh kitchen.lan nixtune-playlists-to-index
+ssh kitchen.lan nixtune-playlists-to-index --apply
+```
+
+The first line writes nothing and prints what the second would do, one line for each playlist. A playlist the index already has under that name with the same tracks is left alone, so running it again copies nothing. One whose tracks differ is copied as `NAME (room)` and never over the other. A line of a playlist for a file that is no longer in the library is left out and counted. Each playlist's colour and rule go with it. Run it once on each room.
+
+**What the index lets the network do.** MPD has four permissions. The index gives clients on the network `read` always; `control`, which saving and changing a playlist needs, with `playlists.enable` or `roomsMayScan`; and `admin` with `playlists.stickers`, because MPD gives its `sticker` command to nobody with less, and a playlist's colour, its rule and where it was left are all stickers. `admin` is the whole of MPD's last permission: a machine on the network can then also stop the index (systemd starts it again), turn its one null output off and on, and mount storage into its database. Every room's own MPD already gives the same network all of that when `mpd.exposeOnLan` is set. To keep it from the network, set `services.nixtune-index.playlists.stickers = false`: the playlists are still shared, every page works a playlist's colour out from its name, a smart playlist's rule is not kept, and a playlist always starts from the top. A firewall rule that admits only the rooms to the index's port, with `openFirewall = false`, narrows who the network is.
+
+**While the index does not answer**, a room plays on and its saved playlists cannot be listed, loaded or changed. A client is told which machine did not answer. A pause, a skip and the level do not wait for the index.
+
+What it does not do:
+
+- A host without the deck (no sound output, or no page) keeps its own playlists whatever the option says: the deck's Conductor is what sends playlist commands to the index.
+- `save` keeps only what the index has. A file the index has not walked to yet (a YouTube download made a moment ago) is left out of a saved playlist, and the deck's journal says how many were.
+- A command list that changes a playlist and the player together is refused whole. The page sends none.
+- `load NAME RANGE POSITION`, MPD 0.23.1's load to a place in the queue, is refused. `load NAME` and `load NAME RANGE` work.
+- The page still says "Kept on the player" above the saved playlists. The page was not changed.
+- The index needs MPD 0.24 for the colours, the rules and where a playlist was left. Sharing the playlists does not.
 
 
 The export is mounted read-only at `/srv/music` over NFS, as an automount with `nofail`, so a NAS that is down does not block boot, and with `soft` timeouts, so a NAS that stops answering gives MPD an error instead of a process stuck in the kernel. MPD's own `auto_update` is off, because on a large NFS library it installs inotify watches over the whole tree before it reports ready, and inotify never fires for NFS writes anyway. A timer runs `mpc update` two minutes after boot and daily instead. A first scan of a large library runs for days in the background; everything already scanned is browsable while it runs.
@@ -1342,6 +1389,20 @@ YouTube changes what yt-dlp has to do every few weeks. When fetches start failin
 
 For an automation that keeps its own time, the Conductor's `nixtune_fade LEVEL MS`, `nixtune_mute MS` and `nixtune_unmute MS` move the level over exactly the milliseconds given, so a room's sound can go down with its lights and come back to where it was (see Volume, and every change of what is audible). They work the same on a room in a multiroom group.
 
+### Starting a playlist from Home Assistant
+
+Home Assistant's MPD integration lists MPD's saved playlists as the player's sources, and reads the list again every two minutes. With the playlists on the index (The library, One set of playlists for every room) every room's player has the same sources. Selecting one sends the room `clear`, `load NAME` and `play`, which nixtune takes up where that playlist was left, in whichever room that was:
+
+```yaml
+action: media_player.select_source
+target:
+  entity_id: media_player.kitchen
+data:
+  source: "Evening"
+```
+
+`media_player.kitchen` stands for whatever Home Assistant named the room's player. Calling it a second time while that playlist is playing starts it from the top. The source selector on Home Assistant's media player card does the same thing by hand. This was read from Home Assistant's source (`homeassistant/components/mpd/media_player.py`, 2027-01-02) and its three commands were sent to the deck by hand; it has not been run from a Home Assistant.
+
 ### The room's port, for a house with more than one room
 
 `mpd.exposeOnLan` also opens a second MPD port, `mpd.roomPort` (6601), and in a house with multiroom that is the one to give Home Assistant. Port 6600 is always this machine's own MPD. A room that follows another room is hearing that room's queue while its own MPD sits paused, so on 6600 it reports "paused", shows the wrong track, and a play pressed there starts different music in a room that is in a group. On 6601 the room answers for what it is hearing: while it follows, a client is connected through to the room that is playing, so the title, the position, the queue, play, pause, next and seek are the group's. Volume is the exception and stays where the listener is: `setvol`, `volume`, `getvol`, the timed fades above, and the volume shown in `status` are this room's own level on 6601 always. A room that plays its own queue answers the same on both ports.
@@ -1361,21 +1422,26 @@ What it does not do. A client that replaces the queue through 6601 on a followin
 
 ## Music Assistant
 
-nixtune is not a Music Assistant provider and is not folded into it. The two meet over protocols both already speak, so there is nothing to install on the Music Assistant side beyond its own providers, and nothing of Music Assistant's in nixtune. What follows was read from Music Assistant's source on 2026-12-30 and tried against its MPD client library, python-mpd2, with two rooms; it has not been tried against a running Music Assistant server.
+nixtune is not a Music Assistant provider and is not folded into it. The two meet over MPD's protocol and AirPlay, so there is nothing of Music Assistant's in nixtune and nothing to install in Music Assistant beyond its own providers. What follows was read from Music Assistant's source on 2027-01-02 (commit 72a265f). It has not been tried against a running Music Assistant server.
 
-**To see and control what nixtune is playing, from Music Assistant.** Go through Home Assistant. Add Home Assistant's MPD integration for each room, pointed at the room's port (6601). Then in Music Assistant add the Home Assistant plugin and its "Home Assistant MediaPlayers" player provider, and select those entities. Each room is then a player in Music Assistant that shows the title, artist, album and cover of what nixtune is playing in that room, with play, pause, next, previous and that room's own volume. Music Assistant shows this for any Home Assistant player that is playing something Music Assistant did not start. A zone follower shows what its zone is playing, because of the room's port.
+Music Assistant is a music server. It has its own library, its own queue for each player, and it plays by handing a player an address of its own stream. A player it did not start is something it can pause and set the level of, and little more. nixtune is the other way round: the queue, the fades and the library are the room's. So Music Assistant can operate a nixtune room in a small way, and cannot be the place nixtune's own playlists are started from.
 
-**Without Home Assistant.** Music Assistant's own MPD provider can be given `kitchen.lan:6601` directly (MPD players are added by address, they are not discovered). That gives pause, seek and the room's volume, and playing Music Assistant's music in the room through the Conductor, with its fades. It does not show nixtune's track: that provider reads the state, volume and position from MPD and takes the title only from what Music Assistant itself sent. It also has no next or previous.
+**A room as a player in Music Assistant.** Add Music Assistant's "MPD Players" provider and give it each room's port, `kitchen.lan:6601` (MPD players are added by address; they are not found by themselves). The room is then a player in Music Assistant with play, pause, stop, seek and the room's own volume, and they fade like the page's, because 6601 is the deck's Conductor. That provider reads MPD's state, level and position and nothing else, so it does not show the title of what nixtune is playing, and it has no next or previous. Its play is MPD's "pause 0", which resumes a paused room and does nothing to a stopped one.
 
-**To play Music Assistant's own music in the rooms.** Use AirPlay. Every room with `renderers.airplay.enable` is an AirPlay 2 target Music Assistant finds by itself, and a zone's receiver (see Zones) is one target that plays in every room of the zone. AirPlay cuts in, leaves nixtune's queue untouched and gives the room back when it ends. Playing through either MPD route instead replaces the room's queue (Music Assistant sends `clear`, `add`, `play`), and on a following room that is the followed room's queue.
+**Not through Home Assistant, in current Music Assistant.** Home Assistant's own MPD player shows nixtune's title, artist, album and cover and has next and previous, and Music Assistant has a "Home Assistant MediaPlayers" provider that takes Home Assistant players in. But that provider now refuses a player that comes from Home Assistant's `mpd` integration: it is greyed out in the picker with "Music Assistant has native support for this player type" (`providers/hass_players/constants.py`, `NATIVE_SUPPORTED_HASS_INTEGRATIONS`). An earlier version of this section recommended that route. A release of Music Assistant from before that list was enforced may still accept it, with a warning.
 
-| | Home Assistant players (6601) | Music Assistant's MPD provider (6601) | AirPlay |
+**Starting one of nixtune's playlists is Home Assistant's to do, not Music Assistant's.** Music Assistant shows a source selector only for a player whose provider reports sources, and neither its MPD provider nor its Home Assistant provider reports MPD's playlists. Home Assistant does: see Home Assistant, Starting a playlist from Home Assistant. An automation, a script, a dashboard button or a voice command in Home Assistant starts or resumes a nixtune playlist in a room, and the room in Music Assistant then shows as playing and can be paused and turned down from there.
+
+**To play Music Assistant's own music in the rooms.** Use AirPlay. Every room with `renderers.airplay.enable` is an AirPlay 2 target Music Assistant finds by itself, and a zone's receiver (see Zones) is one target that plays in every room of the zone. AirPlay cuts in, leaves nixtune's queue untouched and gives the room back when it ends. Choosing music in Music Assistant for the MPD player instead replaces the room's queue with one address, Music Assistant's stream (it sends `clear`, `add`, `play`), as WAV or MP3 because that provider leaves FLAC out; on a following room that is the followed room's queue. A playlist that was playing in the room is left where it was and can be taken up afterwards.
+
+| | Music Assistant's MPD provider (6601) | Home Assistant's MPD player (6601) | AirPlay |
 |---|---|---|---|
-| Shows what nixtune plays | title, artist, album, cover | state and position only | no |
+| Shows what nixtune plays | playing or not, and the position | title, artist, album, cover | no |
 | Play and pause nixtune | yes | yes | no |
-| Next and previous | yes | no | no |
+| Next and previous | no | yes | no |
 | Volume of that room | yes | yes | the sender's volume, under the room's level |
-| Plays Music Assistant's music | yes, replaces the queue | yes, replaces the queue | yes, queue untouched |
+| Starts a nixtune playlist where it was left | no | yes, as a source | no |
+| Plays Music Assistant's music | yes, replaces the queue | n/a | yes, queue untouched |
 | Rooms in time with each other | through nixtune's group or zone | through nixtune's group or zone | zone receiver, or Music Assistant's AirPlay sync |
 
 Not built: the rooms as Sendspin players of Music Assistant's Sendspin server. Both sides speak Sendspin, and that would put nixtune rooms in sync with Music Assistant's other players with no AirPlay in between. It needs the room's player to accept a second server, pairing with Music Assistant, and the Conductor to treat that server like AirPlay when it wants the card.

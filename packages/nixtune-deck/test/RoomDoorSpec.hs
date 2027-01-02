@@ -100,7 +100,7 @@ room name level = do
   target <- newTVarIO level
   follow <- newTVarIO Nothing
   roomConns <- newTVarIO M.empty
-  let con = Conductor (Addr "127.0.0.1" mpdPort) (\e -> atomically (modifyTVar' posted (<> [e]))) audible replies target (pure 1000) follow roomConns
+  let con = Conductor (Addr "127.0.0.1" mpdPort) (\e -> atomically (modifyTVar' posted (<> [e]))) audible replies target (pure 1000) follow roomConns Nothing
   machine <- freePort
   serveConductor Machine (Addr "127.0.0.1" machine) con
   door <- freePort

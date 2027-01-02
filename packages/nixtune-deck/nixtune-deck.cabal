@@ -46,6 +46,8 @@ library
     Nixtune.Deck.MpdLink
     Nixtune.Deck.MpdText
     Nixtune.Deck.Pages
+    Nixtune.Deck.Playlists
+    Nixtune.Deck.PlaylistsRun
     Nixtune.Deck.Requests
     Nixtune.Deck.Run
     Nixtune.Deck.Scrobble
@@ -92,9 +94,11 @@ test-suite deck-tests
     MixerSpec
     MpdLinkSpec
     MuteSpec
+    PlaylistsSpec
     RequestsSpec
     RoomDoorSpec
     ScrobbleSpec
+    SharedPlaylistsSpec
     StreamOutSpec
     TranslateSpec
     World

@@ -97,6 +97,17 @@
 -- meanwhile; the coordinator says it once when it starts and after
 -- that only on a change.
 --
+-- ADDED 2027-01-02: SAVED PLAYLISTS ON THE INDEX. With
+-- services.nixtune.playlists.onIndex the Conductor carries out every
+-- command about a saved playlist on the library's index
+-- (nixtune.allium, entity LibraryIndex) and not on this room's MPD, so
+-- every room has the same playlists, and it keeps where each playlist
+-- was left so it can be taken up there from any room. The entities are
+-- SavedPlaylist, Bookmark and Loaded; the contract is Conductor's
+-- PlaylistsAreTheIndexs; the rules are under "Saved playlists on the
+-- index"; what was tried and what was not is under the test
+-- obligations. A room without the option is untouched by all of it.
+--
 -- REVISED 2026-11-30 (decision 48): THE CARD IS THE CONDUCTOR'S TO GIVE.
 -- Something else that wants the card (AirPlay) asks the Conductor for it
 -- (rule Yield) and gets it with a hard cut, no fade of any length: on the kitchen Pi the
@@ -322,6 +333,45 @@ value Motion {
     from_progress: Number                  -- 0, or how far along its curve a motion it carries on from was
 }
 
+-- A saved playlist, on the index: an MPD stored playlist there, a file
+-- of lines in the index's playlist directory.
+entity SavedPlaylist {
+    name: String                           -- no slash, no newline
+    lines: List<String>                    -- files under the library, and streams' addresses
+    stickers: Map<String, String>          -- nixtune.color and nixtune.rule are the page's, nixtune.resume the deck's
+    bookmark: Bookmark?                    -- stickers["nixtune.resume"], read back; null when it is not one
+
+    -- What a room can queue of it. MPD's listplaylistinfo gives a file
+    -- its database knows with its details and any other line alone, so
+    -- a line counts when it has details or is an address with a scheme.
+    entries: List<String> = [l for l in lines if KnownToTheIndex(l) or HasScheme(l)]
+}
+
+-- Where a playlist was left. Kept as "v1 POS ELAPSED WHEN ROOM URI",
+-- the file last because it may hold blanks.
+value Bookmark {
+    pos: Integer                           -- which of the entries, from 0, as the room that left it had them
+    elapsed: Duration                      -- into that entry, to the millisecond
+    at: Timestamp                          -- seconds since 1970
+    room: String                           -- services.nixtune.playlists.room, for a person reading it
+    uri: String                            -- the entry itself; the place is found by this
+}
+
+-- What a deck holds about the playlist its room's queue was made from.
+-- Its name is kept in the deck's state directory (the file `playlist`),
+-- so a deck restarted while its room plays goes on bookmarking; the
+-- entries are then asked of the index again.
+entity Loaded {
+    deck: Deck
+    name: String
+    entries: List<String>                  -- as they were added, so an entry's number is its place in the queue
+    start: fresh(at: {pos, elapsed}?) | used   -- fresh from the load until anything starts the queue
+    started: Boolean                       -- the queue has been started since the load, by this deck
+    pos: Integer                           -- the entry last bookmarked, to tell two of one track apart
+}
+
+value ResumeMode = position | track | off  -- services.nixtune.playlists.resume
+
 ------------------------------------------------------------
 -- Config
 ------------------------------------------------------------
@@ -352,6 +402,14 @@ config {
     client_line_most: Integer = 1048576
     client_list_most: Integer = 2097152      -- bytes in one client command list, as MPD's default
     outbox: Integer = 256                    -- lines waiting to go to one page
+    index_patience: Duration = 8.seconds     -- one exchange with the index, from the connection to its last answer
+    index_retry: Duration = 5.seconds        -- between tries while the index does not answer
+    index_watch: Duration = 60.seconds       -- the deck's idle on the index is ended and begun again this often
+    start_grace: Duration = 5.seconds        -- a track left this near its start is taken up at its start
+    end_grace: Duration = 10.seconds         -- a track left this near its end is finished
+    restart_within: Duration = 5.seconds     -- a playing playlist loaded again this soon after the clear starts from the top
+    bookmark_settle: Duration = 1.second     -- a room that moves on is looked at this long after it last moved
+    index_list_most: Integer = 1048576       -- bytes in one command list sent to the index or added to a queue
 }
 
 ------------------------------------------------------------
@@ -535,6 +593,22 @@ contract Conductor {
         -- the room hears changes; one wanting mixer also ends when the
         -- deck's level does. The deck sends MPD noidle, and the client gets
         -- MPD's changes and the deck's together.
+
+    @invariant PlaylistsAreTheIndexs
+        -- Only with playlists kept on the index (--playlists HOST:PORT).
+        -- listplaylists, listplaylist, listplaylistinfo, playlistlength,
+        -- searchplaylist, playlistadd, playlistclear, playlistdelete,
+        -- playlistmove, rename, rm, searchaddpl, and sticker with
+        -- playlist as its second word, are carried out on the index and its answer is
+        -- the client's, byte for byte (rule PlaylistCommandGoesToTheIndex).
+        -- load adds the index's playlist to this room's queue (rule
+        -- PlaylistLoaded). save writes this room's queue to the index
+        -- (rule QueueSaved). A sticker on a song is this room's MPD's as
+        -- before. An idle wanting stored_playlist or sticker also ends
+        -- when one changes on the index (rule IdleWakesForTheIndex).
+        -- At the room's port of a room that follows another, these are
+        -- the followed room's Conductor's to carry out, like everything
+        -- but the level there.
 }
 
 ------------------------------------------------------------
@@ -1045,6 +1119,381 @@ rule ClientLevel {
 }
 
 ------------------------------------------------------------
+-- Saved playlists on the index (Playlists.hs, PlaylistsRun.hs)
+------------------------------------------------------------
+
+-- Every rule here requires deck.playlists != null: the deck was started
+-- with --playlists HOST:PORT, which volume.nix gives it when
+-- services.nixtune.playlists.onIndex is set and an index is named. The
+-- index is asked on a connection made for the asking and closed after
+-- it, and the asking has an end (config.index_patience).
+
+rule PlaylistCommandGoesToTheIndex {
+    when: ClientSent(client, line)
+    requires: Verb(line) in {listplaylists, listplaylist, listplaylistinfo, playlistlength, searchplaylist, playlistadd, playlistclear, playlistdelete, playlistmove, rename, rm, searchaddpl}
+              or (Verb(line) = sticker and Word(line, 2) = "playlist")
+    ensures:
+        if Reachable(index):
+            Answered(client, IndexsAnswer(line))
+            not SentTo(deck.mpd, line)
+            if Changed(line, a SavedPlaylist): IndexPlaylistsChanged(deck)
+            if Changed(line, a sticker): IndexStickersChanged(deck)
+        else:
+            Answered(client, "ACK [5@0] {VERB} saved playlists are kept on the index at HOST:PORT, which WHY")
+
+    @guidance
+        -- A command list made only of these goes to the index whole, as
+        -- one list, and its answer is the client's. A list that holds
+        -- one of these beside anything else, or holds a save, is
+        -- refused whole and none of it is run: its halves would be
+        -- carried out on two machines and could not be one change. A
+        -- load among commands for the player is the exception
+        -- (PlaylistLoaded). The page sends no list that is refused: its
+        -- playlist edits are lists of playlist commands alone, its saves
+        -- go alone, and a queue made from a playlist is clear, load,
+        -- play.
+}
+
+rule BookmarkFollowsRenameAndRemoval {
+    when: ClientSent(client, "rename OLD NEW") or ClientSent(client, "rm NAME")
+    ensures:
+        if rename and it succeeded: SavedPlaylist(NEW).bookmark = old(SavedPlaylist(OLD).bookmark) and no sticker nixtune.resume is left under OLD
+        if rename and it was refused: SavedPlaylist(OLD).bookmark = old(SavedPlaylist(OLD).bookmark)
+        if rm: no sticker nixtune.resume is left under NAME
+        if deck.loaded.name = OLD: deck.loaded.name = NEW
+        if deck.loaded.name = NAME and rm succeeded: deck.loaded = null
+
+    @guidance
+        -- MPD keeps a playlist's stickers under its name and leaves
+        -- them there. Seen with MPD 0.24.20: after rename, sticker get
+        -- under the new name finds nothing, and the old sticker answers
+        -- again once a playlist is given the old name. So the deck reads
+        -- the bookmark and deletes it before the rename, and sets it
+        -- afterwards under whichever name the playlist then has. The
+        -- page does the same for nixtune.color and nixtune.rule.
+}
+
+rule PlaylistLoaded {
+    when: Asked(by, "load NAME [RANGE]")
+        -- by a Conductor client, alone or in a command list, or by a
+        -- page in a cut
+    ensures:
+        let wanted = Ranged(RANGE, [e for e in SavedPlaylist(NAME).entries if PlayableBy(deck.mpd, e)])
+        for e in wanted in order: SentTo(deck.mpd, "add " + Quoted(e))
+        not SentTo(deck.mpd, "load ...")
+        if QueueEmptyAtThatPoint and RANGE = null and wanted != []: QueueBecomesAPlaylist(deck, NAME, wanted)
+        if some line or entry was left out: Journal("playlists: NAME: N entries left out, ...")
+
+    @guidance
+        -- MPD's own load leaves out what it cannot find and loads the
+        -- rest. The deck does the same in two steps that need no
+        -- question for each file. The index's listplaylistinfo says
+        -- which lines its database knows (entity SavedPlaylist). An
+        -- address is also checked against the kinds this room's MPD
+        -- plays (its urlhandlers): the index's MPD and a room's need not
+        -- be built alike, and in a command list a track the room refuses
+        -- ends the list there with the rest unsent.
+        -- Sent alone, the adds go as command lists of at most
+        -- config.index_list_most bytes, and an add refused for its one
+        -- track (MPD's errors 50 and 2) is passed over and the rest
+        -- sent; the client gets OK, or the last refusal when nothing at
+        -- all was added. In a list or a cut they are part of that one
+        -- change, and a refusal is the client's, naming load and its
+        -- place in the client's list (AnAnswerCountsTheClientsCommands).
+        -- RANGE is START:END, START: or N, as MPD reads it. A third
+        -- word, MPD 0.23.1's place in the queue, is refused: no client
+        -- of nixtune's sends it.
+        -- A playlist the index does not have is MPD's own refusal, "ACK
+        -- [50@i] {load} No such playlist".
+        -- QueueEmptyAtThatPoint: after a clear earlier in the same
+        -- commands, or, for a load sent alone, MPD's status says its
+        -- queue holds nothing.
+}
+
+rule QueueBecomesAPlaylist {
+    when: QueueBecomesAPlaylist(deck, name, entries)
+    ensures:
+        let again = deck.left_playing = {name, at} and now - at <= config.restart_within
+        deck.left_playing = null
+        if again:
+            -- PlaylistAskedForAgain
+            deck.loaded = Loaded(name, entries, start: fresh(null), started: false)
+            if deck.resume != off: BookmarkToRemove(deck, name)
+        else:
+            let mark = deck.pending[name] if name in deck.pending else SavedPlaylist(name).bookmark
+            deck.loaded = Loaded(name, entries, start: fresh(StartFor(deck.resume, entries, mark)), started: false)
+
+    @guidance
+        -- StartFor: nothing when resume is off, when there is no
+        -- bookmark, or when its uri is not among the entries. Otherwise
+        -- the entry that is its uri, and of several the one nearest its
+        -- pos, so a playlist edited since, or loaded by a room that
+        -- could not play one of its lines, is still taken up at the
+        -- right track. The moment is the bookmark's elapsed by
+        -- position, unless that is under config.start_grace, and 0 by
+        -- track. Entry 0 at 0 is nothing: a plain play is that already.
+        -- PlaylistAskedForAgain. A playlist that was PLAYING when the
+        -- queue was emptied, and is loaded again within
+        -- config.restart_within, starts from the top and has no
+        -- bookmark: asking for what is already on means "from the
+        -- start". Home Assistant's select_source and the page's play
+        -- button both send clear, load, play, so either does it. A
+        -- playlist that was paused, or one asked for later, is taken up
+        -- where it was. At 20 s the window caught a queue emptied by
+        -- hand and the playlist asked for a moment after; it is 5 s.
+}
+
+rule PlaylistTakenUp {
+    when: Asked(by, "play")                -- no place given
+    requires: deck.loaded.start = fresh(at) and at != null
+    requires: NothingPlayingAtThatPoint
+    requires: the load was earlier in the same commands, or deck.mpd's queue still holds deck.loaded.entries[at.pos] at at.pos
+    ensures: SentTo(deck.mpd, "seek " + at.pos + " " + at.elapsed) in place of the play
+    ensures: deck.loaded.start = used and deck.loaded.started
+    ensures: Journal("playlists: NAME is taken up where it was left, at track N")
+
+    @guidance
+        -- MPD's seek starts a stopped queue at that entry and moment in
+        -- one step: seen with MPD 0.24.20, stopped, "seek 1 9.5", then
+        -- playing at 9.500 of entry 1. Streaming, it is a track started
+        -- from silence, and rises as one (rule FirstSoundRises).
+        -- Anything else that starts the queue (play N, playid, seek,
+        -- seekid, seekcur, next, previous) goes to MPD as it is and uses
+        -- the start up: starting a playlist at a row starts it at that
+        -- row. A plain play with MPD paused is MPD's own resume.
+        -- The third requirement is for a load and a play that come
+        -- apart: somebody may have changed the queue between them, and
+        -- a seek to a number would then land on another track.
+}
+
+rule PlaylistLeft {
+    when: Asked(by, "clear" | "stop" | "pause" | "pause 1")
+    requires: deck.loaded != null and deck.resume != off
+    ensures:
+        let place = LeftAt(deck.loaded, RoomNow(deck))
+        if place != nothing_to_say: BookmarkTaken(deck, deck.loaded.name, place)
+        if clear and place != nothing_to_say and RoomNow(deck).state = play:
+            deck.left_playing = {deck.loaded.name, now}
+        if clear: deck.loaded = null
+    ensures: the command goes on to MPD as it was, and is not held for the index
+
+    @guidance
+        -- RoomNow is what the Conductor would tell a client at that
+        -- moment: MPD's status and current song, with the song the room
+        -- hears and how far into it in their place while the deck
+        -- streams (contract Conductor, StatusIsWhatTheRoomHears). It is
+        -- asked of this room's own MPD on loopback.
+        -- LeftAt: nothing to say while the room is stopped, or on a
+        -- track that is not one of the loaded entries (something added
+        -- to the queue beside the playlist). Otherwise the entry that
+        -- is the room's file, nearest the entry last bookmarked, and
+        -- the seconds into it. Within config.end_grace of the end of a
+        -- track longer than that, the place is the start of the entry
+        -- after it, and after the last entry there is no place: the
+        -- bookmark is removed. Seen before the rule was written: a
+        -- playlist left 0.2 s from the end of its last track was taken
+        -- up there, played 0.2 s and stopped, every time it was asked
+        -- for.
+        -- With clear (resume off too) the queue is no longer the
+        -- playlist's.
+}
+
+rule PlaylistMovesOn {
+    when: RoomMoved(deck)                  -- MPD's song, MPD's state or the song heard changed, config.bookmark_settle ago
+    requires: deck.loaded != null and deck.resume != off
+    ensures:
+        if RoomNow(deck).state = stop and RoomNow(deck).song = null and deck.loaded.started and deck.loaded.start = used:
+            -- PlaylistPlayedOut
+            BookmarkToRemove(deck, deck.loaded.name)
+            deck.loaded = null
+            Journal("playlists: NAME played to its end; it starts from the top next time")
+        else if LeftAt(deck.loaded, RoomNow(deck)) != nothing_to_say:
+            BookmarkTaken(deck, deck.loaded.name, LeftAt(deck.loaded, RoomNow(deck)))
+            deck.loaded.started and deck.loaded.start = used
+
+    @guidance
+        -- MPD has no current song only when its queue ran out or was
+        -- emptied, and an emptied queue is no longer a playlist's
+        -- (PlaylistLeft). After a stop it still has one: seen with MPD
+        -- 0.24.20, "song: 1" after stop, and no song line at all after
+        -- the last track ended.
+        -- NOT ON A TIMER. Every sticker written on the index wakes every
+        -- page of every room to read the playlists' stickers again, and
+        -- the moments that matter are taken when they happen
+        -- (PlaylistLeft). A room that loses power is taken up at the
+        -- start of the track it was in.
+        -- Also once when the deck starts, for a deck restarted while its
+        -- room plays. With only the name known, the entries are asked of
+        -- the index first.
+}
+
+rule BookmarkWritten {
+    when: BookmarkTaken(deck, name, mark) or BookmarkToRemove(deck, name)
+    ensures: deck.pending[name] = mark     -- the newest for each playlist; a removal is one
+    ensures:
+        eventually, while Reachable(index):
+            SavedPlaylist(name).bookmark = deck.pending[name]
+            name not in deck.pending, unless a newer one was taken meanwhile
+
+    @guidance
+        -- One writer thread. A bookmark the index refuses for good
+        -- (no such playlist, no permission, an MPD that keeps no
+        -- stickers on playlists) is journalled and not tried again; with
+        -- MPD's error 4 the line names
+        -- services.nixtune-index.playlists.stickers. While the index
+        -- does not answer the journal says so once and the writer tries
+        -- every config.index_retry.
+        -- Until it is written the room goes by what it took
+        -- (QueueBecomesAPlaylist reads deck.pending first), so a
+        -- playlist paused and asked for again at once is taken up at the
+        -- pause and not at what the index still holds.
+}
+
+rule QueueSaved {
+    when: ClientSent(client, "save NAME [create | append | replace]")
+    ensures:
+        let queue = [file of each track in deck.mpd's queue]
+        if NAME is empty or holds a slash or a newline: Answered(client, "ACK [2@0] {save} playlist name is invalid...")
+        else if Exists(SavedPlaylist(NAME)) and mode = create: Answered(client, "ACK [56@0] {save} Playlist already exists")
+        else:
+            SavedPlaylist(NAME).lines =
+                (if mode = append: old(lines) else: []) + [f for f in queue if TakenByTheIndex(f)]
+            Answered(client, "OK")
+            IndexPlaylistsChanged(deck)
+            not SentTo(deck.mpd, "save ...")
+
+    @guidance
+        -- As playlistadd lines in command lists of at most
+        -- config.index_list_most bytes, after a playlistclear when
+        -- replacing. MPD runs a list as one step, so a queue that fits
+        -- one list is replaced in one step; a longer one is not.
+        -- WHAT THE INDEX DOES NOT KNOW IS LEFT OUT. MPD's own save
+        -- writes down whatever the queue holds. The index takes an
+        -- entry only when its database has it or it is an address it
+        -- can play, so a download the index has not walked to yet is
+        -- not saved. The journal says how many were ("saved 2 of 3").
+        -- When nothing of a queue that holds something was taken, the
+        -- client gets the index's refusal and not OK.
+        -- An empty queue makes an empty playlist, as MPD's does. There
+        -- is no command for that and playlistclear refuses a name that
+        -- is not there (seen with MPD 0.24.20), so the deck has the
+        -- index save its own queue, which is empty because nothing can
+        -- be queued there over the network, and clears it after.
+}
+
+rule IdleWakesForTheIndex {
+    when: IndexPlaylistsChanged(deck) or IndexStickersChanged(deck)
+    ensures:
+        for c in deck.clients waiting in idle:
+            if c wants stored_playlist (or everything) and playlists changed: Woken(c, "changed: stored_playlist")
+            if c wants sticker (or everything) and stickers changed: Woken(c, "changed: sticker")
+
+    @guidance
+        -- The room's own MPD never reports either for a playlist on the
+        -- index, and the page reads the saved playlists again only when
+        -- told they changed. The deck keeps one connection to the index
+        -- in "idle stored_playlist sticker", so a change made in any
+        -- room reaches the pages of every room, and it counts its own
+        -- changes at once without waiting for the index to say so.
+        -- The idle is ended with noidle and begun again every
+        -- config.index_watch: an index that went away without a word is
+        -- then noticed, journalled once, and tried every
+        -- config.index_retry. When the connection is made again both
+        -- counts move, for whatever changed meanwhile.
+}
+
+rule PagesCutPrepared {
+    when: PageSent(page, cut of lines)
+    requires: some line is a load, or (deck.loaded != null and some line starts, stops or empties the queue)
+    ensures:
+        if Prepared(lines) = refused(why): Told(page, "err " + why) and nothing of the cut reaches MPD
+        else: CutAsked(page, listed(false), Prepared(lines).lines)
+
+    @guidance
+        -- The page's cuts do not pass the Conductor: they come in at the
+        -- pages' side door and go to the engine. Prepared is the same
+        -- looking-at the Conductor gives a client's commands
+        -- (PlaylistLoaded, PlaylistLeft, PlaylistTakenUp), done in the
+        -- page's own reader thread with a connection to MPD made for
+        -- it, before the cut is handed to the engine. The engine is not
+        -- changed by any of this and sees only add, seek and the rest.
+}
+
+rule RoomsOwnPlaylistsCopied {
+    when: OperatorRuns("nixtune-deck playlists-to-index --mpd ROOM --index INDEX --room NAME [--apply]")
+    ensures:
+        for p in the room's own MPD's saved playlists:
+            let files = [l for l in p.lines if the room could queue it]
+            if SavedPlaylist(p.name) exists with lines = files: nothing
+            else:
+                let as = the first of p.name, "p.name (NAME)", "p.name (NAME 2)", ... that the index does not have,
+                         or nothing when one of them has lines = files
+                if as != nothing and --apply: SavedPlaylist(as).lines = files and its stickers are p's
+        Printed(one line for each playlist saying which of these it was)
+        not Changed(the room's own playlists)
+        if not --apply: not Changed(index)
+
+    @guidance
+        -- For the playlists a room saved before its playlists were on
+        -- the index. volume.nix installs it on such a room as
+        -- `nixtune-playlists-to-index`, with the room's own MPD (its
+        -- backend port) and the index filled in.
+        -- Never over a playlist that differs, and a second run copies
+        -- nothing. What is compared and copied is what the room could
+        -- queue: copying every line and letting the index refuse some
+        -- made the second run see a different playlist from the one the
+        -- first had written and copy it again as "NAME (ROOM)" (seen in
+        -- the test rig before this was so).
+}
+
+invariant NoPlaylistCommandReachesTheRoomsMpd {
+    -- With playlists on the index, this room's MPD is never sent a
+    -- command that reads or writes its own saved playlists, by any
+    -- client or page, so a room cannot grow a second set. Its own
+    -- playlist directory is left as it was.
+    for d in Decks where d.playlists != null:
+        not SentTo(d.mpd, line) for any line whose verb is load, save, rm, rename, searchaddpl, searchplaylist, playlistlength, playlistadd, playlistclear, playlistdelete, playlistmove, listplaylists, listplaylist or listplaylistinfo
+}
+
+invariant TheRoomNeverWaitsOnTheIndexToPlay {
+    -- A command that is not about a saved playlist is never held for
+    -- the index: a pause, a stop, a skip, a level and a new queue of
+    -- tracks take what they took before. A bookmark is taken from the
+    -- room at once and written behind its back (BookmarkWritten). Only
+    -- a command that needs the index (a playlist command, a load, a
+    -- save) waits for it, at most config.index_patience, and is then
+    -- refused with a line that names the index.
+    for d in Decks where d.playlists != null:
+        for line where Place(line) = null:
+            not WaitsFor(line, index)
+}
+
+invariant ABookmarkIsOnItsPlaylist {
+    -- A bookmark names an entry the room had loaded and a moment in it.
+    -- One that no longer fits the playlist is not used: the playlist
+    -- starts from the top.
+    for p in SavedPlaylists where p.bookmark != null:
+        TakenUpAt(p) = null or p.entries[TakenUpAt(p).pos] = p.bookmark.uri
+}
+
+invariant AnAnswerCountsTheClientsCommands {
+    -- A client gets one list_OK for each command it sent, when its
+    -- list asked for them, and a refusal that names its own command and
+    -- that command's place in its own list, however many commands the
+    -- deck sent MPD in their place. A refused add that stood for a load
+    -- is a refused load.
+    true
+}
+
+invariant NothingOnTheRoomIsRemoved {
+    -- Keeping playlists on the index, and copying a room's own to it,
+    -- remove and change nothing in the room's own playlist directory.
+    -- Turning the option off shows the room its own playlists again as
+    -- they were.
+    true
+}
+
+------------------------------------------------------------
 -- Invariants (checked on every build by test/EngineSpec.hs, in a
 -- pretend room: an MPD that decodes instantly into a 21 ms pipe and keeps
 -- 0 to 25 frames of old sound in its stdio buffer after a jump, a reader,
@@ -1227,6 +1676,62 @@ invariant BoundedWaits {
 -- playing, and a refusal. RequestsSpec: the protocol both ways and the stored
 -- line in both forms. TranslateSpec, MixerSpec (a split included): their
 -- own.
+-- PlaylistsSpec, no socket and no clock: MPD's words read and quoted back
+-- for any bytes; which commands go where; the entries of a
+-- listplaylistinfo reply as MPD 0.24.20 gave it; load's range; save's
+-- mode; command lists kept under half MPD's limit; the answer put back
+-- in terms of the client's commands; the bookmark kept and read back;
+-- the track found where it is now; StartFor for each mode and grace;
+-- LeftAt for playing, paused, the last seconds of a track and of the
+-- last track, and a track beside the playlist. SharedPlaylistsSpec, the
+-- Conductor between a pretend room's MPD and a pretend index, each a
+-- model that answers as MPD 0.24.20 was seen to and stops a list at its
+-- first refusal: the index's playlists listed and changed with nothing
+-- sent to the room's MPD; a sticker on a playlist there and on a song
+-- here; a load as adds, by range, past a track the room refuses,
+-- without an address the room cannot play; clear, load, play as Home
+-- Assistant sends them taken up where another room left it, by
+-- position, by track and not at all with resume off; a plain play left
+-- alone without a bookmark; a row asked for; no resume into a queue
+-- that held something, sent apart or as one list, or was changed since; the bookmark taken at a
+-- pause and at a clear, and not from a track beside the playlist; asked
+-- for again while playing, from the top; asked for again later, taken
+-- up; the room's own bookmark before the index has it; command lists
+-- answered in the client's terms; a list for the index sent whole; a
+-- mixed list refused and none of it run; save in its three modes, with
+-- what the index lacks left out, refused when nothing is taken, empty,
+-- and with a bad name; the bookmark moved by rename and removed by rm;
+-- idle woken by the index, by this room's own change, and not when it
+-- did not ask; the index gone, named in the refusal, with the player's
+-- own commands unaffected; a room that plays on moving the bookmark and
+-- dropping it when the queue runs out; and the copy of a room's own
+-- playlists, dry, applied, and applied again. Every case fails after
+-- ten seconds.
+-- TRIED 2027-01-02 against MPD 0.24.20 built from source, the version
+-- on the index's machine: an index and two rooms, each room's MPD on
+-- the proxy database, with the built deck in front of each (leveling:
+-- the sandbox has no card). A playlist left in one room at 14.069 s of
+-- its second track was started in the other by clear, load, play at
+-- 14.069 s of that track; asked for again while it played it started
+-- from the top; seeked to within five seconds of the end of its last
+-- track it had no bookmark and was journalled as played out when the
+-- queue ended. With the index stopped, listplaylists was refused in 40
+-- ms with a line naming it, a pause took 30 ms, and the bookmark taken
+-- meanwhile was on the index within seconds of its return. A deck
+-- restarted while paused kept its playlist's name and went on
+-- bookmarking. A page's cut of clear, load, play reached MPD as clear,
+-- the adds and a seek. The copy was run dry, applied, and applied again.
+-- NOT TRIED: on a player; a streaming deck with a card; Home Assistant
+-- or Music Assistant themselves (their command sequences were sent by
+-- hand from their source); the page in a browser; two rooms in a zone;
+-- a library or a playlist of real size.
+-- Thirty deliberate faults were put into the playlist code one at a
+-- time (a script copies the package, puts one fault in, and runs the
+-- tests). 28 were caught. The two that were not (a playlist resumed
+-- after something else had been queued in the same command list, and
+-- the room's own bookmark ignored while the index had not written it)
+-- each got a test, and all thirty are caught.
+--
 -- Twenty-five deliberate faults were each caught when the tests were last
 -- written (a script copies the package, puts one fault in, and runs the
 -- tests): no drain after a cut, a tail fading from full gain, no

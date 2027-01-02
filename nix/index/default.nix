@@ -29,21 +29,60 @@
 # so the index holds what a room's own scan would have held.
 #
 # ============================================================================
+# THE ROOMS' SAVED PLAYLISTS
+# ============================================================================
+#
+# The index is an MPD, so it has a playlist directory of its own
+# (playlists under its state directory) and a sticker database. A room
+# with services.nixtune.playlists.onIndex, which is every room that names
+# an index unless it says otherwise, keeps its saved playlists here and
+# not on itself: its deck sends this machine every command about a saved
+# playlist. That is what makes a playlist the same in every room. The
+# deck also keeps, as a sticker on each playlist, where it was last left,
+# so it can be taken up there from any room; the page keeps each
+# playlist's colour and rule the same way.
+#
+# Both are in the state directory with the database, so whatever keeps
+# that across a reboot keeps them.
+#
+# ============================================================================
 # WHO MAY DO WHAT
 # ============================================================================
 #
-# A client on the network can browse and search, and (roomsMayScan, on by
-# default) ask for the library to be walked again. A room needs that for
-# anything it writes into the library itself: the YouTube helper's
-# download cannot be queued until the index has seen it. MPD has no
-# permission for a scan alone. The one that carries it is "control", which
-# also lets a client press play and stop on a daemon with an empty queue
-# and no sound output. Nothing can be queued over the network, and outputs
-# and the daemon itself answer only to the socket on this machine,
-# /run/nixtune-index/socket, which is also how the daily rescan asks.
+# MPD has four permissions and this module gives clients on the network
+# three of them or fewer:
 #
-# With roomsMayScan off the port is read and nothing else, and what a room
-# writes into the library turns up at the next rescan here.
+#   read      always. Browse, search, list the saved playlists.
+#   control   with roomsMayScan or playlists.enable, both on by default.
+#             Ask for the library to be walked again, which a room needs
+#             for anything it writes into the library itself (the YouTube
+#             helper's download cannot be queued until the index has seen
+#             it); and save, change, rename and remove a saved playlist.
+#             MPD has no permission for either alone. "control" also lets
+#             a client press play and stop on a daemon with an empty
+#             queue and no sound output.
+#   admin     with playlists.stickers, on by default. MPD gives its
+#             sticker command to nobody with less, and a playlist's
+#             colour, its rule and where it was left are stickers. It is
+#             the whole of MPD's last permission, so a machine on the
+#             network can also stop this daemon (systemd starts it
+#             again), turn its one null output off and on, and mount
+#             storage into its database, which would put files in the
+#             index that no room can open. Every room's own MPD already
+#             grants all of that to the same network when its port is
+#             open. With playlists.stickers off nothing on the network
+#             has it: the playlists are still shared, every page works
+#             out a playlist's colour from its name, a smart playlist's
+#             rule is not kept, and a playlist always starts from the top.
+#   add       never. Nothing can be queued over the network.
+#
+# The socket on this machine, /run/nixtune-index/socket, has all four,
+# which is how the daily rescan asks.
+#
+# With roomsMayScan and playlists.enable both off the port is read and
+# nothing else: what a room writes into the library turns up at the next
+# rescan here, and the playlists kept here can be listed and loaded by
+# the rooms and changed by none.
 #
 # ============================================================================
 # HOW FAR IT HAS GOT
@@ -118,7 +157,7 @@ let
     bind_to_address "${cfg.address}"
     bind_to_address "${socket}"
     port "${toString cfg.port}"
-    default_permissions "${if cfg.roomsMayScan then "read,control" else "read"}"
+    default_permissions "${lib.concatStringsSep "," networkMay}"
     local_permissions "read,add,control,admin"
     auto_update "no"
     zeroconf_enabled "no"
@@ -137,6 +176,13 @@ let
     )}
   '';
   mpc = "${lib.getExe pkgs.mpc} --host ${socket}";
+
+  # What a client on the network may do. "Who may do what", above.
+  networkMay = [
+    "read"
+  ]
+  ++ lib.optional (cfg.roomsMayScan || cfg.playlists.enable) "control"
+  ++ lib.optional (cfg.playlists.enable && cfg.playlists.stickers) "admin";
 
   # Asks the index what it holds and writes it down for Prometheus. See
   # "How far it has got" above for the series.
@@ -297,8 +343,42 @@ in
         can play the download only once the index has seen it, and the
         page's rescan button asks the same way. It is MPD's "control"
         permission for clients on the network; nix/index/default.nix,
-        "Who may do what", says what else that covers.
+        "Who may do what", says what else that covers. playlists.enable
+        gives the same permission, so turning this off alone does not
+        take it away.
       '';
+    };
+
+    playlists = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Whether a room may save, change, rename and remove the saved
+          playlists kept here (services.nixtune.playlists.onIndex on the
+          rooms). It is MPD's "control" permission for clients on the
+          network, the same one roomsMayScan gives. Off, with
+          roomsMayScan off too, the rooms can list and load the playlists
+          here and change none.
+        '';
+      };
+      stickers = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Whether a room may keep stickers on the playlists here: each
+          playlist's colour and rule, which the page keeps, and where it
+          was last left, which the deck keeps so a playlist is taken up
+          there from any room (services.nixtune.playlists.resume).
+
+          MPD gives its sticker command only to a client with its "admin"
+          permission, so this gives "admin" to every client on the
+          network. nix/index/default.nix, "Who may do what", says what
+          else that lets such a client do to this daemon. Off, the
+          playlists are still shared and always start from the top.
+          Needs playlists.enable.
+        '';
+      };
     };
 
     rescan = lib.mkOption {

@@ -129,6 +129,71 @@ in
       };
     };
 
+    playlists = {
+      onIndex = mkOption {
+        type = types.bool;
+        default = config.services.nixtune.library.index.host != null;
+        defaultText = lib.literalExpression "config.services.nixtune.library.index.host != null";
+        description = ''
+          Keep saved playlists on the machine that keeps the library's
+          index (library.index) and not on this room. Every room that
+          does so has the same playlists: one saved, edited, renamed or
+          removed in one room is so in all of them, on the page and for
+          any MPD client (Home Assistant lists them as the room's
+          sources). On by default wherever an index is named.
+
+          The rooms change nothing by themselves when this turns on: a
+          playlist saved on a room before is still in that room's own
+          MPD, and no longer listed. `nixtune-playlists-to-index` on the
+          room copies them to the index (it prints what it would do, and
+          writes with --apply). Nothing on the room is removed.
+
+          While the index does not answer, a room goes on playing and
+          its saved playlists cannot be listed, loaded or changed. Only
+          on a host where nixtune-deck runs (a sound output and the
+          page): the deck's Conductor is what sends playlist commands to
+          the index. The index has to allow it
+          (services.nixtune-index.playlists).
+        '';
+      };
+      resume = mkOption {
+        type = types.enum [
+          "position"
+          "track"
+          "off"
+        ];
+        default = "position";
+        description = ''
+          With playlists.onIndex: where a playlist starts when the queue
+          is made from it and started with a plain play, which is what
+          the page's play button on a saved playlist sends and what Home
+          Assistant sends for `media_player.select_source`.
+
+          "position": the track and the moment it was last left at, in
+          whichever room that was. "track": the start of that track.
+          "off": the top, always, and no room keeps where it was.
+
+          A playlist is left where the room is when it is paused,
+          stopped or the queue is replaced, and a room that plays on
+          moves it from track to track. Played to its end it starts from
+          the top. Asked for again while it is playing it starts from
+          the top. Starting a playlist at one of its rows starts it at
+          that row. It is kept as an MPD sticker on the playlist, on the
+          index, which needs MPD 0.24 there and
+          services.nixtune-index.playlists.stickers.
+        '';
+      };
+      room = mkOption {
+        type = types.str;
+        default = config.networking.hostName;
+        defaultText = lib.literalExpression "config.networking.hostName";
+        description = ''
+          The name this room writes beside where it left a playlist, for
+          a person reading the sticker. Nothing reads it back.
+        '';
+      };
+    };
+
     library.export = mkOption {
       type = types.nullOr types.str;
       default = null;
@@ -742,6 +807,10 @@ in
       {
         assertion = wantWifi -> config.networking.networkmanager.enable;
         message = "services.nixtune.wifi.ssid is set but networking.networkmanager.enable is false; the wifi profile is written through NetworkManager.";
+      }
+      {
+        assertion = cfg.playlists.onIndex -> cfg.library.index.host != null;
+        message = "services.nixtune.playlists.onIndex is set but services.nixtune.library.index.host is null: there is no index to keep the playlists on.";
       }
     ];
 

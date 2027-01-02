@@ -239,10 +239,34 @@ let
     group.control.card
     "--group-control"
     group.control.name
+  ]
+  ++ lib.optionals shared [
+    "--playlists"
+    index
+    "--playlists-room"
+    cfg.playlists.room
+    "--playlists-resume"
+    cfg.playlists.resume
   ];
 
   grouped = streaming && cfg.multiroom.enable;
   group = cfg.multiroom.deck;
+
+  # Saved playlists on the library's index (services.nixtune.playlists):
+  # the Conductor sends every playlist command there.
+  shared = cfg.playlists.onIndex && cfg.library.index.host != null;
+  index = "${cfg.library.index.host}:${toString cfg.library.index.port}";
+
+  # Copies the playlists this room's own MPD still holds to the index.
+  # It asks MPD itself, on its own port behind the deck, since the deck's
+  # port now answers for the index.
+  playlistsToIndex = pkgs.writeShellScriptBin "nixtune-playlists-to-index" ''
+    exec ${lib.getExe deck} playlists-to-index \
+      --mpd 127.0.0.1:${toString cfg.mpd.backendPort} \
+      --index ${lib.escapeShellArg index} \
+      --room ${lib.escapeShellArg cfg.playlists.room} \
+      "$@"
+  '';
 in
 {
   options.services.nixtune = {
@@ -320,6 +344,8 @@ in
         cfg.mpd.port
         cfg.mpd.roomPort
       ];
+
+      environment.systemPackages = lib.optional shared playlistsToIndex;
 
       assertions = [
         {

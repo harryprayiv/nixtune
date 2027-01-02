@@ -13,11 +13,13 @@ module Nixtune.Deck.Run
   , Options (..)
   , StreamOptions (..)
   , GroupOptions (..)
+  , PlaylistOptions (..)
   , parseOptions
   ) where
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.STM
+import Control.Exception (SomeException, bracket, try)
 import Control.Monad (foldM, forM, forM_, unless, when)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as B
@@ -34,7 +36,11 @@ import Nixtune.Deck.Conductor
 import Nixtune.Deck.Mixer
 import Nixtune.Deck.MpdLink
 import Nixtune.Deck.Pages
-import Nixtune.Deck.Requests (Settings)
+import Nixtune.Deck.Lines (closeConn)
+import Nixtune.Deck.MpdText (Status (..))
+import Nixtune.Deck.Playlists (Ack (..), ResumeMode (..), readAck, readResumeMode)
+import Nixtune.Deck.PlaylistsRun (Prepared (..), RoomAsk (..), movePlaylists, needsPreparing, newShared, prepare, spawnBookmarker, startShared)
+import Nixtune.Deck.Requests (Request (..), Settings)
 import Nixtune.Deck.ScrobbleRun (scrobbleMain)
 import Nixtune.Deck.Level (isMute)
 import Nixtune.Deck.LyricsRun (lyricsMain)
@@ -74,6 +80,19 @@ data Options = Options
     optControl :: Maybe Card.Control
   , -- | Present on a room that can play in a group (multiroom).
     optGroup :: Maybe GroupOptions
+  , -- | Present when saved playlists are kept on the library's index.
+    optPlaylists :: Maybe PlaylistOptions
+  }
+
+-- | The command line's part for saved playlists kept on the library's
+-- index and not on this room's MPD.
+data PlaylistOptions = PlaylistOptions
+  { -- | The index.
+    poIndex :: Addr
+  , -- | This room's name, written into the bookmarks it leaves.
+    poRoom :: String
+  , -- | What a plain play does with a queue just made from a playlist.
+    poResume :: ResumeMode
   }
 
 -- | The command line's part for a room in a group of rooms.
@@ -119,6 +138,8 @@ usage =
     , "                 [--amixer PATH --card ALSA-ID --control NAME]"
     , "                 [--group-stream PATH --group-rate N --group-sample s32|s16"
     , "                  [--group-amixer PATH --group-card ALSA-ID --group-control NAME]]"
+    , "                 [--playlists HOST:PORT [--playlists-room NAME]"
+    , "                  [--playlists-resume position|track|off]]"
     , ""
     , "  With --feed the deck streams: MPD's pipe output feeds it and it writes the card."
     , "  Without it the deck levels: the card's control (with --amixer) or MPD's volume."
@@ -132,6 +153,16 @@ usage =
     , "  what the room is hearing (Home Assistant, Music Assistant): this machine's MPD,"
     , "  or the Conductor of the room this one follows, which the multiroom coordinator"
     , "  names with nixtune_follow. The level is this room's own at that door always."
+    , ""
+    , "  With --playlists HOST:PORT saved playlists are kept on the library's index there"
+    , "  (services.nixtune-index) and not on this room's MPD, so every room has the same"
+    , "  ones. A plain play on a queue just loaded from a playlist starts where that"
+    , "  playlist was left, in whichever room: at the moment (position, the default), at"
+    , "  the start of the track (track), or always at the top (off)."
+    , ""
+    , "nixtune-deck playlists-to-index --mpd HOST:PORT --index HOST:PORT --room NAME [--apply]"
+    , "  Copy the playlists this room's own MPD keeps to the index. Nothing on the room is"
+    , "  changed. Without --apply nothing is written and what would be done is printed."
     , ""
     , "nixtune-deck feed --socket PATH"
     , "  What MPD's pipe output runs: hands its standard input to the deck."
@@ -191,7 +222,31 @@ parseOptions ws = do
           | otherwise -> Left ("--group-rate must be --rate or a half or a quarter of it, not " <> show gr <> " for " <> show (soRate so))
         Nothing -> Right ()
       Right (Just (GroupOptions path gr smp ctl))
-  Right (Options pages conductor room mpd dir fo fi xf stream control grp)
+  pl <- case get "playlists" of
+    Nothing -> Right Nothing
+    Just hp -> do
+      index <- parseAddr "playlists" hp
+      mode <- case get "playlists-resume" of
+        Nothing -> Right ResumePosition
+        Just v -> maybe (Left ("--playlists-resume is position, track or off, not " <> v)) Right (readResumeMode v)
+      Right (Just (PlaylistOptions index (fromMaybe "room" (get "playlists-room")) mode))
+  Right (Options pages conductor room mpd dir fo fi xf stream control grp pl)
+  where
+    pairsOf (('-' : '-' : k) : v : rest) = ((k, v) :) <$> pairsOf rest
+    pairsOf [] = Right []
+    pairsOf (w : _) = Left ("unexpected: " <> w)
+
+-- | The command line after @playlists-to-index@: the room's MPD, the
+-- index, the room's name, and whether to write.
+moveOptions :: [String] -> Either String (Addr, Addr, String, Bool)
+moveOptions ws = do
+  let apply = "--apply" `elem` ws
+  kv <- pairsOf (filter (/= "--apply") ws)
+  let need k = maybe (Left ("missing --" <> k)) Right (lookup k kv)
+  mpd <- need "mpd" >>= parseAddr "mpd"
+  index <- need "index" >>= parseAddr "index"
+  room <- need "room"
+  Right (mpd, index, room, apply)
   where
     pairsOf (('-' : '-' : k) : v : rest) = ((k, v) :) <$> pairsOf rest
     pairsOf [] = Right []
@@ -222,6 +277,11 @@ main = do
           Left why -> hPutStrLn stderr ("nixtune-deck: the card was not yielded: " <> why) >> exitFailure
     ("scrobble" : rest) -> scrobbleMain rest
     ("lyrics" : rest) -> lyricsMain rest
+    ("playlists-to-index" : rest) -> case moveOptions rest of
+      Left why -> hPutStrLn stderr (why <> "\n\n" <> usage) >> exitFailure
+      Right (mpd, index, room, apply) -> do
+        ok <- movePlaylists mpd index (B.pack room) apply
+        unless ok exitFailure
     ("run" : rest) -> case parseOptions rest of
       Right o -> runDeck o
       Left why -> hPutStrLn stderr (why <> "\n\n" <> usage) >> exitFailure
@@ -304,11 +364,46 @@ runDeck o = do
   drainV <- newTVarIO 0
   worker <- spawnWorker (optMpd o) post
   spawnWatcher (optMpd o) post
-  pages <- servePages (optPages o) post
   target' <- newTVarIO target
   follow <- newTVarIO Nothing
   roomConns <- newTVarIO M.empty
-  let conductor = Conductor (optMpd o) post audible replies target' nowMs follow roomConns
+  playlists <- forM (optPlaylists o) $ \po ->
+    newShared (poIndex po) (B.pack (poRoom po)) (poResume po) (Just (optStateDir o)) nowMs journal
+  let conductor = Conductor (optMpd o) post audible replies target' nowMs follow roomConns playlists
+      -- The room's own MPD, asked on a connection made for the asking.
+      -- Nothing when MPD does not answer.
+      askMpd :: (RoomAsk -> IO a) -> IO (Maybe a)
+      askMpd f = do
+        r <- try (bracket (openMpd (optMpd o)) (\c -> try (closeConn c) :: IO (Either SomeException ())) (f . roomAskOn conductor))
+        pure (either (\(_ :: SomeException) -> Nothing) Just r)
+      -- A page's cut on its way to the engine. With playlists kept on
+      -- the index, a load in it becomes the playlist's tracks, and the
+      -- cut is looked at for where a playlist is left or taken up
+      -- ("Nixtune.Deck.PlaylistsRun"). A cut that cannot be prepared is
+      -- refused to its page and does not reach MPD.
+      postPage ev = case (playlists, ev) of
+        (Just sh, Asked (FromPage c) (Cut ls)) -> do
+          need <- needsPreparing sh ls
+          if not need
+            then post ev
+            else do
+              r <- askMpd (\ra -> prepare sh ra ls)
+              case r of
+                Just (Right pr) -> post (Asked (FromPage c) (Cut (prLines pr)))
+                Just (Left refusal) -> post (Refused c (inWords refusal))
+                Nothing -> post (Refused c "MPD did not answer")
+        _ -> post ev
+      -- MPD's refusal as a page shows it: the command and why.
+      inWords refusal = case readAck (B.filter (/= '\n') refusal) of
+        Just a -> ackVerb a <> ": " <> ackWhy a
+        Nothing -> B.filter (/= '\n') refusal
+  pages <- servePages (optPages o) postPage
+  forM_ playlists $ \sh -> do
+    startShared sh
+    -- Whatever changes when the room moves on: MPD's song and state,
+    -- and the song the room hears.
+    let moved = fmap (\a -> (fmap stState (auStatus a), auStatus a >>= stSongId, fmap hsId (auHeard a))) <$> readTVar audible
+    spawnBookmarker sh moved (fmap (>>= id) (askMpd raNow))
   serveConductor Machine (optConductor o) conductor
   forM_ (optRoom o) $ \a -> serveConductor Room a conductor
   card <- forM (optStream o) $ \so -> do

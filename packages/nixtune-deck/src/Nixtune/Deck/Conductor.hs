@@ -5,7 +5,7 @@
 -- another port, where only the deck connects.
 --
 -- Almost everything passes straight through, one request and its reply
--- at a time, byte for byte. The Conductor steps in for eight things, so
+-- at a time, byte for byte. The Conductor steps in for nine things, so
 -- that every client changes what the room hears the way the page does:
 --
 -- * A command that changes what the room hears while MPD is playing (a
@@ -52,6 +52,14 @@
 --   still hears the end of the last song, is that last song.
 -- * @idle@ also wakes when the song the room hears changes, or the level
 --   does, since MPD's own idle cannot know either.
+-- * With playlists kept on the library's index ("Nixtune.Deck.Playlists"),
+--   every command about a saved playlist is carried out there and not on
+--   this room's MPD: the ones that read or change a playlist go to the
+--   index as they are, @load@ adds the index's playlist to this room's
+--   queue, @save@ writes this room's queue to the index, and @idle@
+--   also wakes when a playlist changes on the index. A plain @play@ on
+--   a queue just made from a playlist starts where that playlist was
+--   left, in whichever room it was left.
 --
 -- THE ROOM'S DOOR. The Conductor listens a second time, on the room's
 -- port, for clients that want the room and not this machine's MPD: Home
@@ -86,6 +94,7 @@ module Nixtune.Deck.Conductor
   , askYield
   , rewriteStatus
   , heardCurrent
+  , roomAskOn
   ) where
 
 import Control.Concurrent (forkIO)
@@ -99,7 +108,9 @@ import Network.Socket
 import Network.Socket qualified as Net
 import Nixtune.Deck.Engine
 import Nixtune.Deck.Lines
-import Nixtune.Deck.MpdLink (Addr (..), Reply (..), connectTcp, lineMost, readReply)
+import Nixtune.Deck.MpdLink (Addr (..), Reply (..), ask, connectTcp, lineMost, readReply)
+import Nixtune.Deck.Playlists (Place (..), collapse, filesOf, placeOf, roomNowFrom, watched)
+import Nixtune.Deck.PlaylistsRun (Prepared (..), RoomAsk (..), Shared, forward, forwardList, journalled, needsPreparing, prepare, saveQueue, sendSkipping, stickerVersion, storedVersion, unprepared)
 import System.IO (hPutStrLn, stderr)
 import Text.Read (readMaybe)
 import Nixtune.Deck.MpdText
@@ -127,6 +138,9 @@ data Conductor = Conductor
   , -- | How to end each connection at the room's door, for when whom the
     -- room follows changes.
     cdRoomConns :: TVar (M.Map ClientId (IO ()))
+  , -- | Present when saved playlists are kept on the library's index and
+    -- not on this room's MPD.
+    cdPlaylists :: Maybe Shared
   }
 
 -- | Which of the Conductor's two doors a client came in by.
@@ -261,15 +275,6 @@ request con door cid client backend nextLine lines' l = do
   au <- readTVarIO (cdAudible con)
   let verb = verbOf l
       args = drop 1 (B.words l)
-      relay = do
-        sendLines backend [l]
-        reply
-      reply = do
-        r <- readReply backend
-        case r of
-          Nothing -> pure False
-          Just rp -> sendBytes client (replyRaw rp) >> pure True
-      say bytes = sendBytes client bytes >> pure True
   case verb of
     _ | door == Room, verb `elem` ownVerbs -> notHere client verb
     _ | verb == followVerb -> case args of
@@ -330,10 +335,51 @@ request con door cid client backend nextLine lines' l = do
       -- once the engine says so.
       [m] | Just ms <- timed m -> asked (Unmute ms)
       _ -> refuse "takes a time in milliseconds"
-    _
-      | maybe False (`isCut` l) au -> cutWith Bare [l]
-      | otherwise -> relay
+    _ -> case cdPlaylists con of
+      Just sh
+        | Just place <- placeOf l -> case place of
+            AtIndex -> forward sh l >>= say
+            Saves -> saveQueue sh (ask backend ["playlistinfo"]) l >>= say
+            -- The playlist's tracks, added one after the other. A track
+            -- this room's MPD will not take is passed over, as MPD's own
+            -- load passes over what it cannot find.
+            Loads -> prepared sh [l] $ \pr -> do
+              r <- try (sendSkipping "add" "load" backend (prLines pr))
+              case r of
+                Left (_ :: SomeException) -> pure False
+                Right (Left refusal) -> say refusal
+                Right (Right passed) -> do
+                  when (passed > 0) $
+                    journalled sh ("a load left out " <> B.pack (show passed) <> " of " <> B.pack (show (length (prLines pr))) <> " tracks that this room's MPD would not take")
+                  say "OK\n"
+        | watched l -> do
+            need <- needsPreparing sh [l]
+            if need
+              then prepared sh [l] $ \pr -> case prLines pr of
+                [l'] -> plain l'
+                _ -> plain l
+              else plain l
+      _ -> plain l
   where
+    reply = do
+      r <- readReply backend
+      case r of
+        Nothing -> pure False
+        Just rp -> sendBytes client (replyRaw rp) >> pure True
+    say bytes = sendBytes client bytes >> pure True
+    -- One command to MPD: a cut when it is one, straight through when
+    -- not.
+    plain x = do
+      au' <- readTVarIO (cdAudible con)
+      if maybe False (`isCut` x) au'
+        then cutWith Bare [x]
+        else sendLines backend [x] >> reply
+    -- Commands looked at on their way to MPD, or the refusal.
+    prepared sh ls go = do
+      p <- prepare sh (roomAskOn con backend) ls
+      case p of
+        Left refusal -> say refusal
+        Right pr -> go pr
     level f = do
       t <- atomically $ do
         t <- f <$> readTVar (cdTarget con)
@@ -356,16 +402,35 @@ request con door cid client backend nextLine lines' l = do
       body <- collect []
       case body of
         Nothing -> pure False
-        Just ls -> do
-          au <- readTVarIO (cdAudible con)
-          if maybe False (\a -> any (isCut a) ls) au
-            then cutWith (Listed ok) ls
-            else do
-              sendLines backend ((if ok then "command_list_ok_begin" else "command_list_begin") : ls <> ["command_list_end"])
-              r <- readReply backend
-              case r of
-                Nothing -> pure False
-                Just rp -> sendBytes client (replyRaw rp) >> pure True
+        Just ls -> case cdPlaylists con of
+          Just sh
+            | any (isJust . placeOf) ls ->
+                if all ((== Just AtIndex) . placeOf) ls
+                  then forwardList sh ok ls >>= say
+                  else
+                    if any ((`elem` [Just AtIndex, Just Saves]) . placeOf) ls
+                      then say "ACK [5@0] {command_list} saved playlists are kept on the library's index: in a command list with commands for the player only load can be used, so send the others on their own\n"
+                      else prepared sh ls (listed ok)
+            | any watched ls -> do
+                need <- needsPreparing sh ls
+                if need then prepared sh ls (listed ok) else listed ok (unprepared ls)
+          _ -> listed ok (unprepared ls)
+    -- A command list on its way to MPD: a cut when it holds one, and the
+    -- answer put back in terms of the commands the client sent.
+    listed ok pr = do
+      let ls = prLines pr
+          -- Commands sent as themselves are answered as MPD answered
+          -- them, byte for byte, binary parts included.
+          mine = if all ((== 1) . fst) (prShape pr) then id else collapse ok (prShape pr)
+      au' <- readTVarIO (cdAudible con)
+      if maybe False (\a -> any (isCut a) ls) au'
+        then waitWith mine (ClientCut cid (Listed ok) ls)
+        else do
+          sendLines backend ((if ok then "command_list_ok_begin" else "command_list_begin") : ls <> ["command_list_end"])
+          r <- readReply backend
+          case r of
+            Nothing -> pure False
+            Just rp -> sendBytes client (mine (replyRaw rp)) >> pure True
     collect acc = do
       m <- nextLine
       case m of
@@ -375,14 +440,15 @@ request con door cid client backend nextLine lines' l = do
           | sum (map B.length acc) > listMost -> pure Nothing
           | otherwise -> collect (x : acc)
     cutWith framing ls = waitFor (ClientCut cid framing ls)
-    waitFor ev = do
+    waitFor = waitWith id
+    waitWith mine ev = do
       box <- newEmptyTMVarIO
       atomically $ modifyTVar' (cdReplies con) (M.insert cid box)
       cdPost con ev
       timeout <- registerDelay cutWaitMicros
       answer <- atomically $ (Just <$> takeTMVar box) `orElse` (readTVar timeout >>= check >> pure Nothing)
       atomically $ modifyTVar' (cdReplies con) (M.delete cid)
-      sendBytes client (fromMaybe "ACK [5@0] {} MPD did not answer\n" answer)
+      sendBytes client (maybe "ACK [5@0] {} MPD did not answer\n" mine answer)
       pure True
 
 -- | One request from a client at the room's door while the room
@@ -586,15 +652,24 @@ readDelta v = case B.uncons v of
 idle :: Conductor -> Conn -> Conn -> TQueue FromClient -> B.ByteString -> IO Bool
 idle con client backend lines' l = do
   start <- readTVarIO (cdAudible con)
+  -- How many times the index's playlists, and the stickers on them, have
+  -- changed: (0, 0) always on a room that keeps its own.
+  let shelf = case cdPlaylists con of
+        Just sh -> (,) <$> storedVersion sh <*> stickerVersion sh
+        Nothing -> pure (0, 0)
+  (sv0, kv0) <- atomically shelf
   let mask = drop 1 (B.words l)
       wants sub = null mask || sub `elem` mask
       streaming = maybe False auStreaming start
       pv0 = maybe 0 auPlayerVer start
       mv0 = maybe 0 auMixerVer start
-      ours :: Maybe Audible -> [B.ByteString]
-      ours a =
+      ours :: (Maybe Audible, (Int, Int)) -> [B.ByteString]
+      ours (a, (sv, kv)) =
         [ "changed: player" | streaming, wants "player", maybe 0 auPlayerVer a > pv0 ]
           <> [ "changed: mixer" | streaming, wants "mixer", maybe 0 auMixerVer a > mv0 ]
+          <> [ "changed: stored_playlist" | wants "stored_playlist", sv > sv0 ]
+          <> [ "changed: sticker" | wants "sticker", kv > kv0 ]
+      seen = (,) <$> readTVar (cdAudible con) <*> shelf
   sendLines backend [l]
   box <- newEmptyTMVarIO
   -- MPD's answer, read on its own thread so the client's noidle can be
@@ -605,7 +680,7 @@ idle con client backend lines' l = do
     r <- try (readReply backend)
     atomically (putTMVar box (either (\(_ :: SomeException) -> Nothing) id r))
   let finish r = do
-        now' <- readTVarIO (cdAudible con)
+        now' <- atomically seen
         case r of
           Nothing -> pure False
           Just rp -> do
@@ -621,7 +696,7 @@ idle con client backend lines' l = do
             (Left <$> takeTMVar box)
               `orElse` (Right . Left <$> readTQueue lines')
               `orElse` ( do
-                          a <- readTVar (cdAudible con)
+                          a <- seen
                           check (not (null (ours a)))
                           pure (Right (Right ()))
                        )
@@ -676,6 +751,34 @@ isCut au l = auStreaming au && playing && cutting'
 
 unquote :: B.ByteString -> Maybe B.ByteString
 unquote s = Just (B.filter (/= '"') s)
+
+-- | What a room is doing, asked of its MPD on a connection and told the
+-- way the Conductor tells a client: the song the room hears and how far
+-- into it, not MPD's, which runs ahead. Used to take a playlist's
+-- bookmark ("Nixtune.Deck.PlaylistsRun").
+roomAskOn :: Conductor -> Conn -> RoomAsk
+roomAskOn con backend =
+  RoomAsk
+    { raNow = do
+        au <- readTVarIO (cdAudible con)
+        now <- cdNow con
+        st <- ask backend ["status"]
+        cur <- ask backend ["currentsong"]
+        pure $ case (st, cur) of
+          (Right s, Right c) ->
+            Just (roomNowFrom (maybe s (\a -> rewriteStatus now a s) au) (maybe c B.lines (au >>= heardCurrent)))
+          _ -> Nothing
+    , raFileAt = \n -> do
+        r <- ask backend ["playlistinfo " <> B.pack (show n)]
+        pure $ case r of
+          Right ls | (f : _) <- filesOf ls -> Just f
+          _ -> Nothing
+    , raSchemes = do
+        r <- ask backend ["urlhandlers"]
+        pure $ case r of
+          Right ls -> Just [h | l <- ls, Just h <- [B.stripPrefix "handler: " l]]
+          Left _ -> Nothing
+    }
 
 -- | MPD's status as the room hears it: the deck's level, and while the
 -- deck streams and MPD plays, the song the room hears and its position.
